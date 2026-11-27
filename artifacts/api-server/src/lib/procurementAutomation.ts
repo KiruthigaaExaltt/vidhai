@@ -20,6 +20,48 @@ export function isPurchaseInvoiceMatched(matchStatus: unknown) {
   );
 }
 
+async function ensurePayable(
+  tx: any,
+  organizationId: number,
+  invoice: any,
+  journalEntryId: number,
+  userId?: number,
+) {
+  const existingPayables = await tx
+    .select()
+    .from(accountsPayableTable)
+    .where(
+      and(
+        eq(accountsPayableTable.organizationId, organizationId),
+        eq(accountsPayableTable.sourceType, "Purchase Invoice"),
+        eq(accountsPayableTable.sourceId, invoice.id),
+      ),
+    );
+  if (existingPayables.length) return;
+  const total = round(invoice.amount);
+  await tx.insert(accountsPayableTable).values({
+    organizationId,
+    vendorId: Number(invoice.vendorId) || null,
+    vendorName: invoice.vendorName,
+    billNumber: invoice.invoiceNumber,
+    billDate: invoice.invoiceDate,
+    dueDate: invoice.dueDate || invoice.invoiceDate,
+    amount: total,
+    paidAmount: invoice.status === "Paid" ? total : 0,
+    adjustedAmount: 0,
+    status: invoice.status === "Paid" ? "Paid" : "Pending",
+    approvalStatus: "Approved",
+    approvalLevel: 1,
+    requiredApprovals: 1,
+    approvedByUserIds: JSON.stringify(userId ? [userId] : []),
+    entryType: "Bill",
+    notes: `From matched purchase invoice ${invoice.invoiceNumber}`,
+    journalEntryId,
+    sourceType: "Purchase Invoice",
+    sourceId: invoice.id,
+  });
+}
+
 export async function postMatchedPurchaseInvoice(
   organizationId: number,
   invoiceId: number,
@@ -36,24 +78,86 @@ export async function postMatchedPurchaseInvoice(
     )
     .limit(1);
   if (!invoice || !isPurchaseInvoiceMatched(invoice.matchStatus)) return null;
-  if (invoice.isPostedToLedger && invoice.journalEntryId) return invoice;
+  const findPayable = async () => {
+    const [payable] = await db
+      .select()
+      .from(accountsPayableTable)
+      .where(
+        and(
+          eq(accountsPayableTable.organizationId, organizationId),
+          eq(accountsPayableTable.sourceType, "Purchase Invoice"),
+          eq(accountsPayableTable.sourceId, invoice.id),
+        ),
+      )
+      .limit(1);
+    return payable;
+  };
+  // Fast path (reconcile calls this for every invoice): the invoice's own
+  // journal and its payable both exist, so there is nothing to do.
+  if (invoice.isPostedToLedger && invoice.journalEntryId) {
+    const [linked] = await db
+      .select()
+      .from(journalEntriesTable)
+      .where(
+        and(
+          eq(journalEntriesTable.organizationId, organizationId),
+          eq(journalEntriesTable.id, Number(invoice.journalEntryId)),
+        ),
+      )
+      .limit(1);
+    if (
+      linked &&
+      linked.sourceType === "Purchase Invoice" &&
+      Number(linked.sourceId) === Number(invoice.id) &&
+      (await findPayable())
+    )
+      return invoice;
+  }
   const existingJournals = await db
     .select()
     .from(journalEntriesTable)
     .where(eq(journalEntriesTable.organizationId, organizationId));
-  const existingJournal = existingJournals.find(
-    (entry: any) =>
-      (entry.sourceType === "Purchase Invoice" &&
-        Number(entry.sourceId) === Number(invoice.id)) ||
-      entry.reference === `PURCH:${invoice.invoiceNumber}`,
-  );
+  // Invoice numbers have not always been unique across vendors, so a journal
+  // belongs to this invoice only via sourceId. The PURCH:<invoiceNumber> reference is a
+  // fallback for legacy journals that never recorded a sourceId; a journal that
+  // already names another invoice must never be reused.
+  const ownsInvoice = (entry: any) =>
+    entry.sourceType === "Purchase Invoice" &&
+    Number(entry.sourceId) === Number(invoice.id);
+  const isUnlinkedLegacy = (entry: any) =>
+    !entry.sourceId && entry.reference === `PURCH:${invoice.invoiceNumber}`;
+  const existingJournal =
+    existingJournals.find(ownsInvoice) ||
+    existingJournals.find(
+      (entry: any) =>
+        isUnlinkedLegacy(entry) &&
+        Number(entry.id) === Number(invoice.journalEntryId),
+    ) ||
+    (invoice.journalEntryId ? undefined : existingJournals.find(isUnlinkedLegacy));
   if (existingJournal) {
-    const [updated] = await db
-      .update(purchaseInvoicesTable)
-      .set({ isPostedToLedger: true, journalEntryId: existingJournal.id })
-      .where(eq(purchaseInvoicesTable.id, invoice.id))
-      .returning();
-    return updated;
+    const payable = await findPayable();
+    if (
+      payable &&
+      invoice.isPostedToLedger &&
+      Number(invoice.journalEntryId) === Number(existingJournal.id)
+    )
+      return invoice;
+    // Already journaled: make sure the payable exists too, since earlier
+    // versions could mark an invoice posted without ever creating its bill.
+    return db.transaction(async (tx) => {
+      if (!existingJournal.sourceId)
+        await tx
+          .update(journalEntriesTable)
+          .set({ sourceType: "Purchase Invoice", sourceId: invoice.id })
+          .where(eq(journalEntriesTable.id, existingJournal.id));
+      await ensurePayable(tx, organizationId, invoice, existingJournal.id, userId);
+      const [updated] = await tx
+        .update(purchaseInvoicesTable)
+        .set({ isPostedToLedger: true, journalEntryId: existingJournal.id })
+        .where(eq(purchaseInvoicesTable.id, invoice.id))
+        .returning();
+      return updated;
+    });
   }
 
   let existingAccounts = await db
@@ -137,39 +241,7 @@ export async function postMatchedPurchaseInvoice(
         })
         .where(eq(chartOfAccountsTable.id, ledgerAccount.id));
     }
-    const existingPayables = await tx
-      .select()
-      .from(accountsPayableTable)
-      .where(
-        and(
-          eq(accountsPayableTable.organizationId, organizationId),
-          eq(accountsPayableTable.sourceType, "Purchase Invoice"),
-          eq(accountsPayableTable.sourceId, invoice.id),
-        ),
-      );
-    if (!existingPayables.length) {
-      await tx.insert(accountsPayableTable).values({
-        organizationId,
-        vendorId: Number(invoice.vendorId) || null,
-        vendorName: invoice.vendorName,
-        billNumber: invoice.invoiceNumber,
-        billDate: invoice.invoiceDate,
-        dueDate: invoice.dueDate || invoice.invoiceDate,
-        amount: total,
-        paidAmount: invoice.status === "Paid" ? total : 0,
-        adjustedAmount: 0,
-        status: invoice.status === "Paid" ? "Paid" : "Pending",
-        approvalStatus: "Approved",
-        approvalLevel: 1,
-        requiredApprovals: 1,
-        approvedByUserIds: JSON.stringify(userId ? [userId] : []),
-        entryType: "Bill",
-        notes: `From matched purchase invoice ${invoice.invoiceNumber}`,
-        journalEntryId: journal.id,
-        sourceType: "Purchase Invoice",
-        sourceId: invoice.id,
-      });
-    }
+    await ensurePayable(tx, organizationId, invoice, journal.id, userId);
     const [updated] = await tx
       .update(purchaseInvoicesTable)
       .set({ isPostedToLedger: true, journalEntryId: journal.id })

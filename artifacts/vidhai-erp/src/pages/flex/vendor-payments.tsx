@@ -115,6 +115,7 @@ export default function VendorPayments() {
 
   // Form State
   const [vendor, setVendor] = useState("");
+  // Holds the selected AP bill id: bill numbers can repeat across vendors.
   const [outstandingBill, setOutstandingBill] = useState("");
   const [paymentDate, setPaymentDate] = useState(
     new Date().toISOString().split("T")[0],
@@ -190,7 +191,7 @@ export default function VendorPayments() {
 
   const handleRecordPayment = (e: React.FormEvent) => {
     e.preventDefault();
-    const bill = bills.find((item) => item.billNumber === outstandingBill);
+    const bill = bills.find((item) => String(item.id) === outstandingBill);
     const paymentAmount = Number(amount);
     if (
       !bill ||
@@ -206,7 +207,8 @@ export default function VendorPayments() {
     }
     createMutation.mutate({
       vendorName: bill.vendor || vendor,
-      invoiceReference: outstandingBill,
+      invoiceReference: bill.billNumber,
+      payableId: bill.id,
       amount: parseFloat(amount) || 0,
       paymentMode,
       paymentDate,
@@ -403,7 +405,7 @@ export default function VendorPayments() {
                               variant="outline"
                               onClick={() => {
                                 setVendor(b.vendor);
-                                setOutstandingBill(b.billNumber);
+                                setOutstandingBill(String(b.id));
                                 setAmount(String(b.outstanding));
                                 setIsAddOpen(true);
                               }}
@@ -478,7 +480,7 @@ export default function VendorPayments() {
                     onValueChange={(value) => {
                       setOutstandingBill(value);
                       const bill = bills.find(
-                        (item) => item.billNumber === value,
+                        (item) => String(item.id) === value,
                       );
                       if (bill) {
                         setVendor(bill.vendor || "");
@@ -491,7 +493,7 @@ export default function VendorPayments() {
                     </SelectTrigger>
                     <SelectContent>
                       {vendorBills.map((bill) => (
-                        <SelectItem key={bill.id} value={bill.billNumber}>
+                        <SelectItem key={bill.id} value={String(bill.id)}>
                           {bill.billNumber} ({bill.vendor} - ₹
                           {bill.outstanding.toLocaleString("en-IN")})
                         </SelectItem>

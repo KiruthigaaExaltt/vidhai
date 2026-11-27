@@ -261,6 +261,9 @@ export const vendorPaymentsTable = mongoTable("vendor_payments", {
   paymentNumber: text("payment_number").notNull(),
   vendorName: text("vendor_name").notNull(),
   invoiceReference: text("invoice_reference").notNull().default(""),
+  // The AP bill this payment settles. Bill numbers can repeat across vendors,
+  // so the id is authoritative; legacy payments fall back to invoiceReference.
+  payableId: integer("payable_id"),
   amount: numeric("amount", { precision: 12, scale: 2 }).notNull(),
   settlementAccountId: integer("settlement_account_id"),
   paymentMode: text("payment_mode").notNull().default("UPI / NetBanking"),

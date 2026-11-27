@@ -354,16 +354,35 @@ export default function PurchaseInvoices() {
     [lineItems],
   );
 
+  // Invoice numbers are the organisation's own numbers: unique across all vendors.
   const duplicateInvoice = useMemo(() => {
     const normalizedNumber = invoiceNumber.trim().toLowerCase();
-    const normalizedVendor = vendor.trim().toLowerCase();
-    if (!normalizedNumber || !normalizedVendor) return false;
+    if (!normalizedNumber) return false;
     return invoices.some(
       (invoice) =>
-        invoice.invoiceNumber.trim().toLowerCase() === normalizedNumber &&
-        invoice.vendor.trim().toLowerCase() === normalizedVendor,
+        String(invoice.invoiceNumber || "").trim().toLowerCase() ===
+        normalizedNumber,
     );
-  }, [invoiceNumber, vendor, invoices]);
+  }, [invoiceNumber, invoices]);
+
+  // Suggest the next PI number when the dialog opens; the user may edit it.
+  useEffect(() => {
+    if (!isAddOpen || invoiceNumber.trim()) return;
+    let cancelled = false;
+    fetch(`${BASE}/api/flex/purchase-invoices/next-number`, {
+      credentials: "include",
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.invoiceNumber)
+          setInvoiceNumber((current) => current.trim() ? current : data.invoiceNumber);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAddOpen]);
 
   const mappedGrnAmount = useMemo(() => {
     const selectedReceipts = goodsReceipts.filter((grn: any) =>
@@ -555,7 +574,7 @@ export default function PurchaseInvoices() {
     ) {
       toast.error(
         duplicateInvoice
-          ? `Invoice number "${invoiceNumber.trim()}" already exists for this vendor.`
+          ? `Invoice number "${invoiceNumber.trim()}" already exists. Use a different number.`
           : "Invoice number, vendor details and valid line items are required",
       );
       return;
@@ -905,7 +924,7 @@ export default function PurchaseInvoices() {
                     {duplicateInvoice && (
                       <p className="mt-1 text-[11px] text-red-600">
                         Invoice number &quot;{invoiceNumber.trim()}&quot;
-                        already exists for this vendor.
+                        already exists. Use a different number.
                       </p>
                     )}
                   </div>

@@ -2503,6 +2503,37 @@ async function postPurchaseReturnDebitNoteJournal(org: number, entry: any, userI
 }
 const money = (value: unknown) => Math.round(Number(value || 0) * 100) / 100;
 
+// A purchase-invoice bill names its invoice by sourceId. Bill/invoice numbers
+// can repeat across vendors, so the number is only a fallback for legacy bills.
+async function invoiceForPayableBill(org: number, bill: any, reference: string) {
+  const byId = bill?.sourceType === "Purchase Invoice" && Number(bill?.sourceId);
+  const [invoice] = await db
+    .select()
+    .from(purchaseInvoicesTable)
+    .where(
+      byId
+        ? and(
+          eq(purchaseInvoicesTable.organizationId, org),
+          eq(purchaseInvoicesTable.id, Number(bill.sourceId)),
+        )
+        : and(
+          eq(purchaseInvoicesTable.organizationId, org),
+          eq(purchaseInvoicesTable.invoiceNumber, reference),
+        ),
+    )
+    .limit(1);
+  return invoice;
+}
+
+function paymentTargetsBill(payment: any, bill: any, reference: string, vendorName: string) {
+  if (payment.payableId) return Number(payment.payableId) === Number(bill.id);
+  return (
+    payment.invoiceReference === reference &&
+    String(payment.vendorName || "").trim().toLowerCase() ===
+      String(vendorName || "").trim().toLowerCase()
+  );
+}
+
 async function settleApprovedVendorPayment(
   org: number,
   paymentId: number,
@@ -2543,16 +2574,6 @@ async function settleApprovedVendorPayment(
     return progressed;
   }
 
-  const [invoice] = await db
-    .select()
-    .from(purchaseInvoicesTable)
-    .where(
-      and(
-        eq(purchaseInvoicesTable.organizationId, org),
-        eq(purchaseInvoicesTable.invoiceNumber, payment.invoiceReference),
-      ),
-    )
-    .limit(1);
   const payableId = Number(payment.payableId || payment.accountsPayableId || 0);
   const [bill] = await db
     .select()
@@ -2570,9 +2591,11 @@ async function settleApprovedVendorPayment(
     )
     .limit(1);
   if (!bill) throw new Error("Accounts Payable bill not found");
+  const invoice = await invoiceForPayableBill(org, bill, payment.invoiceReference);
   if (
     payableId
-      ? bill.approvalStatus !== "Approved"
+      ? bill.approvalStatus !== "Approved" &&
+        !(invoice && isPurchaseInvoicePaymentEligible(invoice))
       : invoice
         ? !isPurchaseInvoicePaymentEligible(invoice)
         : bill.sourceType !== "Manual" || bill.approvalStatus !== "Approved"
@@ -2741,10 +2764,42 @@ router.get("/purchase-invoices", requireAuth, async (req, res) => {
   );
 });
 
+// Purchase invoice numbers are the organisation's own document numbers
+// (PI-0001), auto-suggested but editable, and unique across the org.
+const normalizeInvoiceNumber = (value: unknown) =>
+  String(value ?? "").trim().toLowerCase();
+
+function nextPurchaseInvoiceNumber(invoices: any[]) {
+  const highest = invoices.reduce((max: number, invoice: any) => {
+    const match = String(invoice.invoiceNumber || "").trim().match(/^PI-(\d+)$/i);
+    return match ? Math.max(max, Number(match[1])) : max;
+  }, 0);
+  return `PI-${String(highest + 1).padStart(4, "0")}`;
+}
+
+function invoiceNumberTaken(invoices: any[], invoiceNumber: string, exceptId?: number) {
+  const wanted = normalizeInvoiceNumber(invoiceNumber);
+  return invoices.some(
+    (invoice: any) =>
+      Number(invoice.id) !== Number(exceptId) &&
+      normalizeInvoiceNumber(invoice.invoiceNumber) === wanted,
+  );
+}
+
+router.get("/purchase-invoices/next-number", requireAuth, async (req, res) => {
+  const invoices = await db
+    .select()
+    .from(purchaseInvoicesTable)
+    .where(eq(purchaseInvoicesTable.organizationId, orgId(req)));
+  return res.json({
+    invoiceNumber: nextPurchaseInvoiceNumber(invoices as any[]),
+  });
+});
+
 router.post("/purchase-invoices", requireAuth, async (req, res) => {
   const org = orgId(req);
   const userId = currentUserId(req);
-  const invoiceNumber = String(req.body.invoiceNumber ?? "").trim();
+  let invoiceNumber = String(req.body.invoiceNumber ?? "").trim();
   const vendorName = String(
     req.body.vendorName ?? req.body.vendor ?? "",
   ).trim();
@@ -2760,10 +2815,6 @@ router.post("/purchase-invoices", requireAuth, async (req, res) => {
     .map((reference) => reference.trim())
     .filter(Boolean);
 
-  if (!invoiceNumber)
-    return res
-      .status(400)
-      .json({ error: FLEX_API_MESSAGES.invoiceNumberRequired });
   if (!vendorName)
     return res
       .status(400)
@@ -2777,18 +2828,11 @@ router.post("/purchase-invoices", requireAuth, async (req, res) => {
     .select()
     .from(purchaseInvoicesTable)
     .where(eq(purchaseInvoicesTable.organizationId, org));
-  const duplicateInvoice = (existingInvoices as any[]).some(
-    (invoice) =>
-      String(invoice.invoiceNumber || "")
-        .trim()
-        .toLowerCase() === invoiceNumber.toLowerCase() &&
-      String(invoice.vendorName || "")
-        .trim()
-        .toLowerCase() === vendorName.toLowerCase(),
-  );
-  if (duplicateInvoice) {
+  if (!invoiceNumber)
+    invoiceNumber = nextPurchaseInvoiceNumber(existingInvoices as any[]);
+  if (invoiceNumberTaken(existingInvoices as any[], invoiceNumber)) {
     return res.status(409).json({
-      error: `Invoice number "${invoiceNumber}" already exists for this vendor.`,
+      error: `Invoice number "${invoiceNumber}" already exists. Use a different number.`,
     });
   }
   const conflictingGrns = grnReferences.filter((reference) =>
@@ -3065,10 +3109,8 @@ router.post("/purchase-invoices", requireAuth, async (req, res) => {
       .where(
         and(
           eq(accountsPayableTable.organizationId, org),
-          eq(
-            accountsPayableTable.billNumber,
-            notificationInvoice.invoiceNumber,
-          ),
+          eq(accountsPayableTable.sourceType, "Purchase Invoice"),
+          eq(accountsPayableTable.sourceId, Number(notificationInvoice.id)),
         ),
       )
       .limit(1);
@@ -3103,6 +3145,22 @@ router.patch("/purchase-invoices/:id", requireAuth, async (req, res) => {
     return res.status(409).json({
       error: "Posted purchase invoice financial details cannot be changed",
     });
+  }
+  if (req.body.invoiceNumber !== undefined) {
+    const nextNumber = String(req.body.invoiceNumber ?? "").trim();
+    if (!nextNumber)
+      return res
+        .status(400)
+        .json({ error: FLEX_API_MESSAGES.invoiceNumberRequired });
+    const orgInvoices = await db
+      .select()
+      .from(purchaseInvoicesTable)
+      .where(eq(purchaseInvoicesTable.organizationId, org));
+    if (invoiceNumberTaken(orgInvoices as any[], nextNumber, id))
+      return res.status(409).json({
+        error: `Invoice number "${nextNumber}" already exists. Use a different number.`,
+      });
+    req.body.invoiceNumber = nextNumber;
   }
 
   const updates: Record<string, unknown> = {};
@@ -3276,13 +3334,17 @@ router.get(
         .from(vendorPaymentsTable)
         .where(eq(vendorPaymentsTable.organizationId, org)),
     ]);
-    const billNumbers = new Set(
-      existingBills.map((bill: any) => bill.billNumber),
+    // Match bills to invoices by sourceId: older invoice numbers were not
+    // unique across vendors (two vendors can both have invoice "001").
+    const billedInvoiceIds = new Set(
+      existingBills
+        .filter((bill: any) => bill.sourceType === "Purchase Invoice" && bill.sourceId)
+        .map((bill: any) => Number(bill.sourceId)),
     );
     for (const invoice of invoices as any[]) {
       if (
         !isPurchaseInvoicePaymentEligible(invoice) ||
-        billNumbers.has(invoice.invoiceNumber) ||
+        billedInvoiceIds.has(Number(invoice.id)) ||
         Number(invoice.amount || 0) <= 0
       )
         continue;
@@ -3306,7 +3368,11 @@ router.get(
       .select()
       .from(accountsPayableTable)
       .where(eq(accountsPayableTable.organizationId, org));
-    const completedPaymentsByInvoice = new Map<string, number>();
+    // Completed payments per bill: by payableId when the payment recorded it,
+    // otherwise (legacy) by vendor + invoice number, since numbers can repeat
+    // across vendors.
+    const completedByPayable = new Map<number, number>();
+    const completedByVendorReference = new Map<string, number>();
     for (const payment of payments as any[]) {
       if (
         !["completed", "approved"].includes(
@@ -3314,36 +3380,40 @@ router.get(
         )
       )
         continue;
+      const value = Number(payment.amount || 0);
+      if (Number(payment.payableId)) {
+        const id = Number(payment.payableId);
+        completedByPayable.set(id, (completedByPayable.get(id) || 0) + value);
+        continue;
+      }
       const reference = String(payment.invoiceReference || "")
         .trim()
         .toLowerCase();
       if (!reference) continue;
-      completedPaymentsByInvoice.set(
-        reference,
-        (completedPaymentsByInvoice.get(reference) || 0) +
-        Number(payment.amount || 0),
+      const key = `${String(payment.vendorName || "").trim().toLowerCase()}|${reference}`;
+      completedByVendorReference.set(
+        key,
+        (completedByVendorReference.get(key) || 0) + value,
       );
     }
-    const invoiceByNumber = new Map(
-      (invoices as any[]).map((invoice) => [
-        String(invoice.invoiceNumber || "")
-          .trim()
-          .toLowerCase(),
-        invoice,
-      ]),
+    const completedPaymentsFor = (bill: any, invoice: any) =>
+      (completedByPayable.get(Number(bill.id)) || 0) +
+      (completedByVendorReference.get(
+        `${String(invoice?.vendorName || "").trim().toLowerCase()}|${String(invoice?.invoiceNumber || "").trim().toLowerCase()}`,
+      ) || 0);
+    const invoiceById = new Map(
+      (invoices as any[]).map((invoice) => [Number(invoice.id), invoice]),
     );
     for (const bill of bills as any[]) {
-      const reference = String(bill.billNumber || "")
-        .trim()
-        .toLowerCase();
-      const invoice = invoiceByNumber.get(reference) as any;
-      if (!invoice || bill.sourceType !== "Purchase Invoice") continue;
+      if (bill.sourceType !== "Purchase Invoice") continue;
+      const invoice = invoiceById.get(Number(bill.sourceId)) as any;
+      if (!invoice) continue;
       const amount = Number(bill.amount || 0);
       const paidAmount = Math.min(
         amount,
         Math.max(
           Number(bill.paidAmount || 0),
-          completedPaymentsByInvoice.get(reference) || 0,
+          completedPaymentsFor(bill, invoice),
         ),
       );
       const adjustedAmount = Number(bill.adjustedAmount || 0);
@@ -3393,31 +3463,22 @@ router.get(
         .filter(isPurchaseInvoiceApprovedForPayment)
         .map((invoice) => Number(invoice.id)),
     );
-    const eligibleInvoiceNumbers = new Set(
-      (invoices as any[])
-        .filter(isPurchaseInvoiceApprovedForPayment)
-        .map((invoice) => String(invoice.invoiceNumber)),
-    );
     return res.json(
       (bills as any[])
         .filter(
           (bill) =>
             bill.entryType !== "Debit Note" &&
             bill.sourceType === "Purchase Invoice" &&
-            (eligibleInvoiceIds.has(Number(bill.sourceId)) ||
-              eligibleInvoiceNumbers.has(String(bill.billNumber))),
+            eligibleInvoiceIds.has(Number(bill.sourceId)),
         )
         .map((bill) => {
-          const reference = String(bill.billNumber || "")
-            .trim()
-            .toLowerCase();
-          const invoice = invoiceByNumber.get(reference) as any;
+          const invoice = invoiceById.get(Number(bill.sourceId)) as any;
           const amount = Number(bill.amount || 0);
           const paidAmount = Math.min(
             amount,
             Math.max(
               Number(bill.paidAmount || 0),
-              completedPaymentsByInvoice.get(reference) || 0,
+              completedPaymentsFor(bill, invoice),
             ),
           );
           const adjustedAmount = Number(bill.adjustedAmount || 0);
@@ -3510,16 +3571,6 @@ router.post("/vendor-payments", requireAuth, async (req, res) => {
   if (!paymentAccounts.some((account: any) =>
     Number(account.id) === settlementAccountId && account.isActive !== false))
     return res.status(400).json({ error: "Choose a valid active Chart of Accounts account" });
-  const [invoice] = await db
-    .select()
-    .from(purchaseInvoicesTable)
-    .where(
-      and(
-        eq(purchaseInvoicesTable.organizationId, org),
-        eq(purchaseInvoicesTable.invoiceNumber, invoiceReference),
-      ),
-    )
-    .limit(1);
   const billFilter = payableId
     ? and(
       eq(accountsPayableTable.organizationId, org),
@@ -3536,9 +3587,11 @@ router.post("/vendor-payments", requireAuth, async (req, res) => {
     .limit(1);
   if (!bill)
     return res.status(404).json({ error: "Outstanding bill not found" });
+  const invoice = await invoiceForPayableBill(org, bill, invoiceReference);
   if (
     payableId
-      ? bill.approvalStatus !== "Approved"
+      ? bill.approvalStatus !== "Approved" &&
+        !(invoice && isPurchaseInvoicePaymentEligible(invoice))
       : invoice
         ? !isPurchaseInvoicePaymentEligible(invoice)
         : bill.sourceType !== "Manual" || bill.approvalStatus !== "Approved"
@@ -3564,7 +3617,7 @@ router.post("/vendor-payments", requireAuth, async (req, res) => {
     : (existingPayments as any[])
       .filter(
         (payment) =>
-          payment.invoiceReference === invoiceReference &&
+          paymentTargetsBill(payment, bill, invoiceReference, vendorName) &&
           payment.status === "Pending Approval",
       )
       .reduce((sum, payment) => sum + Number(payment.amount || 0), 0);
@@ -3600,7 +3653,7 @@ router.post("/vendor-payments", requireAuth, async (req, res) => {
   if (
     (existingPayments as any[]).some(
       (payment) =>
-        payment.invoiceReference === invoiceReference &&
+        paymentTargetsBill(payment, bill, invoiceReference, vendorName) &&
         Number(payment.amount) === amount &&
         payment.paymentDate === paymentDate &&
         payment.status === "Pending Approval",
@@ -3619,6 +3672,7 @@ router.post("/vendor-payments", requireAuth, async (req, res) => {
       paymentNumber,
       vendorName,
       invoiceReference,
+      payableId: Number(bill.id),
       amount,
       settlementAccountId,
       paymentMode: String(req.body.paymentMode ?? "Bank Transfer"),
