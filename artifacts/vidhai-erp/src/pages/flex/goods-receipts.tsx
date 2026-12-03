@@ -9,6 +9,8 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { DataPagination } from "@/components/ui/data-pagination";
 import { Input } from "@/components/ui/input";
+import { DraftNumberInput } from "@/components/ui/draft-number-input";
+import { displayRate, rateFromAmount, roundMoney } from "@/lib/lineAmount";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -1347,7 +1349,7 @@ export default function GoodsReceipts() {
                               This GRN Qty
                             </th>
                             <th className="px-3 py-2 text-right">Tax</th>
-                            <th className="px-3 py-2 text-right">GRN Total</th>
+                            <th className="px-3 py-2 text-right">Amount (before tax)</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-border">
@@ -1404,25 +1406,18 @@ export default function GoodsReceipts() {
                                   {remaining}
                                 </td>
                                 <td className="px-3 py-2 text-right">
-                                  {line.manualItem ? (
-                                    <Input
-                                      type="number"
-                                      min="0"
-                                      step="0.01"
-                                      value={line.price || ""}
-                                      onChange={(event) =>
-                                        handleLineChange(
-                                          line.id,
-                                          "price",
-                                          Number(event.target.value),
-                                        )
-                                      }
-                                      placeholder="Enter amount"
-                                      className="h-8 min-w-20 text-right px-2"
-                                    />
-                                  ) : (
-                                    <>{"\u20B9"} {line.price.toLocaleString("en-IN")}</>
-                                  )}
+                                  <DraftNumberInput
+                                    aria-label="Unit price"
+                                    min={0}
+                                    step="any"
+                                    value={line.price}
+                                    format={(value) => String(displayRate(value))}
+                                    onValueChange={(value) =>
+                                      handleLineChange(line.id, "price", value)
+                                    }
+                                    placeholder="Unit price"
+                                    className="h-8 min-w-20 text-right px-2"
+                                  />
                                 </td>
                                 <td className="px-3 py-2">
                                   <Select
@@ -1480,11 +1475,26 @@ export default function GoodsReceipts() {
                                   {taxPct}%
                                 </td>
                                 <td className="px-3 py-2 text-right font-semibold">
-                                  {line.price > 0
-                                    ? `${"\u20B9"} ${lineTotal.toLocaleString("en-IN", {
-                                        minimumFractionDigits: 2,
-                                      })}`
-                                    : "—"}
+                                  <DraftNumberInput
+                                    aria-label="GRN line amount before tax"
+                                    min={0}
+                                    step="any"
+                                    value={roundMoney(base)}
+                                    disabled={!(line.recvQty > 0)}
+                                    title={line.recvQty > 0 ? undefined : "Enter This GRN Qty first"}
+                                    onValueChange={(amount) => {
+                                      const rate = rateFromAmount(amount, line.recvQty);
+                                      if (rate != null)
+                                        handleLineChange(line.id, "price", rate);
+                                    }}
+                                    placeholder="Amount"
+                                    className="h-8 min-w-24 text-right px-2"
+                                  />
+                                  {base > 0 && (
+                                    <div className="mt-0.5 text-[9px] font-normal text-muted-foreground">
+                                      incl. tax {"₹"} {roundMoney(lineTotal).toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                                    </div>
+                                  )}
                                 </td>
                               </tr>
                             );

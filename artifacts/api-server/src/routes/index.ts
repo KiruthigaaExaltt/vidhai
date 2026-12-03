@@ -42,6 +42,8 @@ import organizationSettingsRouter from "./organizationSettings";
 import notificationsRouter from "./notifications";
 import moduleAccessRouter from "./moduleAccess";
 import moduleEncryptionRouter from "./moduleEncryption";
+import auditLogsRouter from "./auditLogs";
+import { auditTrail } from "../lib/auditTrail";
 import { requireModulePermission } from "../lib/access";
 import { requireProductModule } from "../lib/productModules";
 import { requireModuleUnlock } from "../lib/moduleEncryption";
@@ -126,6 +128,7 @@ const accountsScope = (req: any) =>
     sources: "accounts.finance_dashboard",
     // DISABLED: Opening Balances is handled through Bank & Cash.\r\n    // "opening-balances": "accounts.opening_balances",
     "bank-cash-transactions": "accounts.bank_cash",
+    groups: "accounts.groups",
     "bank-cash-accounts": "accounts.bank_cash",
     files: "accounts.bank_cash",
     tally: "accounts.tally",
@@ -139,6 +142,9 @@ const router: IRouter = Router();
 router.use(healthRouter);
 router.use("/auth", authRouter);
 router.use(authenticateAccessToken);
+// Records every successful write, export and download in the audit log.
+router.use(auditTrail);
+router.use("/audit-logs", auditLogsRouter);
 router.use("/stored-files", storedFilesRouter);
 router.use("/notifications", notificationsRouter);
 router.use("/users", usersRouter);

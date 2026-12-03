@@ -9,6 +9,7 @@ export const ROUTE_TITLES: Record<string, string> = {
   "/dashboard": "Dashboard",
   "/login": "Login",
   "/notifications": "Notifications",
+  "/audit-logs": "Audit Logs",
   "/settings": "Settings",
   "/inventory": "Inventory",
   "/crm": "CRM",
@@ -91,6 +92,7 @@ export const PARENT_MODULE_FALLBACKS: Array<{ prefix: string; title: string }> =
   { prefix: "/crew", title: "Crew" },
   { prefix: "/traceability", title: "Traceability" },
   { prefix: "/notifications", title: "Notifications" },
+  { prefix: "/audit-logs", title: "Audit Logs" },
   { prefix: "/profile", title: "Profile" },
 ];
 

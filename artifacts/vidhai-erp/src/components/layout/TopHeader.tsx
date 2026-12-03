@@ -4,6 +4,7 @@ import {
   Bell,
   ChevronDown,
   Download,
+  History,
   LogOut,
   Menu,
   RefreshCw,
@@ -28,7 +29,8 @@ export function TopHeader({
   onOpenNavigation: () => void;
 }) {
   const [, navigate] = useLocation();
-  const { user, logout: clearUser } = useAuth();
+  const { user, logout: clearUser, can, isSuperAdmin } = useAuth();
+  const canViewAuditLogs = isSuperAdmin || can("settings.audit_logs.view");
   const logoutMutation = useLogout();
   const pwa = usePwa();
   const { unreadCount } = useNotifications();
@@ -56,10 +58,21 @@ export function TopHeader({
       >
         <Menu className="h-5 w-5" />
       </button>
+      {canViewAuditLogs && (
+        <button
+          type="button"
+          onClick={() => navigate("/audit-logs")}
+          className="ml-auto inline-flex h-11 w-11 items-center justify-center rounded-md hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:ml-0"
+          aria-label="Audit logs"
+          title="Audit logs"
+        >
+          <History className="h-5 w-5" />
+        </button>
+      )}
       <button
         type="button"
         onClick={() => navigate("/notifications")}
-        className="relative ml-auto mr-1 inline-flex h-11 w-11 items-center justify-center rounded-md hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:ml-0"
+        className={`relative mr-1 ${canViewAuditLogs ? "" : "ml-auto"} inline-flex h-11 w-11 items-center justify-center rounded-md hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:ml-0`}
         aria-label={
           unreadCount ? `${unreadCount} unread notifications` : "Notifications"
         }

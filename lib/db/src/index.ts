@@ -87,3 +87,9 @@ export {
   desc,
 } from "./query";
 export * from "./schema";
+export {
+  runWithAuditContext,
+  currentAuditContext,
+  type AuditChange,
+  type AuditContext,
+} from "./audit";

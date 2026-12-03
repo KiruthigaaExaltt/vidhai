@@ -27,6 +27,7 @@ import {
   moduleUnlockGrantsTable,
   moduleEncryptionAttemptsTable,
   moduleEncryptionAuditTable,
+  auditLogsTable,
   syncTableIndexes,
   syncTableCustomIndexes,
   notificationOutboxTable,
@@ -203,6 +204,12 @@ await syncTableCustomIndexes(moduleEncryptionAttemptsTable, [
     name: "module_encryption_attempt_identity_unique",
     unique: true,
   },
+]);
+await syncTableIndexes(auditLogsTable);
+await syncTableCustomIndexes(auditLogsTable, [
+  { key: { organizationId: 1, createdAt: -1 }, name: "audit_logs_org_time" },
+  { key: { organizationId: 1, moduleKey: 1, createdAt: -1 }, name: "audit_logs_org_module_time" },
+  { key: { organizationId: 1, userId: 1, createdAt: -1 }, name: "audit_logs_org_user_time" },
 ]);
 await syncTableCustomIndexes(moduleEncryptionAuditTable, [
   {

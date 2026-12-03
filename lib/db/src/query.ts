@@ -1,5 +1,6 @@
 import mongoose, { Schema, type ClientSession, type Model } from "mongoose";
 import { listMongoTables, type Field, type MongoTable } from "./schema/dsl";
+import { AUDIT_ROW_CAP, auditCaptures, recordAuditChange } from "./audit";
 
 export type Condition = {
   op: string;
@@ -451,6 +452,16 @@ class Mutation implements PromiseLike<any[]> {
   async run() {
     const Model = modelFor(this.table),
       filter = mongoFilter(this.condition, this.table);
+    const audit = auditCaptures(this.table.$name);
+    const snapshot = async (query: any, limit: number) =>
+      audit
+        ? (
+            await Model.find(query)
+              .limit(limit)
+              .session(this.session || null)
+              .lean({ getters: true })
+          ).map(plain)
+        : [];
     if (this.kind === "insert") {
       const values = Array.isArray(this.data) ? this.data : [this.data];
       const out = [];
@@ -461,15 +472,31 @@ class Mutation implements PromiseLike<any[]> {
         };
         out.push(plain(await new Model(doc).save({ session: this.session })));
       }
+      if (audit)
+        for (const row of out)
+          recordAuditChange(this.table.$name, "insert", null, row);
       return out;
     }
     if (this.kind === "update") {
+      // findOneAndUpdate (returning) touches one row; updateMany may touch many.
+      const before = await snapshot(filter, this.wantsRows ? 1 : AUDIT_ROW_CAP);
+      const recordAfter = async () => {
+        if (!before.length) return;
+        const after = await snapshot(
+          { id: { $in: before.map((row: any) => row.id) } },
+          before.length,
+        );
+        const byId = new Map(after.map((row: any) => [row.id, row]));
+        for (const row of before)
+          recordAuditChange(this.table.$name, "update", row, byId.get(row.id) ?? null);
+      };
       if (!this.wantsRows) {
         await Model.updateMany(
           filter,
           { $set: this.data },
           { session: this.session, runValidators: true },
         );
+        await recordAfter();
         return [];
       }
       const result = await Model.findOneAndUpdate(
@@ -477,8 +504,11 @@ class Mutation implements PromiseLike<any[]> {
         { $set: this.data },
         { new: true, session: this.session, runValidators: true },
       );
+      await recordAfter();
       return result ? [plain(result)] : [];
     }
+    for (const row of await snapshot(filter, AUDIT_ROW_CAP))
+      recordAuditChange(this.table.$name, "delete", row, null);
     const doomed = await Model.find(filter, { id: 1 })
       .session(this.session || null)
       .lean();

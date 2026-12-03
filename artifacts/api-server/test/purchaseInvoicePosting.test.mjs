@@ -127,3 +127,29 @@ test("an already fully posted invoice is left alone", async () => {
   assert.equal(data.journalEntriesTable.length, 1);
   assert.equal(data.accountsPayableTable.length, 1);
 });
+
+test("an older mismatched invoice is not posted until it is marked complete", async () => {
+  const data = fixture({
+    chartOfAccountsTable: accounts(),
+    purchaseInvoicesTable: [invoice(43, "SPK ENTERPRISES", 15000, { matchStatus: "Mismatch" })],
+  });
+  assert.equal(await postMatchedPurchaseInvoice(1, 43), null);
+  assert.equal((data.journalEntriesTable || []).length, 0);
+  assert.equal((data.accountsPayableTable || []).length, 0);
+
+  // "Mark as complete" approves posting regardless of the match.
+  data.purchaseInvoicesTable[0].postingApproved = true;
+  await postMatchedPurchaseInvoice(1, 43);
+  assert.equal(data.journalEntriesTable.length, 1);
+  assert.deepEqual(data.accountsPayableTable.map((bill) => [bill.sourceId, bill.amount]), [[43, 15000]]);
+});
+
+test("a mismatched invoice approved for posting at creation posts immediately", async () => {
+  const data = fixture({
+    chartOfAccountsTable: accounts(),
+    purchaseInvoicesTable: [invoice(44, "Senthil Paddy Straw", 42900, { matchStatus: "Partial Match", postingApproved: true })],
+  });
+  await postMatchedPurchaseInvoice(1, 44);
+  assert.equal(data.purchaseInvoicesTable[0].isPostedToLedger, true);
+  assert.equal(data.accountsPayableTable.length, 1);
+});

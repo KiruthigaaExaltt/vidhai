@@ -19,6 +19,8 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { DraftNumberInput } from "@/components/ui/draft-number-input";
+import { displayRate, rateFromAmount, roundMoney } from "@/lib/lineAmount";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import {
@@ -1261,13 +1263,15 @@ export function SalesDocumentForm({
       dueDate: validUntil,
       deliveryDate: validUntil,
       validUntil,
-      subtotal,
-      taxableAmount: subtotal,
-      cgstTotal: totalCgst,
-      sgstTotal: totalSgst,
-      igstTotal: totalIgst,
-      grandTotal,
-      balanceDue: grandTotal,
+      // Rates derived from a typed line amount carry many decimals; the stored
+      // document totals are always to the paisa.
+      subtotal: roundMoney(subtotal),
+      taxableAmount: roundMoney(subtotal),
+      cgstTotal: roundMoney(totalCgst),
+      sgstTotal: roundMoney(totalSgst),
+      igstTotal: roundMoney(totalIgst),
+      grandTotal: roundMoney(grandTotal),
+      balanceDue: roundMoney(grandTotal),
       paymentStatus: "Unpaid",
       restock: isReturn,
       discountAmount,
@@ -2292,7 +2296,7 @@ export function SalesDocumentForm({
                       UOM
                     </th>
                     <th className="w-36 min-w-36 px-4 py-3 text-left font-medium">
-                      Rate
+                      Unit Price
                     </th>
                     {isInterState ? (
                       <th className="w-32 min-w-32 px-4 py-3 text-left font-medium">
@@ -2308,6 +2312,9 @@ export function SalesDocumentForm({
                         </th>
                       </>
                     )}
+                    <th className="w-40 min-w-40 px-4 py-3 text-left font-medium">
+                      Amount (before tax)
+                    </th>
                     <th className="px-4 py-3 text-right font-medium">Tax</th>
                     <th className="px-4 py-3 text-right font-medium">Total</th>
                     <th className="px-4 py-3 w-10"></th>
@@ -2700,18 +2707,15 @@ export function SalesDocumentForm({
                           />
                         </td>
                         <td className="min-w-36 px-4 py-3 align-top">
-                          <Input
-                            type="number"
+                          <DraftNumberInput
+                            aria-label="Unit price"
                             min={0}
                             step="any"
-                            value={item.rate || ""}
+                            value={item.rate}
+                            format={(value) => String(displayRate(value))}
                             placeholder="0"
-                            onChange={(e) =>
-                              updateItem(
-                                item.id,
-                                "rate",
-                                Number(e.target.value),
-                              )
+                            onValueChange={(value) =>
+                              updateItem(item.id, "rate", Math.max(0, value))
                             }
                             className="h-9 w-full min-w-28 text-sm"
                           />
@@ -2781,6 +2785,27 @@ export function SalesDocumentForm({
                             </td>
                           </>
                         )}
+                        <td className="min-w-40 px-4 py-3 align-top">
+                          <DraftNumberInput
+                            aria-label="Line amount before tax"
+                            min={0}
+                            step="any"
+                            placeholder="0"
+                            value={roundMoney(activeQty * item.rate)}
+                            disabled={!(Number(activeQty) > 0)}
+                            title={
+                              Number(activeQty) > 0
+                                ? undefined
+                                : "Enter the quantity first"
+                            }
+                            onValueChange={(amount) => {
+                              const rate = rateFromAmount(amount, activeQty);
+                              if (rate != null)
+                                updateItem(item.id, "rate", Math.max(0, rate));
+                            }}
+                            className="h-9 w-full min-w-32 text-sm"
+                          />
+                        </td>
                         <td className="px-4 py-3 align-top text-right text-muted-foreground pt-5">
                           Rs {tax.toFixed(2)}
                         </td>

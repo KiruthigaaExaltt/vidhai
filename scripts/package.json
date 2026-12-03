@@ -19,6 +19,9 @@
     "development:uploads:migrate": "node --require ./tsx-windows.cjs --env-file=../artifacts/api-server/.env --import tsx ./src/migrate-upload-root.ts",
     "staging:uploads:migrate": "node --require ./tsx-windows.cjs --env-file=../artifacts/api-server/.env.staging --import tsx ./src/migrate-upload-root.ts",
     "production:uploads:migrate": "node --require ./tsx-windows.cjs --env-file=../artifacts/api-server/.env.production --import tsx ./src/migrate-upload-root.ts",
+    "groups:seed": "node --require ./tsx-windows.cjs --env-file=../artifacts/api-server/.env --import tsx ./src/seed-account-groups.ts",
+    "staging:groups:seed": "node --require ./tsx-windows.cjs --env-file=../artifacts/api-server/.env.staging --import tsx ./src/seed-account-groups.ts",
+    "production:groups:seed": "node --require ./tsx-windows.cjs --env-file=../artifacts/api-server/.env.production --import tsx ./src/seed-account-groups.ts",
     "migrate:mongodb": "tsx ./migrate-postgresql-to-mongodb.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },

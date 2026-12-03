@@ -25,10 +25,11 @@ import {
   vendorPaymentsTable,
 } from "@workspace/db";
 import { paginateQuery, paginationMetadata } from "../lib/pagination";
-import { postMatchedPurchaseInvoice } from "../lib/procurementAutomation";
+import { isPurchaseInvoicePostable, postMatchedPurchaseInvoice } from "../lib/procurementAutomation";
 import { effectivePermissions, getAuthUser } from "../lib/access";
 import { normalizePermissionKey } from "../lib/permissionCatalog";
 import { resolveUploadPath } from "../lib/uploadStorage";
+import { groupMovement, isTransactionGroup, prepareGroupInput, resolveTransactionGroup, STATEMENT_HEADS } from "../lib/accountGroups";
 import { addBankChargeLines, bankCashExportRow, buildBankChargeJournalLines, paymentDetails, paymentMethods, paymentMoney, prepareBankCash } from "../lib/accountPayments";
 const router = Router(),
   m = (v: any) => {
@@ -286,6 +287,21 @@ function historySource(sourceType: any) {
   if (value.includes("payable") || value.includes("purchase") || value.includes("vendor")) return "Payables";
   if (value.includes("receivable") || value.includes("sales") || value.includes("customer")) return "Receivables";
   return "Manual";
+}
+// Shows the Bank & Cash group on each history line that came from one.
+async function attachGroupNames(org: number, accounts: any[]) {
+  const { bankCashTransactionsTable } = await accountTables();
+  const [bankRows, groups] = await Promise.all([
+    db.select().from(bankCashTransactionsTable).where(eq(bankCashTransactionsTable.organizationId, org)),
+    transactionGroups(org),
+  ]);
+  const groupName = new Map(groups.map((group: any) => [Number(group.id), String(group.name)]));
+  const byEntry = new Map((bankRows as any[]).filter((row) => row.groupId).map((row) => [Number(row.id), groupName.get(Number(row.groupId)) || ""]));
+  for (const account of accounts)
+    for (const line of account.lines || []) {
+      const entryId = Number(line.metadata?.bankCashTransactionId || 0);
+      if (entryId && String(line.sourceType || "").startsWith("Bank Cash Transaction")) line.groupName = byEntry.get(entryId) || "";
+    }
 }
 function decorateHistoryLines(accounts: any[], receivables: any[], payables: any[], salesPayments: any[] = [], vendorPayments: any[] = [], clients: any[] = []) {
   const arById = new Map(receivables.map((row: any) => [Number(row.id), row]));
@@ -825,6 +841,7 @@ async function coa(org: number) {
   await resetGstAccount("Output SGST", purchaseGstLines("sgst"));
   await resetGstAccount("Output IGST", purchaseGstLines("igst"));
   decorateHistoryLines(rows as any[], receivableRows as any[], payableRows as any[], salesPaymentRows as any[], vendorPaymentRows as any[], await contactsFor());
+  await attachGroupNames(org, rows as any[]);
   return rows;
 }
 function assertJournalBalanced(lines: Array<{ debit?: number; credit?: number }>) {
@@ -1164,9 +1181,7 @@ async function automate(org: number) {
   }
   for (const x of await db.select().from(purchaseInvoicesTable)) {
     await postMatchedPurchaseInvoice(org, Number(x.id));
-    if (
-      ["2-Way Match", "3-Way Match", "Matched"].includes(String(x.matchStatus))
-    ) {
+    if (isPurchaseInvoicePostable(x)) {
       const linkedBills = await db
         .select()
         .from(accountsPayableTable)
@@ -1477,7 +1492,7 @@ router.get("/payable-documents", async (r: any, s): Promise<any> => {
   const linkedInvoiceIds = new Set((payables as any[]).filter((row) => row.sourceType === "Purchase Invoice" && row.sourceId).map((row) => Number(row.sourceId)));
   const rows = (invoices as any[])
     .filter((invoice) => Number(invoice.vendorId) === (vendorId || Number(invoice.vendorId)))
-    .filter((invoice) => ["2-Way Match", "3-Way Match", "Matched"].includes(String(invoice.matchStatus || "")))
+    .filter((invoice) => isPurchaseInvoicePostable(invoice))
     .filter((invoice) => !["Paid", "Cancelled", "Rejected"].includes(String(invoice.status || "")))
     .filter((invoice) => !linkedInvoiceIds.has(Number(invoice.id)))
     .map((invoice) => {
@@ -1682,10 +1697,15 @@ router.post("/bank-cash-transactions/import", async (r: any, s): Promise<any> =>
   const accounts = (await coa(r.acc.org)).filter((account: any) => account.isActive !== false);
   const { bankCashTransactionsTable } = await accountTables();
   const clients = await contactsFor();
+  const groups = await transactionGroups(r.acc.org);
   const prepared = rows.map((row: any, i: number) => {
     try {
       if (!String(row.mode || row.type || "").trim()) throw new Error("Type is required");
-      return { ...prepareBankCash(row, accounts, clients), transactionTypeName: String(row.transactionTypeName || "Bank/Cash Transaction").trim() };
+      return {
+        ...prepareBankCash(row, accounts, clients),
+        groupId: resolveTransactionGroup(row.groupId ?? row.group ?? row.groupName, groups, true),
+        transactionTypeName: String(row.transactionTypeName || "Bank/Cash Transaction").trim(),
+      };
     } catch (error: any) {
       importError(errors, rowNo(row, i), "Payment", error.message);
       return null;
@@ -1905,15 +1925,21 @@ router.get("/bank-cash-accounts", async (r: any, s): Promise<any> => {
   const accounts = await coa(r.acc.org);
   s.json(accounts.filter((account: any) => account.isActive !== false));
 });
+async function transactionGroups(org: number) {
+  const { accountGroupsTable } = await accountTables();
+  return (await db.select().from(accountGroupsTable).where(eq(accountGroupsTable.organizationId, org))).filter(isTransactionGroup);
+}
 async function bankCashRows(org: number, query: any = {}) {
   const { bankCashTransactionsTable } = await accountTables();
   const rows = (await db.select().from(bankCashTransactionsTable).where(eq(bankCashTransactionsTable.organizationId, org))).filter(dateRangeFilter(query, "transactionDate"));
   const docs = await documentsFor("bank-cash", rows.map((row: any) => Number(row.id)));
-  const [accounts, clients] = await Promise.all([
-    db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, org)), contactsFor(),
+  const [accounts, clients, groups] = await Promise.all([
+    db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, org)), contactsFor(), transactionGroups(org),
   ]);
   const byId = (id: any) => accounts.find((account: any) => Number(account.id) === Number(id));
+  const groupById = new Map(groups.map((group: any) => [Number(group.id), group]));
   return rows.map((row: any) => {
+    const group = row.groupId ? groupById.get(Number(row.groupId)) : undefined;
     const account = byId(row.bankCashAccountId), counter = byId(row.transferToAccountId || row.counterAccountId);
     const creditContact = clients.find((contact: any) => Number(contact.id) === Number(row.creditContactId));
     const debitContact = clients.find((contact: any) => Number(contact.id) === Number(row.debitContactId));
@@ -1924,7 +1950,8 @@ async function bankCashRows(org: number, query: any = {}) {
       creditContactName: creditContact?.name || "", creditContactDisplay: creditContact ? contactOptionLabel(creditContact) : "",
       debitContactName: debitContact?.name || "", debitContactDisplay: debitContact ? contactOptionLabel(debitContact) : "",
       paymentMethod: row.paymentMethod || "", period: row.period || "", bankCharges: m(row.bankCharges), transactionFees: m(row.transactionFees),
-      notes: row.remarks || "", documents: docs.get(Number(row.id)) || []
+      notes: row.remarks || "", documents: docs.get(Number(row.id)) || [],
+      groupId: group ? Number(group.id) : null, groupName: group?.name || "", groupStatementHead: group?.statementHead || "",
     };
   }).sort((a: any, b: any) => String(b.transactionDate).localeCompare(String(a.transactionDate)) || Number(b.id) - Number(a.id));
 }
@@ -1934,7 +1961,11 @@ router.get("/bank-cash-transactions/options", async (r: any, s): Promise<any> =>
   const clients = await contactsFor();
   s.json({
     accounts: accounts.map((account: any) => ({ id: account.id, accountCode: account.accountCode, accountName: account.accountName, accountType: account.accountType, isActive: account.isActive, isBankCash: account.isBankCash })),
-    clients: clients.map((client: any) => ({ id: client.id, name: client.name, type: client.type || "client", contactCode: client.contactCode || "", displayName: contactOptionLabel(client) })), paymentMethods
+    clients: clients.map((client: any) => ({ id: client.id, name: client.name, type: client.type || "client", contactCode: client.contactCode || "", displayName: contactOptionLabel(client) })), paymentMethods,
+    groups: (await transactionGroups(r.acc.org))
+      .filter((group: any) => group.isActive !== false)
+      .map((group: any) => ({ id: group.id, name: group.name, statementHead: group.statementHead || "" }))
+      .sort((a: any, b: any) => a.name.localeCompare(b.name)),
   });
 });
 router.get("/bank-cash-transactions", async (r: any, s): Promise<any> => {
@@ -1949,12 +1980,17 @@ router.get("/bank-cash-transactions", async (r: any, s): Promise<any> => {
 async function createBankCash(r: any, s: any, source: "bank-cash" | "opening-balance") {
   const accounts = await coa(r.acc.org);
   let input: ReturnType<typeof prepareBankCash>;
-  try { input = prepareBankCash(r.body, accounts, await contactsFor(), day()); }
-  catch (error: any) { return s.status(400).json({ error: error.message }); }
   const isOpening = source === "opening-balance";
+  let groupId: number | null;
+  try {
+    input = prepareBankCash(r.body, accounts, await contactsFor(), day());
+    groupId = resolveTransactionGroup(r.body.groupId, await transactionGroups(r.acc.org), !isOpening);
+  }
+  catch (error: any) { return s.status(400).json({ error: error.message }); }
   const { bankCashTransactionsTable } = await accountTables();
   const [row] = await db.insert(bankCashTransactionsTable).values({
     ...input,
+    groupId,
     organizationId: r.acc.org,
     transactionTypeId: r.body.transactionTypeId || null,
     transactionTypeName: isOpening ? "Opening Balance" : String(r.body.transactionTypeName || r.body.typeName || "Bank/Cash Transaction"),
@@ -1992,7 +2028,7 @@ async function approveBankCash(r: any, s: any) {
   const accounts = await coa(r.acc.org);
   const byId = (id: any) => accounts.find((a: any) => Number(a.id) === Number(id));
   const bank = byId(entry.bankCashAccountId), transferTo = byId(entry.transferToAccountId), counter = byId(entry.counterAccountId);
-  const cash = accounts.find((a: any) => a.accountCode === "1030"), capital = accounts.find((a: any) => a.accountCode === "3000"), miscExpense = accounts.find((a: any) => a.accountCode === "5160");
+  const cash = accounts.find((a: any) => a.accountCode === "1030"), capital = accounts.find((a: any) => a.accountCode === "3000");
   if (!bank || bank.isActive === false || (entry.counterAccountId && (!counter || counter.isActive === false)) || (entry.transferToAccountId && (!transferTo || transferTo.isActive === false)))
     return s.status(400).json({ error: "Choose valid active transaction accounts before approval" });
   const mode = String(entry.mode || "Credit").toLowerCase();
@@ -2003,11 +2039,15 @@ async function approveBankCash(r: any, s: any) {
     if (!transferTo) return s.status(400).json({ error: "Transfer destination account is missing" });
     lines = [{ accountId: transferTo.id, debit: m(entry.amount) }, { accountId: bank.id, credit: m(entry.amount) }];
   } else if (mode === "debit") {
-    const debitAccount = counter || miscExpense;
-    if (!debitAccount) return s.status(400).json({ error: "Debit counter account is missing" });
+    // No default Misc Expense: the entry must name its counter account.
+    const debitAccount = counter;
+    if (!debitAccount) return s.status(400).json({ error: "Choose a Counter Account for this payment before approval (use Classify)" });
     lines = [{ accountId: debitAccount.id, debit: m(entry.amount) }, { accountId: bank.id, credit: m(entry.amount) }];
   } else {
-    const creditAccount = entry.transactionTypeName === "Opening Balance" ? (bank.accountType === "Asset" || bank.accountType === "Expense" ? capital : bank) : counter || capital;
+    // Only legacy Opening Balance entries post against Capital; a receipt must
+    // name its counter account.
+    const creditAccount = entry.transactionTypeName === "Opening Balance" ? (bank.accountType === "Asset" || bank.accountType === "Expense" ? capital : bank) : counter;
+    if (!creditAccount && entry.transactionTypeName !== "Opening Balance") return s.status(400).json({ error: "Choose a Counter Account for this receipt before approval (use Classify)" });
     const debitAccount = entry.transactionTypeName === "Opening Balance" && creditAccount?.id === bank.id ? cash : bank;
     if (!creditAccount || !debitAccount) return s.status(400).json({ error: "Opening balance counter account is missing" });
     lines = [{ accountId: debitAccount.id, debit: m(entry.amount) }, { accountId: creditAccount.id, credit: m(entry.amount) }];
@@ -2180,6 +2220,163 @@ async function rejectBankCash(r: any, s: any) {
   s.json(updated);
 }
 router.post("/bank-cash-transactions/:id/reject", rejectBankCash);
+
+// ── Groups ─────────────────────────────────────────────────────────────────
+// A group is a reporting label on Bank & Cash entries; see lib/accountGroups.
+const UNGROUPED = "ungrouped";
+// Bank & Cash entries a group statement covers (legacy opening balances and
+// rejected entries never count).
+const groupableBankCash = (row: any) =>
+  row.transactionTypeName !== "Opening Balance" && row.approvalStatus !== "Rejected";
+async function groupUsage(org: number) {
+  const { bankCashTransactionsTable } = await accountTables();
+  const rows = await db.select().from(bankCashTransactionsTable).where(eq(bankCashTransactionsTable.organizationId, org));
+  const usage = new Map<number, number>();
+  for (const row of rows as any[])
+    if (row.groupId) usage.set(Number(row.groupId), (usage.get(Number(row.groupId)) || 0) + 1);
+  return { rows: rows as any[], usage };
+}
+router.get("/groups/statement-heads", async (r: any, s): Promise<any> => {
+  if (!need(r, s, "accounts.groups.view")) return;
+  s.json(STATEMENT_HEADS);
+});
+router.get("/groups/master", async (r: any, s): Promise<any> => {
+  if (!need(r, s, "accounts.groups.view")) return;
+  const [groups, { usage }] = await Promise.all([transactionGroups(r.acc.org), groupUsage(r.acc.org)]);
+  s.json(groups
+    .map((group: any) => ({ ...group, usageCount: usage.get(Number(group.id)) || 0 }))
+    .sort((a: any, b: any) => String(a.name).localeCompare(String(b.name))));
+});
+router.post("/groups", async (r: any, s): Promise<any> => {
+  if (!need(r, s, "accounts.groups.create")) return;
+  const { accountGroupsTable } = await accountTables();
+  let patch: Record<string, any>;
+  try { patch = prepareGroupInput(r.body, await transactionGroups(r.acc.org), null, 0); }
+  catch (error: any) { return s.status(400).json({ error: error.message }); }
+  const [row] = await db.insert(accountGroupsTable).values({
+    organizationId: r.acc.org, ...patch, groupKind: "transaction", tallyGroupName: "",
+    isSystem: false, isActive: true, createdByUserId: Number(r.acc.user.id),
+  }).returning();
+  s.status(201).json({ ...row, usageCount: 0 });
+});
+router.patch("/groups/:id", async (r: any, s): Promise<any> => {
+  if (!need(r, s, "accounts.groups.update")) return;
+  const { accountGroupsTable } = await accountTables();
+  const groups = await transactionGroups(r.acc.org);
+  const existing = groups.find((group: any) => Number(group.id) === Number(r.params.id));
+  if (!existing) return s.status(404).json({ error: "Group not found" });
+  const usage = (await groupUsage(r.acc.org)).usage.get(Number(existing.id)) || 0;
+  let patch: Record<string, any>;
+  try { patch = prepareGroupInput(r.body, groups, existing, usage); }
+  catch (error: any) { return s.status(400).json({ error: error.message }); }
+  const [row] = await db.update(accountGroupsTable).set({ ...patch, updatedAt: new Date() }).where(eq(accountGroupsTable.id, existing.id)).returning();
+  s.json({ ...row, usageCount: usage });
+});
+router.delete("/groups/:id", async (r: any, s): Promise<any> => {
+  if (!need(r, s, "accounts.groups.delete")) return;
+  const { accountGroupsTable } = await accountTables();
+  const existing = (await transactionGroups(r.acc.org)).find((group: any) => Number(group.id) === Number(r.params.id));
+  if (!existing) return s.status(404).json({ error: "Group not found" });
+  const usage = (await groupUsage(r.acc.org)).usage.get(Number(existing.id)) || 0;
+  if (usage) return s.status(409).json({ error: `"${existing.name}" is used in ${usage} transaction${usage === 1 ? "" : "s"}. Deactivate it instead of deleting.` });
+  await db.delete(accountGroupsTable).where(eq(accountGroupsTable.id, existing.id));
+  s.json({ deleted: true });
+});
+// Per-group totals for the period; amounts count approved (posted) entries,
+// pending ones are only counted. Transaction lists load per group on demand.
+router.get("/groups/summary", async (r: any, s): Promise<any> => {
+  if (!need(r, s, "accounts.groups.view")) return;
+  let inRange: (row: any) => boolean;
+  try { inRange = dateRangeFilter(r.query, "transactionDate"); }
+  catch (error: any) { return s.status(error.status || 400).json({ error: error.message }); }
+  const wanted = new Set(String(r.query.groupIds || "").split(",").map((v) => v.trim()).filter(Boolean));
+  const [groups, { rows }] = await Promise.all([transactionGroups(r.acc.org), groupUsage(r.acc.org)]);
+  const known = new Set(groups.map((group: any) => Number(group.id)));
+  const totals = new Map<string, any>();
+  const bucket = (key: string) => {
+    if (!totals.has(key)) totals.set(key, { count: 0, pendingCount: 0, inflow: 0, outflow: 0, transfer: 0 });
+    return totals.get(key);
+  };
+  for (const row of rows.filter(groupableBankCash).filter(inRange)) {
+    const key = row.groupId && known.has(Number(row.groupId)) ? String(row.groupId) : UNGROUPED;
+    const total = bucket(key);
+    if (row.approvalStatus !== "Approved") { total.pendingCount += 1; continue; }
+    const move = groupMovement(row);
+    total.count += 1;
+    total.inflow = m(total.inflow + move.inflow);
+    total.outflow = m(total.outflow + move.outflow);
+    total.transfer = m(total.transfer + move.transfer);
+  }
+  const summary = (key: string, group: any) => {
+    const total = totals.get(key) || { count: 0, pendingCount: 0, inflow: 0, outflow: 0, transfer: 0 };
+    return { ...total, net: m(total.inflow - total.outflow), ...group };
+  };
+  const list = groups
+    .filter((group: any) => !wanted.size || wanted.has(String(group.id)))
+    .map((group: any) => summary(String(group.id), {
+      key: String(group.id), id: group.id, name: group.name, statementHead: group.statementHead || "", isActive: group.isActive !== false,
+    }))
+    // Inactive groups appear only when they have activity in the period.
+    .filter((group: any) => group.isActive || group.count || group.pendingCount)
+    .sort((a: any, b: any) => String(a.name).localeCompare(String(b.name)));
+  if (!wanted.size || wanted.has(UNGROUPED))
+    list.push(summary(UNGROUPED, { key: UNGROUPED, id: null, name: "Ungrouped", statementHead: "", isActive: true }));
+  s.json(list);
+});
+router.get("/groups/:id/transactions", async (r: any, s): Promise<any> => {
+  if (!need(r, s, "accounts.groups.view")) return;
+  const ungrouped = r.params.id === UNGROUPED;
+  const groups = await transactionGroups(r.acc.org);
+  const known = new Set(groups.map((group: any) => Number(group.id)));
+  if (!ungrouped && !known.has(Number(r.params.id))) return s.status(404).json({ error: "Group not found" });
+  let rows: any[];
+  try { rows = await bankCashRows(r.acc.org, r.query); }
+  catch (error: any) { return s.status(error.status || 500).json({ error: error.message }); }
+  let running = 0;
+  const items = rows
+    .filter(groupableBankCash)
+    .filter((row: any) => ungrouped
+      ? !row.groupId || !known.has(Number(row.groupId))
+      : Number(row.groupId) === Number(r.params.id))
+    .sort((a: any, b: any) => String(a.transactionDate).localeCompare(String(b.transactionDate)) || Number(a.id) - Number(b.id))
+    .map((row: any) => {
+      const move = groupMovement(row);
+      const posted = row.approvalStatus === "Approved";
+      if (posted) running = m(running + move.inflow - move.outflow);
+      return {
+        id: row.id, transactionDate: row.transactionDate, reference: row.reference, mode: row.mode,
+        accountName: row.accountName, accountDisplay: row.accountDisplay, counterAccountDisplay: row.counterAccountDisplay,
+        partyName: row.creditContactName || row.debitContactName || row.clientName || "",
+        paymentMethod: row.paymentMethod, notes: row.remarks || "", approvalStatus: row.approvalStatus,
+        ...move, runningNet: posted ? running : null,
+      };
+    });
+  s.json(items);
+});
+// Sets the group of an entry (allowed at any status: it is a reporting
+// label) and, while the entry awaits approval, its counter account.
+router.patch("/bank-cash-transactions/:id/classify", async (r: any, s): Promise<any> => {
+  if (!need(r, s, "accounts.bank_cash.update")) return;
+  const { bankCashTransactionsTable } = await accountTables();
+  const [entry] = await db.select().from(bankCashTransactionsTable).where(eq(bankCashTransactionsTable.id, Number(r.params.id))).limit(1);
+  if (!entry || Number(entry.organizationId) !== Number(r.acc.org)) return s.status(404).json({ error: "Bank/cash transaction not found" });
+  if (entry.approvalStatus === "Rejected") return s.status(409).json({ error: "A rejected transaction cannot be changed" });
+  const patch: Record<string, any> = {};
+  try {
+    if (r.body.groupId !== undefined) patch.groupId = resolveTransactionGroup(r.body.groupId, await transactionGroups(r.acc.org), true);
+    if (r.body.counterAccountId !== undefined && Number(r.body.counterAccountId) !== Number(entry.counterAccountId || 0)) {
+      if (entry.approvalStatus !== "Pending Approval") throw new Error("The counter account of a posted transaction cannot be changed");
+      if (String(entry.mode).toLowerCase() === "transfer") throw new Error("Transfers have no counter account");
+      const account = (await coa(r.acc.org)).find((a: any) => Number(a.id) === Number(r.body.counterAccountId) && a.isActive !== false);
+      if (!account) throw new Error("Counter Account: choose a valid active COA account");
+      if (Number(account.id) === Number(entry.bankCashAccountId)) throw new Error("Counter Account must be different from Account Name");
+      patch.counterAccountId = Number(account.id);
+    }
+  } catch (error: any) { return s.status(400).json({ error: error.message }); }
+  if (!Object.keys(patch).length) return s.json(entry);
+  const [updated] = await db.update(bankCashTransactionsTable).set({ ...patch, updatedAt: new Date() }).where(eq(bankCashTransactionsTable.id, entry.id)).returning();
+  s.json(updated);
+});
 // DISABLED: Opening Balances rejection uses Bank & Cash routes now.
 router.get("/files/:sourceType/:file", async (r: any, s): Promise<any> => {
   if (!need(r, s, "accounts.bank_cash.view")) return;
@@ -2599,7 +2796,7 @@ for (const c of [
         const [invoice] = await db.select().from(purchaseInvoicesTable).where(and(eq(purchaseInvoicesTable.organizationId, r.acc.org), eq(purchaseInvoicesTable.id, Number(r.body.sourceId)))).limit(1);
         if (!invoice) return s.status(400).json({ error: "Purchase invoice was not found" });
         if (Number(invoice.vendorId) !== Number(vendor.id)) return s.status(400).json({ error: "Purchase invoice does not belong to the selected vendor" });
-        if (!["2-Way Match", "3-Way Match", "Matched"].includes(String(invoice.matchStatus || ""))) return s.status(400).json({ error: "Only matched purchase invoices can be linked to Payables" });
+        if (!isPurchaseInvoicePostable(invoice)) return s.status(400).json({ error: "Only matched or completed purchase invoices can be linked to Payables" });
         if (["Paid", "Cancelled", "Rejected"].includes(String(invoice.status || ""))) return s.status(400).json({ error: "Only unpaid or partially paid purchase invoices can be linked" });
         if (existing.some((entry: any) => entry.sourceType === "Purchase Invoice" && Number(entry.sourceId) === Number(invoice.id))) return s.status(409).json({ error: "This purchase invoice is already linked to Payables" });
         r.body.billNumber = invoice.invoiceNumber;

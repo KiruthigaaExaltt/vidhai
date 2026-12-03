@@ -53,6 +53,7 @@ import Crew from "@/pages/crew";
 import CrewPay from "@/pages/crewpay";
 import Accounts from "@/pages/accounts";
 import NotificationsPage from "@/pages/notifications";
+import AuditLogsPage from "@/pages/audit-logs";
 import { NotificationProvider } from "@/notifications/NotificationProvider";
 import ModuleEncryptionGate from "@/components/security/ModuleEncryptionGate";
 import { Shell } from "@/components/layout/Shell";
@@ -71,6 +72,7 @@ const ACCOUNT_VIEW_PERMISSIONS = [
   "accounts.accounts_receivable.view",
   "accounts.journal_entries.view",
   "accounts.financial_statements.view",
+  "accounts.groups.view",
 ];
 const INVENTORY_VIEW_PERMISSIONS = [
   "inventory.stock.view",
@@ -232,6 +234,10 @@ function Router() {
 
       <Route path="/notifications">
         <ProtectedRoute component={NotificationsPage} />
+      </Route>
+
+      <Route path="/audit-logs">
+        <ProtectedRoute component={AuditLogsPage} permission="settings.audit_logs.view" />
       </Route>
 
       <Route path="/dashboard">

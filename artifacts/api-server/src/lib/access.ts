@@ -159,6 +159,8 @@ export function requireModulePermission(
     const scope =
       typeof resolveScope === "function" ? resolveScope(req) : resolveScope;
     if (!scope) return next();
+    // The first module scope a request resolves to names it in the audit log.
+    (req as any).auditScope ||= scope;
     const action = permissionAction(req);
     const requestedPermission = `${scope}.${action}`;
     let fallbackAction = "view";

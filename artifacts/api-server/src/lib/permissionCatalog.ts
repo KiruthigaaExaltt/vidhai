@@ -183,6 +183,7 @@ export const permissionCatalog: PermissionCatalogRow[] = [
   },
   // DISABLED: Accounts Masters submodule is commented out for all users.
   // DISABLED: Opening Balances is handled through Bank & Cash.
+  { module: "Accounts - Groups", key: "accounts.groups", actions: crud },
   { module: "Accounts - Bank & Cash", key: "accounts.bank_cash", actions: [...crud, "approve", "reject", "import", "export", "upload", "download"] },
   { module: "Accounts - Tally", key: "accounts.tally", actions: ["view", "import", "export", "download"] },
   { module: "Vehicle Fleet", key: "fleet.vehicles", actions: [...crud, "notification"] },
@@ -275,6 +276,7 @@ export const permissionCatalog: PermissionCatalogRow[] = [
     actions: ["view", "manage_settings"],
   },
   { module: "Settings — Locations", key: "settings.locations", actions: crud },
+  { module: "Settings — Audit Logs", key: "settings.audit_logs", actions: ["view"] },
 ];
 const notificationScopes = new Set([
   "task.task_board",

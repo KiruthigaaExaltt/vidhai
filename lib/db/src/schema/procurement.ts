@@ -224,6 +224,14 @@ export const purchaseInvoicesTable = mongoTable("purchase_invoices", {
     .notNull()
     .default("0"),
   matchStatus: text("match_status").notNull().default("Mismatch"),
+  // Posting no longer depends on matching the PO/GRN. Invoices created after
+  // that change are approved for posting on creation; older mismatched
+  // invoices stay unposted until someone uses "Mark as complete".
+  postingApproved: boolean("posting_approved").notNull().default(false),
+  markedCompleteAt: timestamp("marked_complete_at", { withTimezone: true }),
+  markedCompleteByUserId: integer("marked_complete_by_user_id").references(
+    () => usersTable.id,
+  ),
   lineItems: json("line_items").notNull().default([]),
   invoiceDate: text("invoice_date").notNull(),
   paymentDueDays: integer("payment_due_days").notNull().default(30),

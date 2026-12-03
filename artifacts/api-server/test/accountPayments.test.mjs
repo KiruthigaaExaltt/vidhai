@@ -13,7 +13,7 @@ const clients = [
   { id: 7, name: "AK-MUSHROOMS", contactCode: "C007", type: "client" },
   { id: 8, name: "A M Orgo Tech", contactCode: "V008", type: "vendor" },
 ];
-const base = { mode: "Credit", bankCashAccountId: 1, creditName: "AK-MUSHROOMS", amount: "100", transactionDate: "2026-09-07" };
+const base = { mode: "Credit", bankCashAccountId: 1, counterAccountId: 2, creditName: "AK-MUSHROOMS", amount: "100", transactionDate: "2026-09-07" };
 
 test("explicit account IDs are not confused with another account's code", () => {
   const colliding = [...accounts, { id: 99, accountCode: "1", accountName: "Different account", isActive: true }];
@@ -22,41 +22,41 @@ test("explicit account IDs are not confused with another account's code", () => 
 
 test("explicit invalid client IDs cannot silently become an unassigned payment", () => {
   for (const clientId of [0, -1, false, "unknown"])
-    assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccountId: 1, amount: "100", transactionDate: "2026-09-07", clientId }, accounts, clients), /Client|Credit Name/i);
+    assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccountId: 1, counterAccountId: 2, amount: "100", transactionDate: "2026-09-07", clientId }, accounts, clients), /Client|Credit Name/i);
 });
 
 test("Credit mode requires valid CRM Credit Name (accepts Customer or Vendor); Debit Name not required", () => {
-  const rowClient = prepareBankCash({ mode: "Credit", bankCashAccountId: 1, creditName: "AK-MUSHROOMS", amount: "100", transactionDate: "2026-09-07" }, accounts, clients);
+  const rowClient = prepareBankCash({ mode: "Credit", bankCashAccountId: 1, counterAccountId: 2, creditName: "AK-MUSHROOMS", amount: "100", transactionDate: "2026-09-07" }, accounts, clients);
   assert.equal(rowClient.mode, "Credit");
   assert.equal(rowClient.creditContactId, 7);
   assert.equal(rowClient.debitContactId, null);
   assert.equal(rowClient.clientId, 7);
 
-  const rowVendor = prepareBankCash({ mode: "Credit", bankCashAccountId: 1, creditName: "A M Orgo Tech", amount: "100", transactionDate: "2026-09-07" }, accounts, clients);
+  const rowVendor = prepareBankCash({ mode: "Credit", bankCashAccountId: 1, counterAccountId: 2, creditName: "A M Orgo Tech", amount: "100", transactionDate: "2026-09-07" }, accounts, clients);
   assert.equal(rowVendor.mode, "Credit");
   assert.equal(rowVendor.creditContactId, 8);
   assert.equal(rowVendor.debitContactId, null);
   assert.equal(rowVendor.clientId, 8);
 
-  assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccountId: 1, amount: "100", transactionDate: "2026-09-07" }, accounts, clients), /Credit Name/);
-  assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccountId: 1, creditName: "Invalid Contact", amount: "100", transactionDate: "2026-09-07" }, accounts, clients), /Credit Name/);
+  assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccountId: 1, counterAccountId: 2, amount: "100", transactionDate: "2026-09-07" }, accounts, clients), /Credit Name/);
+  assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccountId: 1, counterAccountId: 2, creditName: "Invalid Contact", amount: "100", transactionDate: "2026-09-07" }, accounts, clients), /Credit Name/);
 });
 
 test("Debit mode requires valid CRM Debit Name (accepts Customer or Vendor); Credit Name not required", () => {
-  const rowClient = prepareBankCash({ mode: "Debit", bankCashAccountId: 1, debitName: "AK-MUSHROOMS", amount: "100", transactionDate: "2026-09-07" }, accounts, clients);
+  const rowClient = prepareBankCash({ mode: "Debit", bankCashAccountId: 1, counterAccountId: 2, debitName: "AK-MUSHROOMS", amount: "100", transactionDate: "2026-09-07" }, accounts, clients);
   assert.equal(rowClient.mode, "Debit");
   assert.equal(rowClient.debitContactId, 7);
   assert.equal(rowClient.creditContactId, null);
   assert.equal(rowClient.clientId, 7);
 
-  const rowVendor = prepareBankCash({ mode: "Debit", bankCashAccountId: 1, debitName: "A M Orgo Tech", amount: "100", transactionDate: "2026-09-07" }, accounts, clients);
+  const rowVendor = prepareBankCash({ mode: "Debit", bankCashAccountId: 1, counterAccountId: 2, debitName: "A M Orgo Tech", amount: "100", transactionDate: "2026-09-07" }, accounts, clients);
   assert.equal(rowVendor.mode, "Debit");
   assert.equal(rowVendor.debitContactId, 8);
   assert.equal(rowVendor.creditContactId, null);
   assert.equal(rowVendor.clientId, 8);
 
-  assert.throws(() => prepareBankCash({ mode: "Debit", bankCashAccountId: 1, amount: "100", transactionDate: "2026-09-07" }, accounts, clients), /Debit Name/);
-  assert.throws(() => prepareBankCash({ mode: "Debit", bankCashAccountId: 1, debitName: "Nonexistent", amount: "100", transactionDate: "2026-09-07" }, accounts, clients), /Debit Name/);
+  assert.throws(() => prepareBankCash({ mode: "Debit", bankCashAccountId: 1, counterAccountId: 2, amount: "100", transactionDate: "2026-09-07" }, accounts, clients), /Debit Name/);
+  assert.throws(() => prepareBankCash({ mode: "Debit", bankCashAccountId: 1, counterAccountId: 2, debitName: "Nonexistent", amount: "100", transactionDate: "2026-09-07" }, accounts, clients), /Debit Name/);
 });
 
 test("Transfer requires From and To accounts, accepts empty names or valid CRM names (customer or vendor)", () => {
@@ -95,6 +95,17 @@ test("invalid accounts, clients, methods, modes and real calendar dates are reje
   assert.throws(() => prepareBankCash({ ...base, creditName: "Client A" }, accounts, [...clients, { ...clients[0], id: 8 }]), /unambiguous/);
 });
 
+test("Credit and Debit entries must name a counter account; it cannot be the bank account itself", () => {
+  const { counterAccountId: _omit, ...withoutCounter } = base;
+  assert.throws(() => prepareBankCash(withoutCounter, accounts, clients), /Counter Account/);
+  assert.throws(() => prepareBankCash({ ...withoutCounter, mode: "Debit", debitName: "AK-MUSHROOMS" }, accounts, clients), /Counter Account/);
+  assert.throws(() => prepareBankCash({ ...base, counterAccountId: 1 }, accounts, clients), /different/);
+  // Legacy opening balances post against Capital and keep working without one.
+  assert.equal(prepareBankCash({ ...withoutCounter, transactionTypeName: "Opening Balance" }, accounts, clients).counterAccountId, null);
+  // Transfers use the destination account instead.
+  assert.equal(prepareBankCash({ mode: "Transfer", bankCashAccountId: 1, transferToAccountId: 2, amount: "5", transactionDate: "2026-09-07" }, accounts, clients).counterAccountId, null);
+});
+
 test("invalid amounts and optional fees are not silently coerced to zero", () => {
   for (const key of ["amount", "bankCharges", "transactionFees"]) {
     for (const value of ["abc", "NaN", "Infinity", "-1", true, {}, "1,000", "0x10"])
@@ -120,7 +131,7 @@ test("bank charges balance receipts, payments and transfers; fees stay informati
 test("old seven-column Excel format still maps and validates", () => {
   const rows = parseBankCashSheet([
     ["Type *", "From Chart Of Account *", "Counter Account", "Amount *", "Date *", "Reference", "Remarks"],
-    ["Credit", "Test Bank", "", "100", "2026-09-07", "INV-OLD", "Legacy notes"],
+    ["Credit", "Test Bank", "Other Bank", "100", "2026-09-07", "INV-OLD", "Legacy notes"],
   ]);
   const row = prepareBankCash({ ...rows[0], creditName: "Client A" }, accounts, clients);
   assert.equal(row.reference, "INV-OLD");
@@ -131,8 +142,8 @@ test("old seven-column Excel format still maps and validates", () => {
 test("reordered new headers, Credit Name / Debit Name aliases and missing optional columns", () => {
   for (const reference of ["Reference", "Reference ID", "Invoice Number", "Document Reference", "Reference ID / Invoice Number"]) {
     const rows = parseBankCashSheet([
-      ["Notes", "Payment Date", "Account Name", reference, "Type", "Amount", "Payment Mode", "Credit Name", "Bank Charges", "Transaction Fees", "Period"],
-      ["hello", "2026-09-07", "Test Bank", "INV", "Credit", "100", "Cash", "Client A", "", "", "Sep"],
+      ["Notes", "Payment Date", "Account Name", reference, "Type", "Amount", "Payment Mode", "Credit Name", "Bank Charges", "Transaction Fees", "Period", "Counter Account"],
+      ["hello", "2026-09-07", "Test Bank", "INV", "Credit", "100", "Cash", "Client A", "", "", "Sep", "1002 - Other Bank"],
     ]);
     const row = prepareBankCash(rows[0], accounts, clients);
     assert.equal(row.reference, "INV");
@@ -145,7 +156,7 @@ test("reordered new headers, Credit Name / Debit Name aliases and missing option
 });
 
 test("Excel export round-trips metadata with one Notes column and business reference", () => {
-  const exported = bankCashExportRow({ ...base, accountDisplay: "1001 - Test Bank", creditContactDisplay: "Client A - C007", paymentMethod: "Cheque", reference: "INV-X", remarks: "Only note", bankCharges: 2, transactionFees: 3, period: "Q3" });
+  const exported = bankCashExportRow({ ...base, accountDisplay: "1001 - Test Bank", counterAccountDisplay: "1002 - Other Bank", creditContactDisplay: "Client A - C007", paymentMethod: "Cheque", reference: "INV-X", remarks: "Only note", bankCharges: 2, transactionFees: 3, period: "Q3" });
   assert.equal(Object.keys(exported).filter((key) => /notes|remarks/i.test(key)).length, 1);
   const [parsed] = parseBankCashSheet([Object.keys(exported), Object.values(exported)]);
   const row = prepareBankCash(parsed, accounts, clients);
@@ -164,8 +175,8 @@ test("newly created account 31002 - Test Bank Account is accepted by Excel impor
   ];
   for (const accountInput of ["31002 - Test Bank Account", "31002 \u2013 Test Bank Account", "31002-Test Bank Account", "31002", "Test Bank Account"]) {
     const rows = parseBankCashSheet([
-      ["Type *", "Account Name *", "Amount *", "Payment Date *"],
-      ["Credit", accountInput, "500", "2026-09-08"],
+      ["Type *", "Account Name *", "Counter Account *", "Amount *", "Payment Date *"],
+      ["Credit", accountInput, "1002 - Other Bank", "500", "2026-09-08"],
     ]);
     const row = prepareBankCash({ ...rows[0], creditName: "Client A" }, newAccounts, clients);
     assert.equal(row.bankCashAccountId, 15);
@@ -175,7 +186,7 @@ test("newly created account 31002 - Test Bank Account is accepted by Excel impor
   assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccount: "1004 - Inactive", creditName: "Client A", amount: "100", transactionDate: "2026-09-07" }, newAccounts, clients), /choose a valid active COA account/);
 });
 
-test("downloaded and exported Excel template generates exact 13-column headers in order", () => {
+test("downloaded and exported Excel template generates exact 14-column headers in order", () => {
   const exported = bankCashExportRow({ ...base, accountDisplay: "Test Bank", creditContactDisplay: "Client A", paymentMethod: "Cheque", reference: "REF-123", remarks: "Note 1", bankCharges: 10, transactionFees: 5, period: "Q1" });
   const expectedHeaders = [
     "Type *",
@@ -190,7 +201,8 @@ test("downloaded and exported Excel template generates exact 13-column headers i
     "Payment Method",
     "Period",
     "Bank Charges",
-    "Transaction Fees"
+    "Transaction Fees",
+    "Group"
   ];
   assert.deepEqual(Object.keys(exported), expectedHeaders);
 });

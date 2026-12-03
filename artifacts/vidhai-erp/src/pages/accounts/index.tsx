@@ -75,6 +75,7 @@ import {
   Printer,
   ShieldCheck,
   Pencil,
+  Tags,
 } from "lucide-react";
 import { DataPagination } from "@/components/ui/data-pagination";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -86,6 +87,7 @@ import { FinanceDashboard } from "./FinanceDashboard";
 import { OpeningBalanceDialog, type OpeningBalanceParty } from "./OpeningBalanceDialog";
 import { LedgerPaymentDialog, type LedgerPaymentParty } from "./LedgerPaymentDialog";
 import { parseBankCashSheet } from "./bankCashImport";
+import { GroupsTab } from "./GroupsTab";
 const base = import.meta.env.BASE_URL?.replace(/\/$/, "") ?? "",
   api = (p: string, o?: RequestInit) =>
     fetch(`${base}/api/accounts${p}`, {
@@ -156,7 +158,7 @@ const emptyPartyEntry = (kind: ManualPartyEntryKind, date: string) => ({
   toAccountId: "",
   notes: "",
 });
-const emptyBankForm = () => ({ mode: "Credit", transactionTypeId: "", transactionTypeName: "", bankCashAccountId: "", transferToAccountId: "", counterAccountId: "", creditContactId: "", debitContactId: "", amount: "", transactionDate: new Date().toISOString().slice(0, 10), reference: "", remarks: "", clientId: "", paymentMethod: "Bank Transfer", period: "", bankCharges: "", transactionFees: "" });
+const emptyBankForm = () => ({ mode: "Credit", transactionTypeId: "", transactionTypeName: "", bankCashAccountId: "", transferToAccountId: "", counterAccountId: "", creditContactId: "", debitContactId: "", amount: "", transactionDate: new Date().toISOString().slice(0, 10), reference: "", remarks: "", clientId: "", paymentMethod: "Bank Transfer", period: "", bankCharges: "", transactionFees: "", groupId: "" });
 
 interface AccountsTableContextValue {
   listPaging: Record<"j" | "ap" | "ar", { page: number; size: number }>;
@@ -483,6 +485,13 @@ export default function Accounts() {
     transactionFees: "",
   });
   const [bankForm, setBankForm] = useState(emptyBankForm);
+  const [bankFormKey, setBankFormKey] = useState(0);
+  // The Bank & Cash form opens in a dialog from "New Transaction"; closing it
+  // discards the half-filled entry.
+  const [bankFormOpen, setBankFormOpen] = useState(false);
+  const [bankGroups, setBankGroups] = useState<{ id: number; name: string; statementHead: string }[]>([]);
+  const [classifyRow, setClassifyRow] = useState<{ row: any; groupId: string; counterAccountId: string } | null>(null);
+  const bankTransferSameAccount = bankForm.mode === "Transfer" && Boolean(bankForm.bankCashAccountId) && String(bankForm.bankCashAccountId) === String(bankForm.transferToAccountId);
   const [accountDocument, setAccountDocument] = useState<any | null>(null);
   const [historyModal, setHistoryModal] = useState<{
     title: string;
@@ -534,6 +543,7 @@ export default function Accounts() {
         "bg-amber-50/90 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300 border-amber-200/70 dark:border-amber-800/60",
       tabs: [
         ["coa", "Chart of Accounts", "accounts.chart_of_accounts.view", Layers] as const,
+        ["groups", "Groups", "accounts.groups.view", Tags] as const,
         ["tally", "Tally Export", "accounts.tally.view", Download] as const,
       ],
     },
@@ -848,6 +858,7 @@ export default function Accounts() {
         const options = v as any;
         if (options.accounts.length) setCoa(options.accounts);
         setCrmClients(options.clients);
+        setBankGroups(options.groups || []);
       }
       // DISABLED: Masters module is not required for this phase
       // if (k === "m") setMasters(v);
@@ -1257,11 +1268,42 @@ export default function Accounts() {
     setError("");
     try {
       const type = (masters.transactionTypes || []).find((row: any) => String(row.id) === String(bankForm.transactionTypeId));
-      await api("/bank-cash-transactions", { method: "POST", body: JSON.stringify({ ...bankForm, transactionTypeName: bankForm.transactionTypeName || type?.name || "Bank/Cash Transaction", transactionTypeId: bankForm.transactionTypeId ? Number(bankForm.transactionTypeId) : undefined, bankCashAccountId: Number(bankForm.bankCashAccountId), transferToAccountId: bankForm.transferToAccountId ? Number(bankForm.transferToAccountId) : undefined, counterAccountId: bankForm.counterAccountId ? Number(bankForm.counterAccountId) : undefined, creditContactId: bankForm.creditContactId ? Number(bankForm.creditContactId) : undefined, debitContactId: bankForm.debitContactId ? Number(bankForm.debitContactId) : undefined, clientId: bankForm.mode === "Credit" ? (bankForm.creditContactId ? Number(bankForm.creditContactId) : undefined) : bankForm.mode === "Debit" ? (bankForm.debitContactId ? Number(bankForm.debitContactId) : undefined) : undefined, amount: numberValue(bankForm.amount), document: accountDocument }) });
-      setBankForm(emptyBankForm());
+      await api("/bank-cash-transactions", { method: "POST", body: JSON.stringify({ ...bankForm, transactionTypeName: bankForm.transactionTypeName || type?.name || "Bank/Cash Transaction", transactionTypeId: bankForm.transactionTypeId ? Number(bankForm.transactionTypeId) : undefined, bankCashAccountId: Number(bankForm.bankCashAccountId), transferToAccountId: bankForm.transferToAccountId ? Number(bankForm.transferToAccountId) : undefined, counterAccountId: bankForm.counterAccountId ? Number(bankForm.counterAccountId) : undefined, groupId: bankForm.groupId ? Number(bankForm.groupId) : undefined, creditContactId: bankForm.creditContactId ? Number(bankForm.creditContactId) : undefined, debitContactId: bankForm.debitContactId ? Number(bankForm.debitContactId) : undefined, clientId: bankForm.mode === "Credit" ? (bankForm.creditContactId ? Number(bankForm.creditContactId) : undefined) : bankForm.mode === "Debit" ? (bankForm.debitContactId ? Number(bankForm.debitContactId) : undefined) : undefined, amount: numberValue(bankForm.amount), document: accountDocument }) });
+      // Keep the chosen Credit/Debit/Transfer mode for the next entry; clear
+      // every account and contact, and remount the selects so none of them
+      // keeps showing the previous entry's choice.
+      setBankForm({ ...emptyBankForm(), mode: bankForm.mode });
+      setBankFormKey((key) => key + 1);
       setAccountDocument(null);
+      setBankFormOpen(false);
       await load();
     } catch (e: any) { setError(e.message); } finally { setActionLoadingId(null); }
+  };
+  const closeBankForm = () => {
+    setBankFormOpen(false);
+    setBankForm(emptyBankForm());
+    setBankFormKey((key) => key + 1);
+    setAccountDocument(null);
+  };
+  const saveClassification = async () => {
+    if (!classifyRow) return;
+    setActionLoadingId(`bank-cash-classify-${classifyRow.row.id}`);
+    setError("");
+    try {
+      await api(`/bank-cash-transactions/${classifyRow.row.id}/classify`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          groupId: classifyRow.groupId ? Number(classifyRow.groupId) : undefined,
+          ...(classifyRow.counterAccountId ? { counterAccountId: Number(classifyRow.counterAccountId) } : {}),
+        }),
+      });
+      setClassifyRow(null);
+      await load();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setActionLoadingId(null);
+    }
   };
   const bankCashDecision = async (row: any, action: "approve" | "reject", remarks = "Approved") => {
     if (action === "reject" && !remarks.trim()) return;
@@ -1360,9 +1402,9 @@ export default function Accounts() {
       endpoint: "/bank-cash-transactions/import",
       exportEndpoint: "/bank-cash-transactions/export",
       exportQuery: "",
-      headers: ["Type *", "Account Name", "Counter Account", "Amount *", "Payment Date *", "Reference", "Notes", "Credit Name", "Debit Name", "Payment Method", "Period", "Bank Charges", "Transaction Fees"],
-      keys: ["mode", "bankCashAccount", "counterAccount", "amount", "transactionDate", "reference", "remarks", "creditName", "debitName", "paymentMethod", "period", "bankCharges", "transactionFees"],
-      dropdowns: { 0: ["Credit", "Debit", "Transfer"], 1: "accounts", 2: "accounts", 7: "clients", 8: "clients", 9: paymentMethods },
+      headers: ["Type *", "Account Name", "Counter Account", "Amount *", "Payment Date *", "Reference", "Notes", "Credit Name", "Debit Name", "Payment Method", "Period", "Bank Charges", "Transaction Fees", "Group *"],
+      keys: ["mode", "bankCashAccount", "counterAccount", "amount", "transactionDate", "reference", "remarks", "creditName", "debitName", "paymentMethod", "period", "bankCharges", "transactionFees", "groupName"],
+      dropdowns: { 0: ["Credit", "Debit", "Transfer"], 1: "accounts", 2: "accounts", 7: "clients", 8: "clients", 9: paymentMethods, 13: "groups" },
     },
     apBill: {
       title: "Pending Bills",
@@ -1450,6 +1492,7 @@ export default function Accounts() {
     const options = kind === "bankCash" ? {
       accounts: payload.accounts.map((account: any) => ({ id: account.id, label: `${account.accountCode} - ${account.accountName}` })),
       clients: payload.clients.map((client: any) => ({ id: client.id, label: client.displayName || client.name })),
+      groups: (payload.groups || []).map((group: any) => ({ id: group.id, label: group.name })),
     } : payload;
     setAccountImportOptions(options);
     return options;
@@ -2725,6 +2768,7 @@ export default function Accounts() {
                                                 <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[140px] break-words align-top border-b">Reference ID</th>
                                                 <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[140px] break-words align-top border-b">Account Name</th>
                                                 <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[120px] break-words align-top border-b">Payment Method</th>
+                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[140px] break-words align-top border-b">Group</th>
                                                 <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[150px] break-words align-top border-b">Notes</th>
                                                 <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[150px] break-words align-top border-b">Description</th>
                                                 <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-right max-w-[120px] align-top border-b">Debit Amount</th>
@@ -2752,6 +2796,7 @@ export default function Accounts() {
                                                   </td>
                                                   <td className="px-3 py-1.5 max-w-[140px] break-words align-top">{line.accountName || account.accountName}</td>
                                                   <td className="px-3 py-1.5 max-w-[120px] break-words align-top">{line.paymentMethod || "—"}</td>
+                                                  <td className="px-3 py-1.5 max-w-[140px] break-words align-top">{line.groupName || "—"}</td>
                                                   <td className="px-3 py-1.5 max-w-[150px] break-words align-top">{line.notes || "—"}</td>
                                                   <td className="px-3 py-1.5 text-muted-foreground max-w-[150px] break-words align-top">
                                                     {line.description || "—"}
@@ -2784,9 +2829,11 @@ export default function Accounts() {
                 }))}
             </TabsContent>
             <TabsContent value="bankcash" className="space-y-3">
-              <Card className="rounded-md border bg-white shadow-sm">
-                <CardHeader><CardTitle className="text-base">Bank & Cash Transaction</CardTitle></CardHeader>
-                <CardContent className="grid gap-4 md:grid-cols-12">
+              <Dialog open={bankFormOpen} onOpenChange={(open) => { if (!open && actionLoadingId !== "bank-cash-form-submit") closeBankForm(); }}>
+                <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-5xl">
+                <DialogHeader><DialogTitle>New Bank &amp; Cash Transaction</DialogTitle></DialogHeader>
+                {error && <p className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</p>}
+                <div key={bankFormKey} className="grid gap-4 md:grid-cols-12">
                   <div className="space-y-1.5 text-sm md:col-span-4">
                     <Label className="text-xs font-semibold text-slate-700">Transaction Type *</Label>
                     <Select
@@ -2795,6 +2842,9 @@ export default function Accounts() {
                         setBankForm({
                           ...bankForm,
                           mode: val,
+                          bankCashAccountId: "",
+                          transferToAccountId: "",
+                          counterAccountId: "",
                           creditContactId: "",
                           debitContactId: "",
                         })
@@ -2833,7 +2883,7 @@ export default function Accounts() {
                       <div className="space-y-1.5 text-sm md:col-span-4">
                         <Label className="text-xs font-semibold text-slate-700">From Account *</Label>
                         <Select
-                          value={bankForm.bankCashAccountId ? String(bankForm.bankCashAccountId) : undefined}
+                          value={bankForm.bankCashAccountId ? String(bankForm.bankCashAccountId) : ""}
                           onValueChange={(val) => setBankForm({ ...bankForm, bankCashAccountId: val })}
                         >
                           <SelectTrigger aria-label="From Account" className="h-10 w-full bg-white font-medium shadow-sm">
@@ -2854,9 +2904,9 @@ export default function Accounts() {
                         </Select>
                       </div>
                       <div className="space-y-1.5 text-sm md:col-span-4">
-                        <Label className="text-xs font-semibold text-slate-700">To Account *</Label>
+                        <Label className="text-xs font-semibold text-slate-700">To Account *{bankTransferSameAccount && <span className="ml-2 font-normal text-rose-600">must differ from From Account</span>}</Label>
                         <Select
-                          value={bankForm.transferToAccountId ? String(bankForm.transferToAccountId) : undefined}
+                          value={bankForm.transferToAccountId ? String(bankForm.transferToAccountId) : ""}
                           onValueChange={(val) => setBankForm({ ...bankForm, transferToAccountId: val })}
                         >
                           <SelectTrigger aria-label="To Account" className="h-10 w-full bg-white font-medium shadow-sm">
@@ -2940,7 +2990,7 @@ export default function Accounts() {
                       <div className="space-y-1.5 text-sm md:col-span-4">
                         <Label className="text-xs font-semibold text-slate-700">Account Name *</Label>
                         <Select
-                          value={bankForm.bankCashAccountId ? String(bankForm.bankCashAccountId) : undefined}
+                          value={bankForm.bankCashAccountId ? String(bankForm.bankCashAccountId) : ""}
                           onValueChange={(val) => setBankForm({ ...bankForm, bankCashAccountId: val })}
                         >
                           <SelectTrigger aria-label="Account Name" className="h-10 w-full bg-white font-medium shadow-sm">
@@ -2963,7 +3013,7 @@ export default function Accounts() {
                       <div className="space-y-1.5 text-sm md:col-span-4">
                         <Label className="text-xs font-semibold text-slate-700">Credit Name *</Label>
                         <Select
-                          value={bankForm.creditContactId ? String(bankForm.creditContactId) : undefined}
+                          value={bankForm.creditContactId ? String(bankForm.creditContactId) : ""}
                           onValueChange={(val) => setBankForm({ ...bankForm, creditContactId: val })}
                         >
                           <SelectTrigger className="h-10 w-full bg-white font-medium shadow-sm">
@@ -2992,7 +3042,7 @@ export default function Accounts() {
                       <div className="space-y-1.5 text-sm md:col-span-4">
                         <Label className="text-xs font-semibold text-slate-700">Account Name *</Label>
                         <Select
-                          value={bankForm.bankCashAccountId ? String(bankForm.bankCashAccountId) : undefined}
+                          value={bankForm.bankCashAccountId ? String(bankForm.bankCashAccountId) : ""}
                           onValueChange={(val) => setBankForm({ ...bankForm, bankCashAccountId: val })}
                         >
                           <SelectTrigger aria-label="Account Name" className="h-10 w-full bg-white font-medium shadow-sm">
@@ -3015,7 +3065,7 @@ export default function Accounts() {
                       <div className="space-y-1.5 text-sm md:col-span-4">
                         <Label className="text-xs font-semibold text-slate-700">Debit Name *</Label>
                         <Select
-                          value={bankForm.debitContactId ? String(bankForm.debitContactId) : undefined}
+                          value={bankForm.debitContactId ? String(bankForm.debitContactId) : ""}
                           onValueChange={(val) => setBankForm({ ...bankForm, debitContactId: val })}
                         >
                           <SelectTrigger className="h-10 w-full bg-white font-medium shadow-sm">
@@ -3040,6 +3090,54 @@ export default function Accounts() {
                       </div>
                     </>
                   )}
+                  {bankForm.mode !== "Transfer" && (
+                    <div className="space-y-1.5 text-sm md:col-span-6">
+                      <Label className="text-xs font-semibold text-slate-700">
+                        {bankForm.mode === "Credit" ? "Counter Account (money received from) *" : "Counter Account (money paid for) *"}
+                      </Label>
+                      <Select
+                        value={bankForm.counterAccountId ? String(bankForm.counterAccountId) : ""}
+                        onValueChange={(val) => setBankForm({ ...bankForm, counterAccountId: val })}
+                      >
+                        <SelectTrigger aria-label="Counter Account" className="h-10 w-full bg-white font-medium shadow-sm">
+                          <SelectValue placeholder="Counter Account *" />
+                        </SelectTrigger>
+                        <SelectContent className="max-h-72">
+                          {coa.filter((a) => a.isActive !== false && String(a.id) !== String(bankForm.bankCashAccountId)).map((a: any) => (
+                            <SelectItem key={a.id} value={String(a.id)}>
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold shrink-0 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
+                                  {a.accountCode}
+                                </span>
+                                <span className="truncate">{a.accountName}</span>
+                              </div>
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+                  <div className={`space-y-1.5 text-sm ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-6"}`}>
+                    <Label className="text-xs font-semibold text-slate-700">Group *</Label>
+                    <Select
+                      value={bankForm.groupId ? String(bankForm.groupId) : ""}
+                      onValueChange={(val) => setBankForm({ ...bankForm, groupId: val })}
+                    >
+                      <SelectTrigger aria-label="Group" className="h-10 w-full bg-white font-medium shadow-sm">
+                        <SelectValue placeholder={bankGroups.length ? "Select group *" : "No active groups: add one in Groups › Group Master"} />
+                      </SelectTrigger>
+                      <SelectContent className="max-h-72">
+                        {bankGroups.map((g) => (
+                          <SelectItem key={g.id} value={String(g.id)}>
+                            <div className="flex w-full items-center gap-2">
+                              <span className="truncate">{g.name}</span>
+                              {g.statementHead && <span className="ml-auto pl-2 text-[10px] text-muted-foreground group-data-[highlighted]:text-white/80">{g.statementHead}</span>}
+                            </div>
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
                   <div className={`space-y-1.5 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}>
                     <Label className="text-xs font-semibold text-slate-700">Total Payment *</Label>
                     <Input aria-label="Amount" type="number" min="0.01" step="0.01" placeholder="Amount" className="h-10 w-full bg-white shadow-sm" value={bankForm.amount} onChange={(e) => setBankForm({ ...bankForm, amount: e.target.value })} />
@@ -3076,15 +3174,21 @@ export default function Accounts() {
                   <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-8" : "md:col-span-9"}`}>Notes<Input className="h-10 w-full" value={bankForm.remarks} onChange={(e) => setBankForm({ ...bankForm, remarks: e.target.value })} /></label>
                   <Button
                     className={`h-10 self-end m-0 ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}
-                    disabled={Boolean(actionLoadingId) || submitting || !can("accounts.bank_cash.create") || !bankForm.bankCashAccountId || !bankForm.amount || !bankForm.transactionDate || (bankForm.mode === "Credit" && !bankForm.creditContactId) || (bankForm.mode === "Debit" && !bankForm.debitContactId) || (bankForm.mode === "Transfer" && !bankForm.transferToAccountId)}
+                    disabled={Boolean(actionLoadingId) || submitting || !can("accounts.bank_cash.create") || !bankForm.bankCashAccountId || !bankForm.amount || !bankForm.transactionDate || (bankForm.mode === "Credit" && !bankForm.creditContactId) || (bankForm.mode === "Debit" && !bankForm.debitContactId) || (bankForm.mode === "Transfer" && !bankForm.transferToAccountId) || (bankForm.mode !== "Transfer" && !bankForm.counterAccountId) || !bankForm.groupId || bankTransferSameAccount}
                     onClick={() => void submitBankCash()}
                   >
                     {actionLoadingId === "bank-cash-form-submit" && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
                     {actionLoadingId === "bank-cash-form-submit" ? "Submitting..." : "Submit for Approval"}
                   </Button>
-                </CardContent>
-              </Card>
+                </div>
+                </DialogContent>
+              </Dialog>
               <div className="flex flex-wrap justify-end gap-2">
+                {can("accounts.bank_cash.create") && (
+                  <Button onClick={() => { setError(""); setBankFormOpen(true); }}>
+                    <Plus className="mr-2 h-4 w-4" />New Transaction
+                  </Button>
+                )}
                 {can("accounts.bank_cash.import") && <ExcelIconButton action="import" onClick={() => openAccountImport("bankCash")} />}
                 {can("accounts.bank_cash.export") && <ExcelIconButton action="export" loading={actionLoadingId === "export-bankCash"} onClick={() => void exportAccountXlsx("bankCash")} />}
               </div>
@@ -3093,20 +3197,36 @@ export default function Accounts() {
                   ? (row.creditContactName || row.debitContactName
                     ? <div>{row.creditContactName && <div>Credit: {row.creditContactName}</div>}{row.debitContactName && <div>Debit: {row.debitContactName}</div>}</div>
                     : row.clientName || "—")
-                  : row.creditContactName || row.debitContactName || row.clientName || "—"], ["Account Name", "accountName"], ["Payment Method", "paymentMethod", (value: any) => String(value || "").trim() || "—"], ["Reference ID / Invoice Number", "reference", (value: any) => String(value || "").trim() || "—"], ["Type", "transactionTypeName"], ["Credit/Debit", "mode"], ["Amount", "amount", inr], ["Period", "period", (value: any) => String(value || "").trim() || "—"], ["Bank Charges", "bankCharges", inr], ["Transaction Fees (informational)", "transactionFees", inr], ["Status", "approvalStatus", statusBadge],
+                  : row.creditContactName || row.debitContactName || row.clientName || "—"], ["Account Name", "accountName"],
+                ["Counter Account", "counterAccountDisplay", (value: any, row: any) => row.mode === "Transfer" ? (row.counterAccountDisplay || "—") : (String(value || "").trim() || <span className="text-rose-600">Not set</span>)],
+                ["Group", "groupName", (value: any) => String(value || "").trim() || <span className="italic text-muted-foreground">Ungrouped</span>], ["Payment Method", "paymentMethod", (value: any) => String(value || "").trim() || "—"], ["Reference ID / Invoice Number", "reference", (value: any) => String(value || "").trim() || "—"], ["Type", "transactionTypeName"], ["Credit/Debit", "mode"], ["Amount", "amount", inr], ["Period", "period", (value: any) => String(value || "").trim() || "—"], ["Bank Charges", "bankCharges", inr], ["Transaction Fees (informational)", "transactionFees", inr], ["Status", "approvalStatus", statusBadge],
                 ["Actions", "id", (_: any, row: any) => {
+                  const canClassify = can("accounts.bank_cash.update") && row.approvalStatus !== "Rejected";
+                  const classifyButton = canClassify ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={submitting || Boolean(actionLoadingId)}
+                      onClick={() => setClassifyRow({ row, groupId: row.groupId ? String(row.groupId) : "", counterAccountId: row.counterAccountId ? String(row.counterAccountId) : "" })}
+                    >
+                      <Tags className="mr-1.5 h-3.5 w-3.5" />Classify
+                    </Button>
+                  ) : null;
                   if (row.approvalStatus !== "Pending Approval" || !can("accounts.bank_cash.approve")) {
-                    return "—";
+                    return classifyButton || "—";
                   }
                   const isApproving = actionLoadingId === `bank-cash-approve-${row.id}`;
                   const isRejecting = actionLoadingId === `bank-cash-reject-${row.id}`;
                   const isBusy = submitting || Boolean(actionLoadingId);
+                  const missingCounter = row.mode !== "Transfer" && !row.counterAccountId;
                   return (
                     <div className="flex gap-2">
+                      {classifyButton}
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={isBusy}
+                        disabled={isBusy || missingCounter}
+                        title={missingCounter ? "Set a Counter Account with Classify before approving" : undefined}
                         onClick={() => void bankCashDecision(row, "approve")}
                       >
                         {isApproving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
@@ -3504,6 +3624,9 @@ export default function Accounts() {
                 ]}
               />
             </TabsContent>
+            <TabsContent value="groups" className="space-y-3">
+              <GroupsTab request={api} can={can} />
+            </TabsContent>
             <TabsContent value="statements">
               <FinancialStatements request={api} can={can} />
             </TabsContent>
@@ -3633,7 +3756,7 @@ export default function Accounts() {
                         <div className="space-y-1.5">
                           <Label>Debit Account *</Label>
                           <Select
-                            value={manual.debitAccountId ? String(manual.debitAccountId) : undefined}
+                            value={manual.debitAccountId ? String(manual.debitAccountId) : ""}
                             onValueChange={(val) => setManualField("debitAccountId", val)}
                           >
                             <SelectTrigger className="h-10 w-full bg-white font-medium shadow-sm">
@@ -3656,7 +3779,7 @@ export default function Accounts() {
                         <div className="space-y-1.5">
                           <Label>Credit Account *</Label>
                           <Select
-                            value={manual.creditAccountId ? String(manual.creditAccountId) : undefined}
+                            value={manual.creditAccountId ? String(manual.creditAccountId) : ""}
                             onValueChange={(val) => setManualField("creditAccountId", val)}
                           >
                             <SelectTrigger className="h-10 w-full bg-white font-medium shadow-sm">
@@ -3784,7 +3907,7 @@ export default function Accounts() {
                         <div className="space-y-2">
                           <Label>From Account *</Label>
                           <Select
-                            value={partyEntry.fromAccountId ? String(partyEntry.fromAccountId) : undefined}
+                            value={partyEntry.fromAccountId ? String(partyEntry.fromAccountId) : ""}
                             onValueChange={(value) => setPartyEntryField("fromAccountId", value)}
                           >
                             <SelectTrigger aria-label="From Account">
@@ -3809,7 +3932,7 @@ export default function Accounts() {
                         <div className="space-y-2">
                           <Label>To Account *</Label>
                           <Select
-                            value={partyEntry.toAccountId ? String(partyEntry.toAccountId) : undefined}
+                            value={partyEntry.toAccountId ? String(partyEntry.toAccountId) : ""}
                             onValueChange={(value) => setPartyEntryField("toAccountId", value)}
                           >
                             <SelectTrigger aria-label="To Account">
@@ -3893,6 +4016,59 @@ export default function Accounts() {
                   <Button disabled={submitting || !accountImportRows.length} onClick={() => void submitAccountImport()}>
                     {submitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
                     {submitting ? "Importing..." : "Import"}
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+          )}
+          {classifyRow && (
+            <Dialog open onOpenChange={(open) => { if (!open && !actionLoadingId) setClassifyRow(null); }}>
+              <DialogContent className="sm:max-w-lg">
+                <DialogHeader><DialogTitle>Classify Transaction</DialogTitle></DialogHeader>
+                <div className="space-y-4 text-sm">
+                  <div className="rounded-md border bg-muted/30 p-3">
+                    <div className="font-medium">{classifyRow.row.reference || classifyRow.row.transactionTypeName}</div>
+                    <div className="text-xs text-muted-foreground">
+                      {String(classifyRow.row.transactionDate || "").slice(0, 10)} · {classifyRow.row.mode} · {inr(classifyRow.row.amount)} · {classifyRow.row.accountName}
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-semibold text-slate-700">Group *</Label>
+                    <Select value={classifyRow.groupId || undefined} onValueChange={(val) => setClassifyRow({ ...classifyRow, groupId: val })}>
+                      <SelectTrigger className="h-10 w-full bg-white"><SelectValue placeholder="Select group" /></SelectTrigger>
+                      <SelectContent className="max-h-72">
+                        {bankGroups.map((g) => <SelectItem key={g.id} value={String(g.id)}>{g.name}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  {classifyRow.row.mode !== "Transfer" && (
+                    <div className="space-y-1.5">
+                      <Label className="text-xs font-semibold text-slate-700">Counter Account{classifyRow.row.approvalStatus === "Pending Approval" ? " *" : ""}</Label>
+                      <Select
+                        value={classifyRow.counterAccountId || undefined}
+                        disabled={classifyRow.row.approvalStatus !== "Pending Approval"}
+                        onValueChange={(val) => setClassifyRow({ ...classifyRow, counterAccountId: val })}
+                      >
+                        <SelectTrigger className="h-10 w-full bg-white"><SelectValue placeholder="Select counter account" /></SelectTrigger>
+                        <SelectContent className="max-h-72">
+                          {coa.filter((a) => a.isActive !== false && Number(a.id) !== Number(classifyRow.row.bankCashAccountId)).map((a: any) => (
+                            <SelectItem key={a.id} value={String(a.id)}>{a.accountCode} - {a.accountName}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      {classifyRow.row.approvalStatus !== "Pending Approval" && (
+                        <p className="text-xs text-muted-foreground">Already posted: only the group can change. The counter account is fixed once posted.</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <DialogFooter>
+                  <Button variant="outline" disabled={Boolean(actionLoadingId)} onClick={() => setClassifyRow(null)}>Cancel</Button>
+                  <Button
+                    disabled={Boolean(actionLoadingId) || !classifyRow.groupId || (classifyRow.row.mode !== "Transfer" && classifyRow.row.approvalStatus === "Pending Approval" && !classifyRow.counterAccountId)}
+                    onClick={() => void saveClassification()}
+                  >
+                    {actionLoadingId === `bank-cash-classify-${classifyRow.row.id}` && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Save
                   </Button>
                 </DialogFooter>
               </DialogContent>

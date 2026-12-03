@@ -35,3 +35,4 @@ export * from "./notifications";
 export * from "./moduleEncryption";
 export * from "./refreshSessions";
 export * from "./productModuleAccess";
+export * from "./auditLogs";

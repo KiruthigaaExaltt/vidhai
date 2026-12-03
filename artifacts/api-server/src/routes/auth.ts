@@ -16,6 +16,7 @@ import {
   createLoginKeyPair,
   decryptLoginPassword,
 } from "../lib/loginEncryption";
+import { recordAuditEvent } from "../lib/auditTrail";
 
 const router = Router();
 const loginKeys = createLoginKeyPair();
@@ -60,6 +61,9 @@ router.post("/login", async (req, res) => {
     user.isActive === false ||
     !(await verifyPassword(password, user.passwordHash))
   ) {
+    // A wrong password for a real, active account is worth recording.
+    if (user && !user.isDeleted && user.isActive !== false)
+      void recordAuditEvent(req, user, "login_failed", "wrong password");
     return res.status(401).json({ error: "Invalid credentials" });
   }
   (req.session as any).userId = user.id;
@@ -69,6 +73,7 @@ router.post("/login", async (req, res) => {
     .update(usersTable)
     .set({ lastLogin: new Date() })
     .where(eq(usersTable.id, user.id));
+  void recordAuditEvent(req, user, "login");
   const { passwordHash: _ph, ...safeUser } = user;
   return res.json({
     accessToken: accessToken(user),
@@ -80,6 +85,16 @@ router.post("/login", async (req, res) => {
 });
 
 router.post("/logout", async (req, res) => {
+  // Identify the user before the session is destroyed.
+  const logoutUserId = Number((req.session as any)?.userId || 0);
+  if (logoutUserId) {
+    const [logoutUser] = await db
+      .select()
+      .from(usersTable)
+      .where(eq(usersTable.id, logoutUserId))
+      .limit(1);
+    if (logoutUser) void recordAuditEvent(req, logoutUser, "logout");
+  }
   try {
     await revokeCurrentRefresh(req);
     await revokeSessionGrants(req.sessionID);

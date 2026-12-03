@@ -51,6 +51,7 @@ const ACCOUNT_VIEW_PERMISSIONS = [
   "accounts.accounts_receivable.view",
   "accounts.journal_entries.view",
   "accounts.financial_statements.view",
+  "accounts.groups.view",
 ];
 const INVENTORY_VIEW_PERMISSIONS = [
   "inventory.stock.view",

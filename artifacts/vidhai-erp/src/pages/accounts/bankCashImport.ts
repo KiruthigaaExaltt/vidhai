@@ -10,6 +10,7 @@ const aliases: Record<string, string> = {
   "debit name": "debitName", "debit contact": "debitName",
   "payment method": "paymentMethod", "payment mode": "paymentMethod", period: "period",
   "bank charges": "bankCharges", "transaction fees": "transactionFees",
+  group: "groupName", "group name": "groupName",
 };
 export function parseBankCashSheet(data: unknown[][]) {
   const headers = (data[0] || []).map((value) => String(value ?? "").replace(/\*/g, "").trim().replace(/\s+/g, " ").toLowerCase());

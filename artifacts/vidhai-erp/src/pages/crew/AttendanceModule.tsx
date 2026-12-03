@@ -1,7 +1,7 @@
 ﻿import { useEffect, useMemo, useRef, useState } from "react";
 import Webcam from "react-webcam";
 import * as blazeface from "@tensorflow-models/blazeface";
-import "@tensorflow/tfjs";
+import * as tf from "@tensorflow/tfjs";
 import {
   ArrowLeft,
   Camera,
@@ -86,6 +86,7 @@ type FaceState =
   | "no-face"
   | "multiple-faces"
   | "ok"
+  | "detector-unavailable"
   | "captured";
 const faceMessage: Record<FaceState, string> = {
   "loading-model": "Loading face detector...",
@@ -94,8 +95,42 @@ const faceMessage: Record<FaceState, string> = {
   "no-face": "No face detected",
   "multiple-faces": "Only one person is allowed",
   ok: "Face detected. Ready to capture",
+  "detector-unavailable":
+    "Face check is unavailable on this device. Keep your face in the oval and capture the photo.",
   captured: "Photo captured",
 };
+
+// The face-detection model ships with the app (public/models/blazeface), so
+// punching does not depend on tfhub.dev, which redirects to short-lived Kaggle
+// storage links that some networks, blockers and in-app browsers refuse. The
+// hosted copy is only a fallback.
+const FACE_MODEL_TIMEOUT_MS = 20000;
+let faceModelPromise: Promise<blazeface.BlazeFaceModel> | null = null;
+const withTimeout = <T,>(promise: Promise<T>, ms: number) =>
+  new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Face detector took too long to load")), ms);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
+function loadFaceModel() {
+  faceModelPromise ??= (async () => {
+    await tf.ready();
+    const localUrl = `${String(import.meta.env.BASE_URL || "/").replace(/\/?$/, "/")}models/blazeface/model.json`;
+    try {
+      return await withTimeout(blazeface.load({ modelUrl: localUrl }), FACE_MODEL_TIMEOUT_MS);
+    } catch {
+      return await withTimeout(blazeface.load(), FACE_MODEL_TIMEOUT_MS);
+    }
+  })().catch((error) => {
+    faceModelPromise = null; // let the next attempt retry from scratch
+    throw error;
+  });
+  return faceModelPromise;
+}
+const insecureContextMessage =
+  "Camera and location need a secure (https) connection. Open the app using its https address.";
 
 export function AttendanceModule({
   employees,
@@ -228,12 +263,15 @@ export function AttendanceModule({
     setResolvingAddress(false);
     setLocation(null);
     setLocationError("");
+    if (!window.isSecureContext) {
+      setLocationError(insecureContextMessage);
+      return;
+    }
     if (!navigator.geolocation) {
       setLocationError("Geolocation unsupported");
       return;
     }
-    navigator.geolocation.getCurrentPosition(
-      async (position) => {
+    const onPosition = async (position: GeolocationPosition) => {
         if (requestId !== locationRequestRef.current) return;
         const coordinates = {
           latitude: position.coords.latitude,
@@ -256,16 +294,31 @@ export function AttendanceModule({
           clearTimeout(timeout);
           if (requestId === locationRequestRef.current) setResolvingAddress(false);
         }
-      },
+    };
+    const onFinalError = (error: GeolocationPositionError) => {
+      if (requestId !== locationRequestRef.current) return;
+      setLocationError(
+        error.code === 1
+          ? "Location permission denied"
+          : error.code === 2
+            ? "Location unavailable"
+            : "Location request timed out",
+      );
+    };
+    // GPS-grade accuracy first. Laptops, desktops and phones indoors often
+    // have no GPS fix within the timeout, so fall back to network/Wi-Fi
+    // location (allowing a fix up to a minute old) unless permission was
+    // denied outright.
+    navigator.geolocation.getCurrentPosition(
+      onPosition,
       (error) => {
         if (requestId !== locationRequestRef.current) return;
-        setLocationError(
-          error.code === 1
-            ? "Location permission denied"
-            : error.code === 2
-              ? "Location unavailable"
-              : "Location request timed out",
-        );
+        if (error.code === 1) return onFinalError(error);
+        navigator.geolocation.getCurrentPosition(onPosition, onFinalError, {
+          enableHighAccuracy: false,
+          timeout: 20000,
+          maximumAge: 60000,
+        });
       },
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 },
     );
@@ -292,44 +345,92 @@ export function AttendanceModule({
   useEffect(() => {
     if (!dialog || photo) return;
     let cancelled = false,
+      detecting = false,
+      failures = 0,
+      triedCpu = false,
       timer: ReturnType<typeof setInterval> | undefined;
+    // A camera failure reported by the webcam stays visible until the user
+    // refreshes; detector updates must not overwrite it.
+    const next = (state: FaceState) => {
+      if (!cancelled)
+        setFaceState((previous) => (previous === "no-camera" ? previous : state));
+    };
+    if (!window.isSecureContext) {
+      setCameraError(insecureContextMessage);
+      setFaceState("no-camera");
+      return;
+    }
     void (async () => {
+      next("loading-model");
       try {
-        setFaceState("loading-model");
-        modelRef.current ??= await blazeface.load();
-        if (cancelled) return;
-        setFaceState("detecting");
-        timer = setInterval(async () => {
-          const video = webcamRef.current?.video;
-          if (!video || video.readyState < 2 || !modelRef.current) return;
-          try {
-            const faces = await modelRef.current.estimateFaces(video, false);
-            if (!cancelled)
-              setFaceState(
-                faces.length === 1
-                  ? "ok"
-                  : faces.length > 1
-                    ? "multiple-faces"
-                    : "no-face",
-              );
-          } catch {
-            if (!cancelled) setFaceState("no-camera");
-          }
-        }, 600);
-      } catch (error: any) {
-        if (!cancelled) {
-          setCameraError(error.message || "Unable to load face detector");
-          setFaceState("no-camera");
-        }
+        modelRef.current ??= await loadFaceModel();
+      } catch {
+        // No detector (blocked download, no WebGL/CPU support): the photo can
+        // still be captured by hand and is reviewed by the approver.
+        next("detector-unavailable");
+        return;
       }
+      if (cancelled) return;
+      next("detecting");
+      timer = setInterval(async () => {
+        // Slow devices can take longer than the interval per detection; never
+        // stack detections, which freezes low-end phones.
+        if (detecting) return;
+        const video = webcamRef.current?.video;
+        if (!video || video.readyState < 2 || !modelRef.current) return;
+        detecting = true;
+        try {
+          const faces = await modelRef.current.estimateFaces(video, false);
+          failures = 0;
+          next(
+            faces.length === 1
+              ? "ok"
+              : faces.length > 1
+                ? "multiple-faces"
+                : "no-face",
+          );
+        } catch {
+          failures += 1;
+          if (!triedCpu && tf.getBackend() !== "cpu") {
+            // Some GPUs/WebViews initialise WebGL but fail when running the
+            // model. Retry once on the CPU backend with a fresh model.
+            triedCpu = true;
+            try {
+              await tf.setBackend("cpu");
+              await tf.ready();
+              faceModelPromise = null;
+              modelRef.current = await loadFaceModel();
+            } catch {
+              next("detector-unavailable");
+              if (timer) clearInterval(timer);
+            }
+          } else if (failures >= 3) {
+            next("detector-unavailable");
+            if (timer) clearInterval(timer);
+          }
+        } finally {
+          detecting = false;
+        }
+      }, 600);
     })();
     return () => {
       cancelled = true;
       if (timer) clearInterval(timer);
     };
   }, [dialog, photo, cameraKey]);
+  const cameraLive = () => {
+    const video = webcamRef.current?.video;
+    return Boolean(video && video.readyState >= 2);
+  };
+  const canCapture =
+    !photo &&
+    (faceState === "ok" || faceState === "detector-unavailable");
   const capture = () => {
-    if (faceState !== "ok") return null;
+    if (!canCapture) return null;
+    if (faceState === "detector-unavailable" && !cameraLive()) {
+      setCameraError("The camera is not ready yet. Wait a moment and try again.");
+      return null;
+    }
     const screenshot = webcamRef.current?.getScreenshot();
     if (!screenshot) {
       setCameraError("Unable to capture camera photo");
@@ -931,7 +1032,18 @@ export function AttendanceModule({
                   mirrored
                   className="aspect-[4/3] w-full object-cover"
                   onUserMediaError={(error) => {
-                    setCameraError(String(error));
+                    const name = typeof error === "object" && error ? (error as DOMException).name : "";
+                    setCameraError(
+                      name === "NotAllowedError"
+                        ? "Camera permission denied. Allow Camera for this site in the browser settings, then tap Refresh Camera + Location."
+                        : name === "NotFoundError" || name === "OverconstrainedError"
+                          ? "No usable camera was found on this device."
+                          : name === "NotReadableError"
+                            ? "The camera is in use by another app. Close it and tap Refresh Camera + Location."
+                            : !window.isSecureContext
+                              ? insecureContextMessage
+                              : String(error),
+                    );
                     setFaceState("no-camera");
                   }}
                 />
@@ -976,7 +1088,7 @@ export function AttendanceModule({
               <Button
                 type="button"
                 variant="outline"
-                disabled={faceState !== "ok" || !!photo}
+                disabled={!canCapture}
                 onClick={capture}
               >
                 <Camera className="mr-2 h-4 w-4" />

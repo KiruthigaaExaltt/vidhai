@@ -80,7 +80,12 @@ export function prepareBankCash(body: Record<string, any>, accounts: any[], clie
   const transferToAccountId = mode !== "Transfer" ? null : supplied(body.transferToAccountId) || supplied(body.transferToAccount)
     ? resolveField(body.transferToAccountId, body.transferToAccount, "Transfer destination", true)
     : resolveField(body.counterAccountId, body.counterAccount, "Transfer destination", true);
-  const counterAccountId = mode === "Transfer" ? null : resolveField(body.counterAccountId, body.counterAccount, "Counter Account");
+  // Credit/Debit entries must name the account the money comes from or goes
+  // to; nothing is posted to a default Capital/Misc Expense account. Legacy
+  // "Opening Balance" entries are the exception: they post against Capital.
+  const counterRequired = norm(body.transactionTypeName) !== norm("Opening Balance");
+  const counterAccountId = mode === "Transfer" ? null : resolveField(body.counterAccountId, body.counterAccount, "Counter Account", counterRequired);
+  if (counterAccountId !== null && counterAccountId === bankCashAccountId) throw new Error("Counter Account must be different from Account Name");
   if (transferToAccountId === bankCashAccountId) throw new Error("Transfer accounts must be different");
  
   const hasClientId = supplied(body.clientId);
@@ -197,5 +202,6 @@ export function bankCashExportRow(row: any) {
     "Period": row.period || "",
     "Bank Charges": Number(row.bankCharges || 0),
     "Transaction Fees": Number(row.transactionFees || 0),
+    "Group": row.groupName || "",
   };
 }

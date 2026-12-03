@@ -13,6 +13,8 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { DataPagination } from "@/components/ui/data-pagination";
 import { Input } from "@/components/ui/input";
+import { DraftNumberInput } from "@/components/ui/draft-number-input";
+import { displayRate, rateFromAmount, roundMoney } from "@/lib/lineAmount";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -865,7 +867,8 @@ export default function PurchaseReturns() {
                         <th className="p-3 text-left">WAREHOUSE</th>
                         <th className="p-3 text-right">RECEIVED</th>
                         <th className="p-3 text-right">RETURN QTY</th>
-                        <th className="p-3 text-right">AMOUNT</th>
+                        <th className="p-3 text-right">UNIT PRICE</th>
+                        <th className="p-3 text-right">AMOUNT (BEFORE TAX)</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -934,17 +937,59 @@ export default function PurchaseReturns() {
                               }
                             />
                           </td>
-                          <td className="p-3 text-right font-semibold">
-                            ₹{" "}
-                            {(
-                              line.returnQty *
-                              line.rate *
-                              (1 +
-                                (line.cgstPct + line.sgstPct + line.igstPct) /
-                                  100)
-                            ).toLocaleString("en-IN", {
-                              minimumFractionDigits: 2,
-                            })}
+                          <td className="p-2">
+                            <DraftNumberInput
+                              aria-label="Unit price"
+                              className="h-9 text-right"
+                              min={0}
+                              step="any"
+                              value={line.rate}
+                              format={(value) => String(displayRate(value))}
+                              onValueChange={(value) =>
+                                setLineItems((current) =>
+                                  current.map((item) =>
+                                    item.id === line.id
+                                      ? { ...item, rate: Math.max(0, value) }
+                                      : item,
+                                  ),
+                                )
+                              }
+                            />
+                          </td>
+                          <td className="p-2 text-right font-semibold">
+                            <DraftNumberInput
+                              aria-label="Return amount before tax"
+                              className="h-9 text-right"
+                              min={0}
+                              step="any"
+                              placeholder="Amount"
+                              value={roundMoney(line.returnQty * line.rate)}
+                              disabled={!(line.returnQty > 0)}
+                              title={line.returnQty > 0 ? undefined : "Enter the return quantity first"}
+                              onValueChange={(amount) => {
+                                const rate = rateFromAmount(amount, line.returnQty);
+                                if (rate == null) return;
+                                setLineItems((current) =>
+                                  current.map((item) =>
+                                    item.id === line.id
+                                      ? { ...item, rate: Math.max(0, rate) }
+                                      : item,
+                                  ),
+                                );
+                              }}
+                            />
+                            <span className="mt-0.5 block text-[10px] font-normal text-muted-foreground">
+                              incl. tax ₹{" "}
+                              {roundMoney(
+                                line.returnQty *
+                                  line.rate *
+                                  (1 +
+                                    (line.cgstPct + line.sgstPct + line.igstPct) /
+                                      100),
+                              ).toLocaleString("en-IN", {
+                                minimumFractionDigits: 2,
+                              })}
+                            </span>
                           </td>
                         </tr>
                       ))}

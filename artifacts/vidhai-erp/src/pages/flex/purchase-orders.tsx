@@ -9,6 +9,8 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { DataPagination } from "@/components/ui/data-pagination";
 import { Input } from "@/components/ui/input";
+import { DraftNumberInput } from "@/components/ui/draft-number-input";
+import { displayRate, rateFromAmount, roundMoney } from "@/lib/lineAmount";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -203,7 +205,7 @@ export default function PurchaseOrdersPage() {
 
   // Dynamic Financial Calculations
   const calculatedSubtotal = useMemo(() => {
-    return lineItems.reduce((acc, item) => acc + item.qty * item.rate, 0);
+    return roundMoney(lineItems.reduce((acc, item) => acc + item.qty * item.rate, 0));
   }, [lineItems]);
 
   const calculatedCgst = useMemo(() => {
@@ -221,7 +223,7 @@ export default function PurchaseOrdersPage() {
   }, [lineItems]);
 
   const calculatedGrandTotal = useMemo(() => {
-    return calculatedSubtotal + calculatedCgst + calculatedSgst;
+    return roundMoney(calculatedSubtotal + calculatedCgst + calculatedSgst);
   }, [calculatedSubtotal, calculatedCgst, calculatedSgst]);
 
   function openSendDialog(po: PurchaseOrderItem) {
@@ -1173,7 +1175,7 @@ export default function PurchaseOrdersPage() {
                       {FLEX_TEXT.qty}
                     </div>
                     <div className="col-span-1 text-center">
-                      {FLEX_TEXT.rate}
+                      Unit price
                     </div>
                     <div className="col-span-1 text-center">
                       {FLEX_TEXT.cgst}
@@ -1185,7 +1187,7 @@ export default function PurchaseOrdersPage() {
                       {FLEX_TEXT.igst}
                     </div>
                     <div className="col-span-2 text-right">
-                      {FLEX_TEXT.total}
+                      Amount (before tax)
                     </div>
                   </div>
 
@@ -1257,15 +1259,14 @@ export default function PurchaseOrdersPage() {
                         />
                       </div>
                       <div className="col-span-1">
-                        <Input
-                          type="number"
+                        <DraftNumberInput
+                          aria-label="Unit price"
+                          min={0}
+                          step="any"
                           value={line.rate}
-                          onChange={(e) =>
-                            handleLineChange(
-                              line.id,
-                              "rate",
-                              parseFloat(e.target.value) || 0,
-                            )
+                          format={(value) => String(displayRate(value))}
+                          onValueChange={(value) =>
+                            handleLineChange(line.id, "rate", value)
                           }
                           className="h-8 text-xs bg-background text-center px-1"
                         />
@@ -1340,7 +1341,24 @@ export default function PurchaseOrdersPage() {
                         </Select>
                       </div>
                       <div className="col-span-2 flex items-center justify-end gap-1.5 text-right font-bold text-foreground font-mono text-xs">
-                        ₹ {line.total.toLocaleString("en-IN")}
+                        <div className="min-w-0 flex-1">
+                          <DraftNumberInput
+                            aria-label="Line amount before tax"
+                            min={0}
+                            step="any"
+                            placeholder="Amount"
+                            value={roundMoney(line.qty * line.rate)}
+                            onValueChange={(amount) => {
+                              const rate = rateFromAmount(amount, line.qty);
+                              if (rate != null)
+                                handleLineChange(line.id, "rate", rate);
+                            }}
+                            className="h-8 text-xs bg-background text-right px-1"
+                          />
+                          <span className="mt-0.5 block text-[10px] font-normal text-muted-foreground">
+                            incl. tax ₹ {roundMoney(line.total).toLocaleString("en-IN")}
+                          </span>
+                        </div>
                         <button
                           type="button"
                           onClick={() => handleRemoveLine(line.id)}

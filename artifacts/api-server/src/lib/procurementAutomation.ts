@@ -20,6 +20,16 @@ export function isPurchaseInvoiceMatched(matchStatus: unknown) {
   );
 }
 
+// An invoice reaches the ledger, Payables and payments when it matches its
+// PO/GRN, or when posting was approved regardless of the match: every invoice
+// created since the match gate was lifted, or an older one marked complete.
+export function isPurchaseInvoicePostable(invoice: any) {
+  return (
+    isPurchaseInvoiceMatched(invoice?.matchStatus) ||
+    invoice?.postingApproved === true
+  );
+}
+
 async function ensurePayable(
   tx: any,
   organizationId: number,
@@ -77,7 +87,7 @@ export async function postMatchedPurchaseInvoice(
       ),
     )
     .limit(1);
-  if (!invoice || !isPurchaseInvoiceMatched(invoice.matchStatus)) return null;
+  if (!invoice || !isPurchaseInvoicePostable(invoice)) return null;
   const findPayable = async () => {
     const [payable] = await db
       .select()

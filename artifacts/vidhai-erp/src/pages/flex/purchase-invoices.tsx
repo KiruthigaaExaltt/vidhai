@@ -13,6 +13,8 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { DataPagination } from "@/components/ui/data-pagination";
 import { Input } from "@/components/ui/input";
+import { DraftNumberInput } from "@/components/ui/draft-number-input";
+import { displayRate, rateFromAmount, roundMoney } from "@/lib/lineAmount";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -57,6 +59,8 @@ import {
   Trash2,
   Calendar as CalendarIcon,
   ChevronDown,
+  Eye,
+  BadgeCheck,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -75,6 +79,16 @@ interface PurchaseInvoiceItem {
   grnAmt: number;
   match: string;
   payment: string;
+  taxableAmt: number;
+  cgstAmt: number;
+  sgstAmt: number;
+  igstAmt: number;
+  dueDate?: string;
+  isPostedToLedger: boolean;
+  postingApproved: boolean;
+  markedCompleteAt?: string | null;
+  markedCompleteBy?: string;
+  lineItems: any[];
 }
 
 interface InvoiceLineItem {
@@ -111,6 +125,16 @@ async function fetchPurchaseInvoices(): Promise<PurchaseInvoiceItem[]> {
         grnAmt: Number(inv.grnAmount || 0),
         match: inv.matchStatus || "Mismatch",
         payment: inv.status,
+        taxableAmt: Number(inv.taxableAmount || 0),
+        cgstAmt: Number(inv.cgstAmount || 0),
+        sgstAmt: Number(inv.sgstAmount || 0),
+        igstAmt: Number(inv.igstAmount || 0),
+        dueDate: inv.dueDate,
+        isPostedToLedger: Boolean(inv.isPostedToLedger),
+        postingApproved: Boolean(inv.postingApproved),
+        markedCompleteAt: inv.markedCompleteAt || null,
+        markedCompleteBy: inv.markedCompleteBy || "",
+        lineItems: Array.isArray(inv.lineItems) ? inv.lineItems : [],
       }));
     }
   } catch (error) { throw error; }
@@ -136,6 +160,51 @@ async function markPurchaseInvoiceMatched({
   }
   return res.json();
 }
+
+async function markPurchaseInvoiceComplete(id: number) {
+  const res = await fetch(
+    `${BASE}/api/flex/purchase-invoices/${id}/mark-complete`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({}),
+    },
+  );
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || "Unable to mark the invoice complete");
+  }
+  return res.json();
+}
+
+function goodsReceiptAmount(receipt: any) {
+  const lines = Array.isArray(receipt?.lineItems) ? receipt.lineItems : [];
+  const lineAmount = lines.reduce((sum: number, line: any) => {
+    const quantity = Number(line.acceptedQty ?? line.receivedQty ?? line.qty ?? 0);
+    const rate = Number(line.rate ?? line.unitPrice ?? line.price ?? 0);
+    const taxPercent =
+      Number(line.cgstPct ?? line.cgstPercent ?? 0) +
+      Number(line.sgstPct ?? line.sgstPercent ?? 0) +
+      Number(line.igstPct ?? line.igstPercent ?? 0);
+    return (
+      sum +
+      Number(line.lineTotal ?? line.total ?? quantity * rate * (1 + taxPercent / 100))
+    );
+  }, 0);
+  const storedAmount = Number(receipt?.totalAmount || 0);
+  return storedAmount > 0 ? storedAmount : lineAmount;
+}
+
+const inr = (value: number) =>
+  `₹ ${Number(value || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+// Unposted invoices that do not match their PO/GRN (created before mismatches
+// stopped blocking posting) can be completed by hand.
+const canMarkInvoiceComplete = (inv: PurchaseInvoiceItem) =>
+  !inv.isPostedToLedger &&
+  !inv.postingApproved &&
+  !["Cancelled", "Rejected"].includes(String(inv.payment || ""));
 
 async function createPurchaseInvoice(payload: any) {
   const res = await fetch(`${BASE}/api/flex/purchase-invoices`, {
@@ -214,6 +283,27 @@ export default function PurchaseInvoices() {
         queryKey: ["get", "/api/flex/purchase-invoices"],
       });
       toast.success(FLEX_TEXT.invoiceMarkedAsMatched);
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const [viewInvoice, setViewInvoice] = useState<PurchaseInvoiceItem | null>(
+    null,
+  );
+  const [completeTarget, setCompleteTarget] =
+    useState<PurchaseInvoiceItem | null>(null);
+  const markCompleteMutation = useMutation({
+    mutationFn: markPurchaseInvoiceComplete,
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: ["get", "/api/flex/purchase-invoices"],
+      });
+      queryClient.invalidateQueries({
+        queryKey: ["get", "/api/flex/dashboard"],
+      });
+      toast.success("Invoice marked complete and posted to Accounts Payable");
+      setCompleteTarget(null);
+      setViewInvoice(null);
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -389,31 +479,8 @@ export default function PurchaseInvoices() {
       mappedGrns.includes(String(grn.grnNumber)),
     );
     if (!selectedReceipts.length) return 0;
-    const receiptAmount = (receipt: any) => {
-      const lines = Array.isArray(receipt.lineItems) ? receipt.lineItems : [];
-      const lineAmount = lines.reduce((sum: number, line: any) => {
-        const quantity = Number(
-          line.acceptedQty ?? line.receivedQty ?? line.qty ?? 0,
-        );
-        const rate = Number(line.rate ?? line.unitPrice ?? line.price ?? 0);
-        const taxPercent =
-          Number(line.cgstPct ?? line.cgstPercent ?? 0) +
-          Number(line.sgstPct ?? line.sgstPercent ?? 0) +
-          Number(line.igstPct ?? line.igstPercent ?? 0);
-        return (
-          sum +
-          Number(
-            line.lineTotal ??
-              line.total ??
-              quantity * rate * (1 + taxPercent / 100),
-          )
-        );
-      }, 0);
-      const storedAmount = Number(receipt.totalAmount || 0);
-      return storedAmount > 0 ? storedAmount : lineAmount;
-    };
     const total = selectedReceipts.reduce(
-      (sum: number, receipt: any) => sum + receiptAmount(receipt),
+      (sum: number, receipt: any) => sum + goodsReceiptAmount(receipt),
       0,
     );
     if (total > 0) return total;
@@ -866,6 +933,27 @@ export default function PurchaseInvoices() {
                               {FLEX_TEXT.match}
                             </Button>
                           )}
+                          {canMarkInvoiceComplete(inv) && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setCompleteTarget(inv)}
+                              disabled={markCompleteMutation.isPending}
+                              className="h-7 px-2.5 text-[10px] font-semibold text-amber-700 border-amber-300 hover:bg-amber-50 mr-1.5"
+                              title="Post this invoice to Accounts Payable even though it does not match its PO/GRN"
+                            >
+                              <BadgeCheck className="w-3.5 h-3.5 mr-1" />
+                              Mark as complete
+                            </Button>
+                          )}
+                          <button
+                            onClick={() => setViewInvoice(inv)}
+                            className="text-muted-foreground hover:text-primary p-1 rounded-md transition-colors"
+                            title="View invoice"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                          </button>
                           <button
                             onClick={() => handlePrintInvoice(inv)}
                             className="text-muted-foreground hover:text-primary p-1 rounded-md transition-colors"
@@ -893,6 +981,194 @@ export default function PurchaseInvoices() {
             />
           </CardContent>
         </Card>
+
+        {/* View Purchase Invoice */}
+        <Dialog
+          open={Boolean(viewInvoice)}
+          onOpenChange={(open) => !open && setViewInvoice(null)}
+        >
+          <DialogContent className="w-[calc(100vw-2rem)] max-w-3xl max-h-[90vh] overflow-y-auto">
+            {viewInvoice && (() => {
+              const references = (value?: string) =>
+                String(value || "")
+                  .split(",")
+                  .map((reference) => reference.trim())
+                  .filter(Boolean);
+              const mappedGrnRows = references(viewInvoice.grnReference).map(
+                (reference) => {
+                  const receipt = goodsReceipts.find(
+                    (grn: any) => String(grn.grnNumber) === reference,
+                  );
+                  return {
+                    reference,
+                    date: receipt?.receivedDate || "",
+                    amount: receipt ? goodsReceiptAmount(receipt) : null,
+                  };
+                },
+              );
+              const difference = viewInvoice.invoiceAmt - viewInvoice.grnAmt;
+              return (
+                <>
+                  <DialogHeader>
+                    <DialogTitle className="flex flex-wrap items-center gap-2">
+                      <Receipt className="w-4 h-4 text-primary" />
+                      Purchase Invoice {viewInvoice.invoiceNumber}
+                      <span
+                        className={`inline-flex px-2.5 py-0.5 rounded-full text-[10px] font-semibold border ${viewInvoice.match === "Mismatch" ? "bg-red-50 text-red-600 border-red-200" : "bg-emerald-50 text-emerald-600 border-emerald-200"}`}
+                      >
+                        {viewInvoice.match}
+                      </span>
+                    </DialogTitle>
+                  </DialogHeader>
+                  <div className="grid gap-3 text-sm sm:grid-cols-2">
+                    <p><span className="text-muted-foreground">Vendor:</span> <b>{viewInvoice.vendor}</b></p>
+                    <p><span className="text-muted-foreground">Invoice date:</span> {viewInvoice.date}{viewInvoice.dueDate ? ` · due ${viewInvoice.dueDate}` : ""}</p>
+                    <p><span className="text-muted-foreground">Mapped PO:</span> {references(viewInvoice.poReference).join(", ") || "—"}</p>
+                    <p><span className="text-muted-foreground">Payment:</span> {viewInvoice.payment}</p>
+                    <p>
+                      <span className="text-muted-foreground">Accounts Payable:</span>{" "}
+                      {viewInvoice.isPostedToLedger ? "Posted" : "Not posted"}
+                      {viewInvoice.markedCompleteAt
+                        ? ` · marked complete${viewInvoice.markedCompleteBy ? ` by ${viewInvoice.markedCompleteBy}` : ""} on ${new Date(viewInvoice.markedCompleteAt).toLocaleDateString("en-IN")}`
+                        : ""}
+                    </p>
+                  </div>
+
+                  <div className="rounded-lg border">
+                    <div className="border-b bg-muted/30 px-3 py-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      Mapped goods receipts
+                    </div>
+                    {mappedGrnRows.length ? (
+                      <table className="w-full text-sm">
+                        <tbody className="divide-y">
+                          {mappedGrnRows.map((row) => (
+                            <tr key={row.reference}>
+                              <td className="px-3 py-2 font-mono text-xs">{row.reference}</td>
+                              <td className="px-3 py-2 text-muted-foreground">{row.date}</td>
+                              <td className="px-3 py-2 text-right">{row.amount == null ? "—" : inr(row.amount)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    ) : (
+                      <p className="px-3 py-3 text-sm text-muted-foreground">No GRN mapped to this invoice.</p>
+                    )}
+                  </div>
+
+                  <div className="grid gap-2 rounded-lg border p-3 text-sm sm:grid-cols-4">
+                    <div><p className="text-xs text-muted-foreground">Invoice value</p><p className="font-semibold">{inr(viewInvoice.invoiceAmt)}</p></div>
+                    <div><p className="text-xs text-muted-foreground">GRN value</p><p className="font-semibold">{inr(viewInvoice.grnAmt)}</p></div>
+                    <div><p className="text-xs text-muted-foreground">PO value</p><p className="font-semibold">{inr(viewInvoice.poAmt)}</p></div>
+                    <div>
+                      <p className="text-xs text-muted-foreground">Invoice − GRN</p>
+                      <p className={`font-semibold ${viewInvoice.grnAmt > 0 && Math.abs(difference) >= 1 ? "text-red-600" : ""}`}>
+                        {viewInvoice.grnAmt > 0 ? inr(difference) : "—"}
+                      </p>
+                    </div>
+                  </div>
+
+                  {viewInvoice.lineItems.length > 0 && (
+                    <div className="overflow-x-auto rounded-lg border">
+                      <table className="w-full text-xs">
+                        <thead className="bg-muted/30 text-left text-[11px] uppercase tracking-wider text-muted-foreground">
+                          <tr>
+                            <th className="px-3 py-2">Item</th>
+                            <th className="px-3 py-2 text-right">Qty</th>
+                            <th className="px-3 py-2 text-right">Unit price</th>
+                            <th className="px-3 py-2 text-right">Tax %</th>
+                            <th className="px-3 py-2 text-right">Line total</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y">
+                          {viewInvoice.lineItems.map((line: any, index: number) => {
+                            const qty = Number(line.qty ?? line.quantity ?? 0);
+                            const price = Number(line.price ?? line.rate ?? 0);
+                            const taxPct =
+                              Number(line.cgstPct ?? line.cgstPercent ?? 0) +
+                              Number(line.sgstPct ?? line.sgstPercent ?? 0) +
+                              Number(line.igstPct ?? line.igstPercent ?? 0);
+                            const total = Number(line.total ?? qty * price * (1 + taxPct / 100));
+                            return (
+                              <tr key={line.id ?? index}>
+                                <td className="px-3 py-2">{line.item || line.description}{line.source ? <span className="ml-1 text-muted-foreground">({line.source})</span> : null}</td>
+                                <td className="px-3 py-2 text-right">{qty}</td>
+                                <td className="px-3 py-2 text-right">{inr(price)}</td>
+                                <td className="px-3 py-2 text-right">{taxPct}</td>
+                                <td className="px-3 py-2 text-right">{inr(total)}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  <DialogFooter>
+                    {canMarkInvoiceComplete(viewInvoice) && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="text-amber-700 border-amber-300 hover:bg-amber-50"
+                        onClick={() => setCompleteTarget(viewInvoice)}
+                      >
+                        <BadgeCheck className="w-4 h-4 mr-1.5" />
+                        Mark as complete
+                      </Button>
+                    )}
+                    <Button type="button" onClick={() => setViewInvoice(null)}>
+                      Close
+                    </Button>
+                  </DialogFooter>
+                </>
+              );
+            })()}
+          </DialogContent>
+        </Dialog>
+
+        {/* Confirm "Mark as complete" */}
+        <Dialog
+          open={Boolean(completeTarget)}
+          onOpenChange={(open) =>
+            !open && !markCompleteMutation.isPending && setCompleteTarget(null)
+          }
+        >
+          <DialogContent className="max-w-md">
+            <DialogHeader>
+              <DialogTitle>Mark invoice {completeTarget?.invoiceNumber} as complete?</DialogTitle>
+            </DialogHeader>
+            {completeTarget && (
+              <div className="space-y-2 text-sm">
+                <p>
+                  This posts the invoice to the ledger and Accounts Payable for{" "}
+                  <b>{inr(completeTarget.invoiceAmt)}</b>, even though it is{" "}
+                  <b>{completeTarget.match}</b> against its PO/GRN.
+                </p>
+                <p className="text-muted-foreground">
+                  GRN value {inr(completeTarget.grnAmt)} · PO value {inr(completeTarget.poAmt)}
+                </p>
+              </div>
+            )}
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={markCompleteMutation.isPending}
+                onClick={() => setCompleteTarget(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                disabled={markCompleteMutation.isPending}
+                onClick={() =>
+                  completeTarget && markCompleteMutation.mutate(completeTarget.id)
+                }
+              >
+                {markCompleteMutation.isPending ? "Posting..." : "Mark as complete"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
 
         {/* Log Purchase Invoice Dialog (Vidhai Teal Green Theme) */}
         <Dialog open={isAddOpen} onOpenChange={setIsAddOpen}>
@@ -1209,8 +1485,8 @@ export default function PurchaseInvoices() {
                             <th className="px-2 py-2 text-center w-20">
                               IGST %
                             </th>
-                            <th className="px-2 py-2 text-right w-28">
-                              Line Total
+                            <th className="px-2 py-2 text-right w-32">
+                              Amount (before tax)
                             </th>
                             <th className="px-2 py-2 w-9" />
                           </tr>
@@ -1262,18 +1538,15 @@ export default function PurchaseInvoices() {
                                 />
                               </td>
                               <td className="p-2">
-                                <Input
-                                  type="number"
-                                  min="0"
+                                <DraftNumberInput
+                                  aria-label="Unit price"
+                                  min={0}
                                   step="any"
-                                  value={line.price === 0 ? "" : line.price}
+                                  value={line.price}
+                                  format={(value) => String(displayRate(value))}
                                   placeholder="0"
-                                  onChange={(event) =>
-                                    updateLineItem(
-                                      line.id,
-                                      "price",
-                                      Number(event.target.value),
-                                    )
+                                  onValueChange={(value) =>
+                                    updateLineItem(line.id, "price", value)
                                   }
                                   className="h-9 text-xs text-right"
                                 />
@@ -1309,14 +1582,27 @@ export default function PurchaseInvoices() {
                                 ),
                               )}
                               <td className="p-2 text-right font-bold text-slate-800 whitespace-nowrap">
-                                {"\u20B9"}{" "}
-                                {Number(line.total || 0).toLocaleString(
-                                  "en-IN",
-                                  {
+                                <DraftNumberInput
+                                  aria-label="Line amount before tax"
+                                  min={0}
+                                  step="any"
+                                  placeholder="Amount"
+                                  value={roundMoney(Number(line.qty || 0) * Number(line.price || 0))}
+                                  disabled={!(Number(line.qty) > 0)}
+                                  onValueChange={(amount) => {
+                                    const rate = rateFromAmount(amount, Number(line.qty));
+                                    if (rate != null)
+                                      updateLineItem(line.id, "price", rate);
+                                  }}
+                                  className="h-9 text-xs text-right"
+                                />
+                                <span className="mt-0.5 block text-[10px] font-normal text-slate-500">
+                                  incl. tax {"₹"}{" "}
+                                  {Number(line.total || 0).toLocaleString("en-IN", {
                                     minimumFractionDigits: 2,
                                     maximumFractionDigits: 2,
-                                  },
-                                )}
+                                  })}
+                                </span>
                               </td>
                               <td className="p-2 text-center">
                                 <button

@@ -1,5 +1,8 @@
 import { Router } from "express";
-import { postMatchedPurchaseInvoice } from "../lib/procurementAutomation";
+import {
+  isPurchaseInvoicePostable,
+  postMatchedPurchaseInvoice,
+} from "../lib/procurementAutomation";
 import { ensureCanonicalAccounts, postJournal } from "./accounts";
 import { paginateQuery, paginatedResponse } from "../lib/pagination";
 import { publishNotification } from "../lib/notificationService";
@@ -1749,9 +1752,22 @@ router.post("/goods-receipts", requireAuth, async (req, res) => {
       return res
         .status(400)
         .json({ error: "A received Inventory item was not found" });
-    const unitPrice = Number(
-      ordered?.rate ?? ordered?.price ?? requested.unitPrice ?? 0,
-    );
+    // The receiving user may price the line differently from the PO (directly
+    // or by entering the line amount, which derives the unit price). Fall back
+    // to the PO rate only when no price was submitted.
+    const submittedUnitPrice =
+      requested.unitPrice === undefined ||
+      requested.unitPrice === null ||
+      requested.unitPrice === ""
+        ? NaN
+        : Number(requested.unitPrice);
+    if (Number.isFinite(submittedUnitPrice) && submittedUnitPrice < 0)
+      return res
+        .status(400)
+        .json({ error: "Unit price cannot be negative" });
+    const unitPrice = Number.isFinite(submittedUnitPrice)
+      ? submittedUnitPrice
+      : Number(ordered?.rate ?? ordered?.price ?? 0);
     const cgstPct = Number(ordered?.cgstPct || 0),
       sgstPct = Number(ordered?.sgstPct || 0),
       igstPct = Number(ordered?.igstPct || 0);
@@ -2457,9 +2473,7 @@ function calculatePurchaseInvoiceMatchStatus(
 function isPurchaseInvoiceApprovedForPayment(invoice: any) {
   return (
     Number(invoice?.amount || 0) > 0 &&
-    ["2-Way Match", "3-Way Match", "Matched"].includes(
-      String(invoice?.matchStatus || ""),
-    ) &&
+    isPurchaseInvoicePostable(invoice) &&
     Boolean(invoice?.isPostedToLedger)
   );
 }
@@ -2747,6 +2761,9 @@ router.get("/purchase-invoices", requireAuth, async (req, res) => {
       poAmount: Number(inv.poAmount || 0),
       grnAmount: Number(inv.grnAmount || 0),
       matchStatus: inv.matchStatus || "Mismatch",
+      postingApproved: inv.postingApproved === true,
+      markedCompleteAt: inv.markedCompleteAt || null,
+      markedCompleteBy: userMap.get(inv.markedCompleteByUserId) || "",
       lineItems: Array.isArray(inv.lineItems) ? inv.lineItems : [],
       invoiceDate: inv.invoiceDate,
       paymentDueDays: Number(inv.paymentDueDays || 0),
@@ -3048,6 +3065,8 @@ router.post("/purchase-invoices", requireAuth, async (req, res) => {
       poAmount,
       grnAmount,
       matchStatus,
+      // A PO/GRN mismatch is informational: the invoice still posts.
+      postingApproved: true,
       lineItems: submittedLineItems,
       invoiceDate: String(
         req.body.invoiceDate ?? new Date().toISOString().split("T")[0],
@@ -3229,6 +3248,92 @@ router.patch("/purchase-invoices/:id", requireAuth, async (req, res) => {
   }
   return res.json(notificationInvoice);
 });
+
+// Override for invoices that do not match their PO/GRN and were created before
+// mismatches stopped blocking posting: approve posting and post it now.
+router.patch(
+  "/purchase-invoices/:id/mark-complete",
+  requireAuth,
+  async (req, res) => {
+    const org = orgId(req);
+    const id = Number(req.params.id);
+    const userId = currentUserId(req);
+    const [invoice] = await db
+      .select()
+      .from(purchaseInvoicesTable)
+      .where(
+        and(
+          eq(purchaseInvoicesTable.id, id),
+          eq(purchaseInvoicesTable.organizationId, org),
+        ),
+      )
+      .limit(1);
+    if (!invoice)
+      return res.status(404).json({ error: "Purchase invoice not found" });
+    if (["Cancelled", "Rejected"].includes(String(invoice.status || "")))
+      return res.status(409).json({
+        error: `A ${String(invoice.status).toLowerCase()} invoice cannot be marked complete`,
+      });
+    if (!(Number(invoice.amount || 0) > 0))
+      return res
+        .status(400)
+        .json({ error: "Invoice amount must be greater than zero" });
+    if (invoice.postingApproved === true && invoice.isPostedToLedger)
+      return res.json(invoice);
+
+    const [updated] = await db
+      .update(purchaseInvoicesTable)
+      .set({
+        postingApproved: true,
+        markedCompleteAt: new Date(),
+        markedCompleteByUserId: userId || null,
+      })
+      .where(
+        and(
+          eq(purchaseInvoicesTable.id, id),
+          eq(purchaseInvoicesTable.organizationId, org),
+        ),
+      )
+      .returning();
+    let posted;
+    try {
+      posted = await postMatchedPurchaseInvoice(org, id, userId);
+    } catch (error: any) {
+      await db
+        .update(purchaseInvoicesTable)
+        .set({
+          postingApproved: Boolean(invoice.postingApproved),
+          markedCompleteAt: invoice.markedCompleteAt || null,
+          markedCompleteByUserId: invoice.markedCompleteByUserId || null,
+        })
+        .where(
+          and(
+            eq(purchaseInvoicesTable.id, id),
+            eq(purchaseInvoicesTable.organizationId, org),
+          ),
+        );
+      return res.status(400).json({
+        error:
+          error?.message ||
+          "The invoice could not be posted to Accounts Payable.",
+      });
+    }
+    const [payableBill] = await db
+      .select()
+      .from(accountsPayableTable)
+      .where(
+        and(
+          eq(accountsPayableTable.organizationId, org),
+          eq(accountsPayableTable.sourceType, "Purchase Invoice"),
+          eq(accountsPayableTable.sourceId, id),
+        ),
+      )
+      .limit(1);
+    if (payableBill)
+      await publishAccountsPayableEntryNotification(req, payableBill);
+    return res.json(posted || updated);
+  },
+);
 
 router.get("/purchase-invoices/export", requireAuth, async (req, res) => {
   const org = orgId(req);

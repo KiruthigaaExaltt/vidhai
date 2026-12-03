@@ -173,6 +173,13 @@ export const accountGroupsTable = mongoTable("account_groups", {
   parentName: text("parent_name").default(""),
   tallyGroupName: text("tally_group_name").default(""),
   accountType: text("account_type").notNull().default("Asset"),
+  // "transaction": a Group Master entry users tag Bank & Cash entries with.
+  // Empty: a legacy Tally classification row (not shown in Group Master).
+  groupKind: text("group_kind").default(""),
+  // Tally-style head the group reports under (e.g. "Indirect Expenses").
+  statementHead: text("statement_head").default(""),
+  description: text("description").default(""),
+  createdByUserId: integer("created_by_user_id"),
   isSystem: boolean("is_system").notNull().default(false),
   isActive: boolean("is_active").notNull().default(true),
   createdAt: timestamp("created_at").notNull().defaultNow(),
@@ -215,6 +222,9 @@ export const bankCashTransactionsTable = mongoTable("bank_cash_transactions", {
   bankCashAccountId: integer("bank_cash_account_id").notNull().references(() => chartOfAccountsTable.id),
   transferToAccountId: integer("transfer_to_account_id"),
   counterAccountId: integer("counter_account_id"),
+  // Group Master entry (account_groups, groupKind "transaction"): a reporting
+  // label only; postings still go to the bank and counter COA accounts.
+  groupId: integer("group_id"),
   clientId: integer("client_id"),
   creditContactId: integer("credit_contact_id").references(() => contactsTable.id),
   debitContactId: integer("debit_contact_id").references(() => contactsTable.id),

@@ -7,7 +7,7 @@ import { ExpirationPlugin } from "workbox-expiration";
 
 declare let self: ServiceWorkerGlobalScope & { __WB_MANIFEST: Array<any> };
 const version = "v1";
-const runtimeCaches = new Set([`vidhai-navigation-${version}`, `vidhai-public-images-${version}`, `vidhai-font-styles-${version}`, `vidhai-font-files-${version}`]);
+const runtimeCaches = new Set([`vidhai-navigation-${version}`, `vidhai-public-images-${version}`, `vidhai-font-styles-${version}`, `vidhai-font-files-${version}`, `vidhai-face-model-${version}`]);
 const normalizeNavigationUrl = (url: string) => url.startsWith("/fleet/") ? "/fleet" : url;
 
 precacheAndRoute(self.__WB_MANIFEST);
@@ -69,6 +69,9 @@ registerRoute(
 );
 registerRoute(({ url }) => url.origin === "https://fonts.googleapis.com", new StaleWhileRevalidate({ cacheName: `vidhai-font-styles-${version}`, plugins: [new ExpirationPlugin({ maxEntries: 10, maxAgeSeconds: 604800 })] }));
 registerRoute(({ request, url }) => request.destination === "font" && url.origin === "https://fonts.gstatic.com", new CacheFirst({ cacheName: `vidhai-font-files-${version}`, plugins: [new ExpirationPlugin({ maxEntries: 20, maxAgeSeconds: 31536000, purgeOnQuotaError: true })] }));
+// The attendance face-detection model is bundled with the app; keep it once
+// downloaded so the punch dialog does not re-fetch ~460 KB on every open.
+registerRoute(({ url }) => url.origin === self.location.origin && url.pathname.includes("/models/blazeface/"), new CacheFirst({ cacheName: `vidhai-face-model-${version}`, plugins: [new ExpirationPlugin({ maxEntries: 4, maxAgeSeconds: 31536000, purgeOnQuotaError: true })] }));
 
 self.addEventListener("activate", event => {
   event.waitUntil(caches.keys().then(names => Promise.all(names.filter(name => name.startsWith("vidhai-") && !runtimeCaches.has(name)).map(name => caches.delete(name)))));
