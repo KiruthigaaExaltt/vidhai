@@ -104,7 +104,14 @@ async function buildAll() {
       "puppeteer-core",
       "electron",
     ],
+    // Source maps stay on for local debugging; the deployment package
+    // (scripts/build-environment.mjs) leaves the .map files out.
     sourcemap: "linked",
+    // Minified output is about half the size. keepNames keeps function and
+    // class names readable in error stack traces.
+    minify: true,
+    keepNames: true,
+    legalComments: "none",
     plugins: [
       // pino relies on workers to handle logging, instead of externalizing it we use a plugin to handle it
       esbuildPluginPino({ transports: ["pino-pretty"] }),

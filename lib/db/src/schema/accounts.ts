@@ -61,6 +61,9 @@ export const journalEntriesTable = mongoTable("journal_entries", {
   metadata: json("metadata").notNull().default({}),
   sourceType: text("source_type").default("Manual"),
   sourceId: integer("source_id"),
+  // A reversal is a mirror entry; both stay posted and net to zero.
+  reversalOfEntryId: integer("reversal_of_entry_id"),
+  reversedByEntryId: integer("reversed_by_entry_id"),
   createdByUserId: integer("created_by_user_id"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
@@ -78,6 +81,9 @@ export const journalLinesTable = mongoTable("journal_lines", {
   debit: numeric("debit").notNull().default("0"),
   credit: numeric("credit").notNull().default("0"),
   memo: text("memo").default(""),
+  // Per-line detail when one entry settles several documents (bulk
+  // payments): which receivable/payable the line belongs to.
+  metadata: json("metadata").default({}),
 });
 export const accountsPayableTable = mongoTable("accounts_payable", {
   ...org(),
@@ -152,6 +158,7 @@ export const partyLedgerEntriesTable = mongoTable("party_ledger_entries", {
   journalEntryId: integer("journal_entry_id"),
   linkedArId: integer("linked_ar_id"),
   linkedApId: integer("linked_ap_id"),
+  bulkPaymentId: integer("bulk_payment_id"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
@@ -231,6 +238,8 @@ export const bankCashTransactionsTable = mongoTable("bank_cash_transactions", {
   paymentMethod: text("payment_method").default(""),
   period: text("period").default(""),
   bankCharges: numeric("bank_charges").default("0"),
+  // The expense account the user chose for the bank charges (no default).
+  bankChargesAccountId: integer("bank_charges_account_id"),
   transactionFees: numeric("transaction_fees").default("0"),
   amount: numeric("amount").notNull(),
   reference: text("reference").notNull(),
@@ -263,4 +272,69 @@ export const accountDocumentsTable = mongoTable("account_documents", {
   url: text("url").notNull(),
   uploadedByUserId: integer("uploaded_by_user_id"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+// One customer receipt / vendor payment settling several invoices or bills
+// of the same party with a single journal entry (one bank line). The
+// per-document records (sales payments, vendor payments, AR/AP amounts)
+// point back here through bulkPaymentId.
+export const bulkPaymentsTable = mongoTable("bulk_payments", {
+  ...org(),
+  id: serial("id").primaryKey(),
+  bulkNumber: text("bulk_number").notNull(),
+  partyType: text("party_type").notNull(), // customer | vendor
+  partyId: integer("party_id"),
+  partyName: text("party_name").notNull().default(""),
+  paymentDate: date("payment_date").notNull(),
+  paymentMethod: text("payment_method").default(""),
+  settlementAccountId: integer("settlement_account_id").notNull(),
+  controlAccountId: integer("control_account_id").notNull(),
+  allocatedAmount: numeric("allocated_amount").notNull().default("0"),
+  advanceAmount: numeric("advance_amount").notNull().default("0"),
+  totalAmount: numeric("total_amount").notNull().default("0"),
+  tdsAmount: numeric("tds_amount").notNull().default("0"),
+  bankCharges: numeric("bank_charges").notNull().default("0"),
+  // Accounts the user chose for TDS and bank charges (no defaults).
+  tdsAccountId: integer("tds_account_id"),
+  chargesAccountId: integer("charges_account_id"),
+  // What actually moved through the bank/cash account.
+  netAmount: numeric("net_amount").notNull().default("0"),
+  reference: text("reference").notNull().default(""),
+  userReference: text("user_reference").default(""),
+  notes: text("notes").default(""),
+  allocations: json("allocations").notNull().default([]),
+  journalEntryId: integer("journal_entry_id"),
+  reversalJournalEntryId: integer("reversal_journal_entry_id"),
+  status: text("status").notNull().default("Posted"), // Posted | Reversed
+  source: text("source").default("ledger"),
+  requestId: text("request_id").default(""),
+  migrationRunId: text("migration_run_id").default(""),
+  reversedAt: timestamp("reversed_at"),
+  reversedByUserId: integer("reversed_by_user_id"),
+  createdByUserId: integer("created_by_user_id"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+// A request to delete (reverse) a posted document. Deleting posts mirror
+// journals and undoes stock/settlement effects; it runs once someone with
+// the submodule's delete_approve permission (not the requester) approves it,
+// or immediately for a super admin.
+export const deletionRequestsTable = mongoTable("deletion_requests", {
+  ...org(),
+  id: serial("id").primaryKey(),
+  documentType: text("document_type").notNull(),
+  documentId: integer("document_id").notNull(),
+  documentNumber: text("document_number").default(""),
+  permissionScope: text("permission_scope").notNull(),
+  moduleName: text("module_name").default(""),
+  summary: text("summary").default(""),
+  reason: text("reason").notNull(),
+  status: text("status").notNull().default("Pending Approval"), // Pending Approval | Completed | Rejected | Failed
+  requestedByUserId: integer("requested_by_user_id"),
+  requestedAt: timestamp("requested_at").notNull().defaultNow(),
+  reviewedByUserId: integer("reviewed_by_user_id"),
+  reviewedAt: timestamp("reviewed_at"),
+  reviewRemarks: text("review_remarks").default(""),
+  result: json("result").default({}),
+  error: text("error").default(""),
 });

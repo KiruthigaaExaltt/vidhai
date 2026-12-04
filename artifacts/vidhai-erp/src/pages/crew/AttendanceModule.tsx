@@ -1,7 +1,6 @@
 ﻿import { useEffect, useMemo, useRef, useState } from "react";
 import Webcam from "react-webcam";
-import * as blazeface from "@tensorflow-models/blazeface";
-import * as tf from "@tensorflow/tfjs";
+import type * as Blazeface from "@tensorflow-models/blazeface";
 import {
   ArrowLeft,
   Camera,
@@ -105,7 +104,17 @@ const faceMessage: Record<FaceState, string> = {
 // storage links that some networks, blockers and in-app browsers refuse. The
 // hosted copy is only a fallback.
 const FACE_MODEL_TIMEOUT_MS = 20000;
-let faceModelPromise: Promise<blazeface.BlazeFaceModel> | null = null;
+let faceModelPromise: Promise<Blazeface.BlazeFaceModel> | null = null;
+// TensorFlow and the face model (several MB) download only when a punch
+// camera actually opens, not with the Crew page.
+let faceLibraries: Promise<[typeof import("@tensorflow/tfjs"), typeof import("@tensorflow-models/blazeface")]> | null = null;
+const loadFaceLibraries = () => {
+  faceLibraries ??= Promise.all([import("@tensorflow/tfjs"), import("@tensorflow-models/blazeface")]).catch((error) => {
+    faceLibraries = null;
+    throw error;
+  });
+  return faceLibraries;
+};
 const withTimeout = <T,>(promise: Promise<T>, ms: number) =>
   new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("Face detector took too long to load")), ms);
@@ -116,6 +125,7 @@ const withTimeout = <T,>(promise: Promise<T>, ms: number) =>
   });
 function loadFaceModel() {
   faceModelPromise ??= (async () => {
+    const [tf, blazeface] = await loadFaceLibraries();
     await tf.ready();
     const localUrl = `${String(import.meta.env.BASE_URL || "/").replace(/\/?$/, "/")}models/blazeface/model.json`;
     try {
@@ -214,7 +224,7 @@ export function AttendanceModule({
     [details, setDetails] = useState<any>(null);
   const selectedRegisterEmployee = register?.rows?.find((row: any) => row.employeeId === selectedRegisterEmployeeId);
   const webcamRef = useRef<Webcam>(null),
-    modelRef = useRef<blazeface.BlazeFaceModel | null>(null);
+    modelRef = useRef<Blazeface.BlazeFaceModel | null>(null);
   const lastDayRef = useRef(today);
   useEffect(() => {
     if (lastDayRef.current === today) return;
@@ -391,6 +401,7 @@ export function AttendanceModule({
           );
         } catch {
           failures += 1;
+          const [tf] = await loadFaceLibraries();
           if (!triedCpu && tf.getBackend() !== "cpu") {
             // Some GPUs/WebViews initialise WebGL but fail when running the
             // model. Retry once on the CPU backend with a fresh model.

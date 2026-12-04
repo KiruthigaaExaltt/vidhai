@@ -56,6 +56,9 @@ type ContactType = "client" | "vendor" | "other";
 interface Contact {
   id: number;
   type: ContactType;
+  // Also acts in the other role (client and vendor). Its customer and vendor
+  // ledgers show together in Accounts > Party Ledger and can be set off.
+  dualRole?: boolean;
   contactCode: string;
   name: string;
   company: string;
@@ -82,6 +85,7 @@ const TYPE_COLORS: Record<ContactType, string> = {
 
 const EMPTY_FORM: Omit<Contact, "id"> = {
   type: "client",
+  dualRole: false,
   contactCode: "",
   name: "",
   company: "",
@@ -97,7 +101,7 @@ const EMPTY_FORM: Omit<Contact, "id"> = {
 export default function CRMPage() {
   const queryClient = useQueryClient();
   const { can } = useAuth();
-  const [tab, setTab] = useState<ContactType | "all">("all");
+  const [tab, setTab] = useState<ContactType | "all" | "both">("all");
   const [search, setSearch] = useState("");
   const [paginationStates, setPaginationStates] = useState<
     Record<string, { page: number; size: number }>
@@ -144,6 +148,46 @@ export default function CRMPage() {
   const [importFileName, setImportFileName] = useState("");
   const [importError, setImportError] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // Bulk "Mark as customer & vendor": customers / vendors not yet marked.
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [bulkMarking, setBulkMarking] = useState(false);
+  const canBulkMark = can("crm.contacts.update");
+  const markable = (c: Contact) => (c.type === "client" || c.type === "vendor") && !c.dualRole;
+  const pageMarkable = contacts.filter(markable);
+  const allPageSelected = pageMarkable.length > 0 && pageMarkable.every((c) => selectedIds.has(c.id));
+  const toggleSelected = (id: number) =>
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const markSelectedAsBoth = async () => {
+    if (!selectedIds.size || bulkMarking) return;
+    setBulkMarking(true);
+    try {
+      const response = await fetch("/api/contacts/bulk/dual-role", {
+        method: "PATCH",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [...selectedIds] }),
+      });
+      if (!response.ok) throw await responseError(response, "Could not update the contacts");
+      const result = (await response.json()) as { updated: number; skipped: { name: string; reason: string }[] };
+      if (result.updated) toast.success(`${result.updated} contact(s) marked as customer & vendor`);
+      if (result.skipped.length)
+        toast.warning(`${result.skipped.length} contact(s) skipped`, {
+          description: result.skipped.slice(0, 5).map((row) => `${row.name}: ${row.reason}`).join(" · "),
+          duration: 12000,
+        });
+      setSelectedIds(new Set());
+      await refreshContacts();
+    } catch (error: any) {
+      toast.error(error.message || "Could not update the contacts");
+    } finally {
+      setBulkMarking(false);
+    }
+  };
 
   const refreshContacts = async () => {
     await Promise.all([
@@ -204,12 +248,13 @@ export default function CRMPage() {
     client: Number(contactsQuery.data?.counts?.client || 0),
     vendor: Number(contactsQuery.data?.counts?.vendor || 0),
     other: Number(contactsQuery.data?.counts?.other || 0),
+    both: Number(contactsQuery.data?.counts?.both || 0),
   };
 
   const openNew = () => {
     if (!can("crm.contacts.create")) return;
     setEditContact(null);
-    setForm({ ...EMPTY_FORM, type: tab === "all" ? "client" : tab });
+    setForm({ ...EMPTY_FORM, type: tab === "all" || tab === "both" ? "client" : tab, dualRole: tab === "both" });
     setDialogOpen(true);
   };
 
@@ -218,6 +263,7 @@ export default function CRMPage() {
     setEditContact(c);
     setForm({
       type: c.type,
+      dualRole: Boolean(c.dualRole),
       contactCode: c.contactCode || "",
       name: c.name,
       company: c.company,
@@ -239,9 +285,9 @@ export default function CRMPage() {
       return;
     }
     if (editContact) {
-      updateContact.mutate({ id: editContact.id, data: form });
+      updateContact.mutate({ id: editContact.id, data: { ...form, dualRole: form.type !== "other" && Boolean(form.dualRole) } as any });
     } else {
-      createContact.mutate({ data: form });
+      createContact.mutate({ data: { ...form, dualRole: form.type !== "other" && Boolean(form.dualRole) } as any });
     }
   };
 
@@ -274,6 +320,7 @@ export default function CRMPage() {
       const rows = exportList.map((c) => ({
         "Name *": c.name || "",
         "Contact Type *": TYPE_LABELS[c.type] || c.type,
+        "Customer and Vendor": c.dualRole ? "Yes" : "No",
         "Company / Organisation": c.company || "",
         Phone: c.phone || "",
         Email: c.email || "",
@@ -288,6 +335,7 @@ export default function CRMPage() {
       const worksheet = XLSX.utils.json_to_sheet(rows);
       worksheet["!cols"] = [
         { wch: 25 },
+        { wch: 18 },
         { wch: 18 },
         { wch: 25 },
         { wch: 16 },
@@ -324,6 +372,7 @@ export default function CRMPage() {
         "GST State Code",
         "Address",
         "Notes",
+        "Customer and Vendor",
       ];
       const sampleRow = [
         "Sample Client Name",
@@ -336,6 +385,7 @@ export default function CRMPage() {
         "33",
         "123 Main Street, Chennai",
         "Contact Type must be Client, Vendor, or Other",
+        "No",
       ];
       const worksheet = XLSX.utils.aoa_to_sheet([headers, sampleRow]);
       worksheet["!cols"] = [
@@ -397,6 +447,7 @@ export default function CRMPage() {
           const emailKey = Object.keys(r).find((k) => /mail/i.test(k));
           const addressKey = Object.keys(r).find((k) => /addr/i.test(k));
           const notesKey = Object.keys(r).find((k) => /note/i.test(k) || /remark/i.test(k));
+          const dualKey = Object.keys(r).find((k) => /customer\s*(and|&)\s*vendor/i.test(k) || /^both/i.test(k));
 
           const rawType = String(r[typeKey || "Type"] || "").trim().toLowerCase();
           const normType = rawType === "vendor" ? "vendor" : rawType === "other" ? "other" : "client";
@@ -412,6 +463,7 @@ export default function CRMPage() {
             email: String(r[emailKey || "Email"] || "").trim(),
             address: String(r[addressKey || "Address"] || "").trim(),
             notes: String(r[notesKey || "Notes"] || "").trim(),
+            dualRole: normType !== "other" && /^(yes|y|true|1|both)$/i.test(String(r[dualKey || "Customer and Vendor"] ?? "").trim()),
           };
         })
         .filter((r) => r.name.length > 0);
@@ -459,11 +511,12 @@ export default function CRMPage() {
     }
   };
 
-  const TABS: Array<{ value: ContactType | "all"; label: string }> = [
+  const TABS: Array<{ value: ContactType | "all" | "both"; label: string }> = [
     { value: "all", label: "All Contacts" },
     { value: "client", label: "Clients" },
     { value: "vendor", label: "Vendors" },
     { value: "other", label: "Other" },
+    { value: "both", label: "Customer & Vendor" },
   ];
 
   return (
@@ -588,9 +641,44 @@ export default function CRMPage() {
               </div>
             ) : (
               <div className="overflow-x-auto">
+                {canBulkMark && selectedIds.size > 0 && (
+                  <div className="flex flex-wrap items-center gap-3 border-b border-border bg-primary/5 px-4 py-2 text-xs">
+                    <span className="font-semibold">{selectedIds.size} selected</span>
+                    <Button size="sm" className="h-7 rounded-sm" disabled={bulkMarking} onClick={() => void markSelectedAsBoth()}>
+                      {bulkMarking ? "Marking…" : "Mark as customer & vendor"}
+                    </Button>
+                    <Button size="sm" variant="ghost" className="h-7 rounded-sm" disabled={bulkMarking} onClick={() => setSelectedIds(new Set())}>
+                      Clear
+                    </Button>
+                    <span className="text-muted-foreground">
+                      Contacts are shared by all organisations, so this applies everywhere. A customer with a separate vendor contact of the same name is skipped (merge those instead).
+                    </span>
+                  </div>
+                )}
                 <table className="w-full text-sm text-left">
                   <thead className="bg-muted text-muted-foreground text-xs uppercase tracking-wider border-b border-border">
                     <tr>
+                      {canBulkMark && (
+                        <th className="w-10 px-4 py-3">
+                          <input
+                            type="checkbox"
+                            aria-label="Select all customers and vendors on this page"
+                            title="Select all customers and vendors on this page not yet marked as both"
+                            disabled={!pageMarkable.length}
+                            checked={allPageSelected}
+                            onChange={() =>
+                              setSelectedIds((current) => {
+                                const next = new Set(current);
+                                for (const c of pageMarkable) {
+                                  if (allPageSelected) next.delete(c.id);
+                                  else next.add(c.id);
+                                }
+                                return next;
+                              })
+                            }
+                          />
+                        </th>
+                      )}
                       <th className="px-4 py-3 font-semibold">Code</th>
                       <th className="px-4 py-3 font-semibold">Name</th>
                       <th className="px-4 py-3 font-semibold">Type</th>
@@ -610,6 +698,13 @@ export default function CRMPage() {
                         key={c.id}
                         className="hover:bg-muted/30 transition-colors"
                       >
+                        {canBulkMark && (
+                          <td className="px-4 py-3">
+                            {markable(c) ? (
+                              <input type="checkbox" aria-label={`Select ${c.name}`} checked={selectedIds.has(c.id)} onChange={() => toggleSelected(c.id)} />
+                            ) : null}
+                          </td>
+                        )}
                         <td className="px-4 py-3 font-mono text-xs text-muted-foreground">
                           {c.contactCode || "Pending"}
                         </td>
@@ -628,6 +723,11 @@ export default function CRMPage() {
                           >
                             {TYPE_LABELS[c.type]}
                           </Badge>
+                          {c.dualRole && (
+                            <Badge variant="outline" className="ml-1 rounded-sm text-[10px] uppercase tracking-wider font-semibold px-2 py-0.5 border bg-violet-50 text-violet-700 border-violet-200">
+                              + {c.type === "vendor" ? "Client" : "Vendor"}
+                            </Badge>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-muted-foreground">
                           {c.company ? (
@@ -781,6 +881,20 @@ export default function CRMPage() {
                   <option value="vendor">Vendor</option>
                   <option value="other">Other</option>
                 </select>
+                {form.type !== "other" && (
+                  <label className="flex items-start gap-2 pt-1 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={Boolean(form.dualRole)}
+                      onChange={(e) => setForm({ ...form, dualRole: e.target.checked })}
+                    />
+                    <span>
+                      <b className="text-foreground">Customer and vendor</b> – also a {form.type === "vendor" ? "client" : "vendor"}. One contact for both;
+                      the ledgers show together in Accounts › Party Ledger and can be set off.
+                    </span>
+                  </label>
+                )}
               </div>
               <div className="space-y-2">
                 <Label className="text-xs uppercase tracking-wider text-muted-foreground">

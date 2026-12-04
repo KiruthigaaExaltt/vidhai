@@ -1,5 +1,5 @@
-import { createAppQueryClient } from "@/lib/queryClient";
-import { useEffect } from "react";
+import { appQueryClient } from "@/lib/queryClient";
+import { lazy, Suspense, useEffect } from "react";
 import { Switch, Route, Router as WouterRouter, useLocation } from "wouter";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/toaster";
@@ -10,50 +10,6 @@ import { AuthProvider, useAuth } from "@/lib/auth";
 import { installImageFallback } from "@/lib/imageFallback";
 
 import Login from "@/pages/login";
-import Dashboard from "@/pages/dashboard";
-import Settings from "@/pages/settings/index";
-import Inventory from "@/pages/inventory/index";
-import CRM from "@/pages/crm/index";
-import Batches from "@/pages/annur/batches/index";
-import NewBatch from "@/pages/annur/batches/new";
-import BatchDetail from "@/pages/annur/batches/[id]";
-import Chambers from "@/pages/annur/chambers";
-import CoimbatoreBatches from "@/pages/coimbatore/batches/index";
-import CoimbatoreBatchDetail from "@/pages/coimbatore/batches/[id]";
-import CoimbatoreChambers from "@/pages/coimbatore/chambers";
-import LabBatches from "@/pages/lab/batches/index";
-import LabBatchDetail from "@/pages/lab/batches/[id]";
-import OotyRooms from "@/pages/ooty/index";
-import OotyRoomHistory from "@/pages/ooty/history";
-import OotyRoomDetail from "@/pages/ooty/rooms/[id]";
-import Traceability from "@/pages/traceability/index";
-import SchedulingCalendar from "@/pages/scheduling/index";
-import ScheduleSuggest from "@/pages/scheduling/suggest";
-import Sales from "@/pages/sales/index";
-import FleetList from "@/pages/fleet/index";
-import FleetDetail from "@/pages/fleet/[id]";
-import ReportsLanding from "@/pages/reports/index";
-import ReportBatchSummary from "@/pages/reports/batch-summary";
-import ReportMonthlyProduction from "@/pages/reports/monthly-production";
-import ReportQualityTrend from "@/pages/reports/quality-trend";
-import ReportVehicleUtilization from "@/pages/reports/vehicle-utilization";
-import ReportFuelConsumption from "@/pages/reports/fuel-consumption";
-import ReportBatchCosting from "@/pages/reports/batch-costing";
-import ReportAnnurBatchYield from "@/pages/reports/annur-batch-yield";
-import Tasks from "@/pages/tasks/index";
-import Profile from "@/pages/profile";
-import FlexDashboard from "@/pages/flex/index";
-import PurchaseRequests from "@/pages/flex/purchase-requests";
-import PurchaseOrders from "@/pages/flex/purchase-orders";
-import GoodsReceipts from "@/pages/flex/goods-receipts";
-import PurchaseInvoices from "@/pages/flex/purchase-invoices";
-import VendorPayments from "@/pages/flex/vendor-payments";
-import PurchaseReturns from "@/pages/flex/purchase-returns";
-import Crew from "@/pages/crew";
-import CrewPay from "@/pages/crewpay";
-import Accounts from "@/pages/accounts";
-import NotificationsPage from "@/pages/notifications";
-import AuditLogsPage from "@/pages/audit-logs";
 import { NotificationProvider } from "@/notifications/NotificationProvider";
 import ModuleEncryptionGate from "@/components/security/ModuleEncryptionGate";
 import { Shell } from "@/components/layout/Shell";
@@ -61,12 +17,60 @@ import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { RadialPreloader } from "@/components/ui/radial-preloader";
 import { TitleManager } from "@/components/layout/TitleManager";
 
-const queryClient = createAppQueryClient();
+// Pages load only when first opened (one small file each).
+const Dashboard = lazy(() => import("@/pages/dashboard"));
+const Settings = lazy(() => import("@/pages/settings/index"));
+const Inventory = lazy(() => import("@/pages/inventory/index"));
+const CRM = lazy(() => import("@/pages/crm/index"));
+const Batches = lazy(() => import("@/pages/annur/batches/index"));
+const NewBatch = lazy(() => import("@/pages/annur/batches/new"));
+const BatchDetail = lazy(() => import("@/pages/annur/batches/[id]"));
+const Chambers = lazy(() => import("@/pages/annur/chambers"));
+const CoimbatoreBatches = lazy(() => import("@/pages/coimbatore/batches/index"));
+const CoimbatoreBatchDetail = lazy(() => import("@/pages/coimbatore/batches/[id]"));
+const CoimbatoreChambers = lazy(() => import("@/pages/coimbatore/chambers"));
+const LabBatches = lazy(() => import("@/pages/lab/batches/index"));
+const LabBatchDetail = lazy(() => import("@/pages/lab/batches/[id]"));
+const OotyRooms = lazy(() => import("@/pages/ooty/index"));
+const OotyRoomHistory = lazy(() => import("@/pages/ooty/history"));
+const OotyRoomDetail = lazy(() => import("@/pages/ooty/rooms/[id]"));
+const Traceability = lazy(() => import("@/pages/traceability/index"));
+const SchedulingCalendar = lazy(() => import("@/pages/scheduling/index"));
+const ScheduleSuggest = lazy(() => import("@/pages/scheduling/suggest"));
+const Sales = lazy(() => import("@/pages/sales/index"));
+const FleetList = lazy(() => import("@/pages/fleet/index"));
+const FleetDetail = lazy(() => import("@/pages/fleet/[id]"));
+const ReportsLanding = lazy(() => import("@/pages/reports/index"));
+const ReportBatchSummary = lazy(() => import("@/pages/reports/batch-summary"));
+const ReportMonthlyProduction = lazy(() => import("@/pages/reports/monthly-production"));
+const ReportQualityTrend = lazy(() => import("@/pages/reports/quality-trend"));
+const ReportVehicleUtilization = lazy(() => import("@/pages/reports/vehicle-utilization"));
+const ReportFuelConsumption = lazy(() => import("@/pages/reports/fuel-consumption"));
+const ReportBatchCosting = lazy(() => import("@/pages/reports/batch-costing"));
+const ReportAnnurBatchYield = lazy(() => import("@/pages/reports/annur-batch-yield"));
+const Tasks = lazy(() => import("@/pages/tasks/index"));
+const Profile = lazy(() => import("@/pages/profile"));
+const FlexDashboard = lazy(() => import("@/pages/flex/index"));
+const PurchaseRequests = lazy(() => import("@/pages/flex/purchase-requests"));
+const PurchaseOrders = lazy(() => import("@/pages/flex/purchase-orders"));
+const GoodsReceipts = lazy(() => import("@/pages/flex/goods-receipts"));
+const PurchaseInvoices = lazy(() => import("@/pages/flex/purchase-invoices"));
+const VendorPayments = lazy(() => import("@/pages/flex/vendor-payments"));
+const PurchaseReturns = lazy(() => import("@/pages/flex/purchase-returns"));
+const Crew = lazy(() => import("@/pages/crew"));
+const CrewPay = lazy(() => import("@/pages/crewpay"));
+const Accounts = lazy(() => import("@/pages/accounts"));
+const NotificationsPage = lazy(() => import("@/pages/notifications"));
+const AuditLogsPage = lazy(() => import("@/pages/audit-logs"));
+const DeletionRequestsPage = lazy(() => import("@/pages/deletion-requests"));
+
+const queryClient = appQueryClient;
 
 const ACCOUNT_VIEW_PERMISSIONS = [
   "accounts.finance_dashboard.view",
   "accounts.customer_ledger.view",
   "accounts.vendor_ledger.view",
+  "accounts.party_ledger.view",
   "accounts.chart_of_accounts.view",
   "accounts.accounts_payable.view",
   "accounts.accounts_receivable.view",
@@ -229,11 +233,16 @@ function LedgerPage() {
 
 function Router() {
   return (
+    <Suspense fallback={<RadialPreloader />}>
     <Switch>
       <Route path="/login" component={Login} />
 
       <Route path="/notifications">
         <ProtectedRoute component={NotificationsPage} />
+      </Route>
+
+      <Route path="/deletion-requests">
+        <ProtectedRoute component={DeletionRequestsPage} />
       </Route>
 
       <Route path="/audit-logs">
@@ -528,6 +537,7 @@ function Router() {
       <Route path="/" component={LandingRoute} />
       <Route component={NotFound} />
     </Switch>
+    </Suspense>
   );
 }
 

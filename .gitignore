@@ -33,7 +33,7 @@ node_modules
 !.env.example
 /.sass-cache
 /connect.lock
-/coverage
+coverage/
 /build files/
 /libpeerconnection.log
 npm-debug.log
@@ -52,8 +52,9 @@ Thumbs.db
 .cache/
 .local/
 
-# local binary uploads (configured by UPLOAD_ROOT)
-uploads/
+# local binary uploads (configured by UPLOAD_ROOT); keep only the placeholder
+**/uploads/*
+!**/uploads/.gitkeep
 
 # local MongoDB development data
 .mongodb-data/
@@ -80,3 +81,22 @@ logs/
 backup/
 *.gz
 *.archive
+
+# Source maps: debugging aid only, never needed on the server or in hosting
+*.map
+
+# Generated build / tool output
+dev-dist/
+.vite/
+.turbo/
+.eslintcache
+test-results/
+playwright-report/
+*.tgz
+*.zip
+*.dump
+*.bak
+*.tmp
+
+# Local Claude Code settings
+.claude/settings.local.json

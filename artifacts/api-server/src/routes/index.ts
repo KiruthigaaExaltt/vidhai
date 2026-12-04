@@ -44,6 +44,7 @@ import moduleAccessRouter from "./moduleAccess";
 import moduleEncryptionRouter from "./moduleEncryption";
 import auditLogsRouter from "./auditLogs";
 import { auditTrail } from "../lib/auditTrail";
+import deletionRequestsRouter from "./deletionRequests";
 import { requireModulePermission } from "../lib/access";
 import { requireProductModule } from "../lib/productModules";
 import { requireModuleUnlock } from "../lib/moduleEncryption";
@@ -61,6 +62,7 @@ const salesScope = (req: any) => {
   if (part === "returns") return "sales.returns";
   return "sales.quotations";
 };
+// /flex/attachments/<document type>/<file> needs the permission of that type.
 const flexScope = (req: any) =>
   ({
     "purchase-requests": "flex.purchase_requests",
@@ -70,7 +72,7 @@ const flexScope = (req: any) =>
     "purchase-invoices": "flex.purchase_invoices",
     "vendor-payments": "flex.vendor_payments",
     "purchase-returns": "flex.purchase_returns",
-  })[segment(req.path)] ?? "flex.dashboard";
+  })[segment(req.path, segment(req.path) === "attachments" ? 1 : 0)] ?? "flex.dashboard";
 const crewScope = (req: any) =>
   ({
     leaves: "crew.leave",
@@ -113,12 +115,20 @@ const crewPayScope = (req: any) =>
   segment(req.path).startsWith("payroll")
     ? "crewpay.payroll"
     : "crewpay.salary_slip";
+// Party Ledger and the ledger sub-routes it uses (open items, advances,
+// opening balances) check their permissions inside the route, so the Party
+// Ledger works for roles holding only accounts.party_ledger.
+const ledgerSubRoute = (req: any) =>
+  segment(req.path) === "party-ledger" ||
+  (["customer-ledger", "vendor-ledger"].includes(segment(req.path)) &&
+    ["open-items", "advance", "initial-balance"].includes(segment(req.path, 2)));
 const accountsScope = (req: any) =>
-  ({
+  ledgerSubRoute(req) ? null : ({
     "payment-accounts": req.query.context === "ap" ? "accounts.accounts_payable" : req.query.context === "ar" ? "accounts.accounts_receivable" : "accounts.finance_dashboard",
     "party-options": req.query.context === "ap" ? "accounts.accounts_payable" : req.query.context === "ar" ? "accounts.accounts_receivable" : "accounts.finance_dashboard",
     "import-options": ({ ap: "accounts.accounts_payable", ar: "accounts.accounts_receivable", journal: "accounts.journal_entries" } as Record<string, string>)[String(req.query.context)] || "accounts.finance_dashboard",
     coa: "accounts.chart_of_accounts",
+    "bulk-payments": (req.body?.partyType || req.query.partyType) === "vendor" ? "accounts.accounts_payable" : "accounts.accounts_receivable",
     "journal-entries": "accounts.journal_entries",
     ap: "accounts.accounts_payable",
     ar: "accounts.accounts_receivable",
@@ -145,6 +155,9 @@ router.use(authenticateAccessToken);
 // Records every successful write, export and download in the audit log.
 router.use(auditTrail);
 router.use("/audit-logs", auditLogsRouter);
+// Delete-with-approval of posted documents; permissions are checked per
+// document inside (delete to request, delete_approve to approve).
+router.use("/deletion-requests", deletionRequestsRouter);
 router.use("/stored-files", storedFilesRouter);
 router.use("/notifications", notificationsRouter);
 router.use("/users", usersRouter);

@@ -63,6 +63,8 @@ const ACTION_TONE: Record<string, string> = {
   reverse: "bg-orange-100 text-orange-800",
   approve: "bg-green-100 text-green-800",
   reject: "bg-rose-100 text-rose-800",
+  delete_request: "bg-amber-100 text-amber-800",
+  delete_approve: "bg-red-100 text-red-800",
   post: "bg-indigo-100 text-indigo-800",
   login: "bg-slate-100 text-slate-700",
   logout: "bg-slate-100 text-slate-700",

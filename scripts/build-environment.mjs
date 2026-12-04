@@ -229,12 +229,15 @@ async function zipDirectory(directory, destination) {
   }
 }
 
+// Source maps are for local debugging only; hosting never needs them.
+const withoutSourceMaps = (file) => !file.endsWith(".map");
+
 async function packageFrontend() {
   const source = path.join(frontendDir, "dist", "public");
   await requireFile(path.join(source, "index.html"), "Compiled frontend");
   const target = await nextPackage(`vidhai-frontend-${environment}-build`);
   await mkdir(target.directory, { recursive: false });
-  await cp(source, target.directory, { recursive: true });
+  await cp(source, target.directory, { recursive: true, filter: withoutSourceMaps });
   const readme = `# Vidhai ERP frontend\n\nEnvironment: ${label}\nBuild: ${target.number}\nGenerated: ${new Date().toISOString()}\nAPI origin: ${frontendApiOrigin ?? "same-origin /api proxy"}\n\nExtract this archive directly into an empty web-server document root. The archive root contains \`index.html\`, \`assets/\`, and \`sw.js\`; do not place them inside another \`public/\` folder. Remove the previous release first because extracting over existing files can cause hosting panels to create \`_copy\` filenames.\n`;
   await writeFile(path.join(target.directory, "README.md"), readme);
   await zipDirectory(target.directory, target.zip);
@@ -251,13 +254,13 @@ async function packageBackend() {
   await requireFile(path.join(source, "index.mjs"), "Compiled backend");
   const target = await nextPackage(`vidhai-backend-${environment}-build`);
   await mkdir(target.directory, { recursive: false });
-  await cp(source, path.join(target.directory, "dist"), { recursive: true });
+  await cp(source, path.join(target.directory, "dist"), { recursive: true, filter: withoutSourceMaps });
   await copyFile(backendEnv, path.join(target.directory, envFileName));
+  // Only the empty uploads folder ships. Files uploaded on this machine stay
+  // here; the server keeps its own under UPLOAD_ROOT.
   const packagedUploads = path.join(target.directory, "uploads");
-  const sourceUploads = path.join(backendDir, "uploads");
-  if (await exists(sourceUploads))
-    await cp(sourceUploads, packagedUploads, { recursive: true });
-  else await mkdir(packagedUploads, { recursive: true });
+  await mkdir(packagedUploads, { recursive: true });
+  await writeFile(path.join(packagedUploads, ".gitkeep"), "");
   const ecosystem = `module.exports = {
   apps: [{
     name: "vidhai-api-server",

@@ -17,6 +17,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { SalesDocumentForm } from "./components/SalesDocumentForm";
+import { DeleteButton, useDeleteDocument, type DeletableDocumentType } from "@/components/DeleteDocumentDialog";
+import { useAuth } from "@/lib/auth";
 import {
   Dialog,
   DialogContent,
@@ -321,6 +323,21 @@ export default function Sales() {
     } finally {
       setLoading(false);
     }
+  };
+
+  // Posted documents (approved invoices, dispatched challans, credited or
+  // received returns) are deleted by reversal with approval.
+  const { can } = useAuth();
+  const { requestDelete, deleteDialog } = useDeleteDocument(() => {
+    if (activeTab === "Invoices") void loadInvoices();
+    else if (activeTab === "Delivery Challan") void loadChallans();
+    else if (activeTab === "Sales Return") void loadReturns();
+  });
+  const postedDelete = (row: any): { type: DeletableDocumentType; permission: string } | null => {
+    if (activeTab === "Invoices" && ["Approved", "Paid"].includes(row.status)) return { type: "sales_invoice", permission: "sales.invoices.delete" };
+    if (activeTab === "Delivery Challan" && row.status === "Dispatched") return { type: "delivery_challan", permission: "sales.delivery_challans.delete" };
+    if (activeTab === "Sales Return" && (["Credit Issued", "Credited", "Received"].includes(row.status) || row.restocked)) return { type: "sales_return", permission: "sales.returns.delete" };
+    return null;
   };
 
   useEffect(() => {
@@ -738,6 +755,9 @@ export default function Sales() {
                                       <Pencil className="h-4 w-4" />
                                     )}
                                   </Button>
+                                  {isViewOnly && postedDelete(row) && can(postedDelete(row)!.permission) && (
+                                    <DeleteButton onClick={() => requestDelete(postedDelete(row)!.type, row.id)} />
+                                  )}
                                   {!isViewOnly && (
                                     <Button
                                       size="icon"
@@ -964,7 +984,8 @@ export default function Sales() {
             </DialogContent>
           </Dialog>
 
-          <Dialog
+          {deleteDialog}
+            <Dialog
             open={Boolean(deleteTarget)}
             onOpenChange={(open) => {
               if (!open) setDeleteTarget(null);

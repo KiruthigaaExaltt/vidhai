@@ -27,8 +27,8 @@ const bundled = await build({
     builder.onResolve({ filter: /\/lib\/(access|procurementAutomation|uploadStorage)$/ }, (args) => ({ path: args.path.split("/").pop(), namespace: "test" }));
     builder.onLoad({ filter: /.*/, namespace: "test" }, (args) => ({ contents: args.path === "db" ? dbModule : args.path === "access"
       ? "export const getAuthUser = async r => r.acc.user; export const effectivePermissions = async () => ['*'];"
-      : args.path === "uploadStorage" ? "export const resolveUploadPath = () => { throw Error('No test file access'); };"
-      : "export const postMatchedPurchaseInvoice = async () => {};", loader: "js" }));
+      : args.path === "uploadStorage" ? "export const resolveUploadPath = () => { throw Error('No test file access'); }; export const firstExistingPath = async (paths) => paths[0];"
+      : "export const postMatchedPurchaseInvoice = async () => {}; export const isPurchaseInvoicePostable = (i) => i?.status !== 'Cancelled' && (['2-Way Match', '3-Way Match', 'Matched'].includes(String(i?.matchStatus || '')) || i?.postingApproved === true);", loader: "js" }));
   } }],
 });
 
@@ -363,57 +363,59 @@ test("party ledgers list every CRM contact and carry editable opening balances i
   const vendorEmpty = (await f.call("get", "/vendor-ledger")).body.find(row => row.vendorId === 9);
   assert.equal(vendorEmpty.closingBalance, 0);
 
-  // Receivable opening balance posts Dr Receivable / Cr Capital.
+  // Opening balances post no journal (Tally style): the opening due row is the
+  // receivable's opening, and nothing is posted to Capital or Receivable.
   let saved = await f.call("put", "/customer-ledger/:id/initial-balance", { amount: 5000, date: "2026-04-01", direction: "receivable" }, { id: 8 });
   assert.equal(saved.statusCode, 200);
-  const openingRow = f.rows("accountsReceivableTable").find(row => row.sourceType === "Opening Balance" && row.sourceId === 8);
+  assert.equal(saved.body.journalEntryId, null);
+  let openingRow = f.rows("accountsReceivableTable").find(row => row.sourceType === "Opening Balance" && row.sourceId === 8);
   assert.equal(openingRow.amount, 5000);
-  assert.equal(journalNet("1100"), 5000);
-  assert.equal(await balance("1100"), 5000, "COA must not double-count the opening due");
-  assert.equal(await balance("3000"), -5000);
+  assert.equal(journalNet("1100"), 0);
+  assert.equal(await balance("3000"), 0);
   let row = await customer(8);
   assert.equal(row.openingBalance, 5000);
   assert.equal(row.closingBalance, 5000);
   assert.equal(row.invoiced, 0);
 
-  // Receipts settle the opening due through the normal AR workflow.
-  const receipt = await f.call("post", "/ar/:id/payment", { ...body, amount: 2000, receiptId: "ob-receipt" }, { id: openingRow.id });
-  assert.equal(receipt.statusCode, 201);
-  assert.equal((await customer(8)).closingBalance, 3000);
-
-  // Editing below what was received is allowed; the excess becomes an advance.
-  await f.call("put", "/customer-ledger/:id/initial-balance", { amount: 1000, date: "2026-04-01", direction: "receivable" }, { id: 8 });
-  row = await customer(8);
-  assert.equal(row.openingBalance, 1000);
-  assert.equal(row.closingBalance, -1000);
-  assert.equal(journalNet("1100"), -1000);
-  assert.equal(f.rows("journalEntriesTable").filter(j => j.sourceType === "Customer Opening Balance").length, 1);
-
-  // Switching to an advance keeps the settled due row (at zero) and its receipt.
+  // Before any transaction the opening can be changed: to an advance...
   await f.call("put", "/customer-ledger/:id/initial-balance", { amount: 500, date: "2026-04-01", direction: "advance" }, { id: 8 });
   row = await customer(8);
   assert.equal(row.openingBalance, -500);
   assert.equal(row.openingDirection, "advance");
-  assert.equal(row.closingBalance, -2500);
-  assert.equal(journalNet("1100"), -2500);
-  assert.equal(f.rows("accountsReceivableTable").find(r => r.id === openingRow.id).amount, 0);
+  assert.equal(row.closingBalance, -500);
+  assert.equal(f.rows("accountsReceivableTable").some(r => r.sourceType === "Opening Balance" && r.sourceId === 8), false);
 
-  // Clearing removes the advance; AR-tab deletes of opening rows are refused.
+  // ...or cleared, which removes the advance.
   await f.call("put", "/customer-ledger/:id/initial-balance", { amount: 0, direction: "receivable" }, { id: 8 });
-  assert.equal((await customer(8)).closingBalance, -2000);
+  assert.equal((await customer(8)).closingBalance, 0);
   assert.equal(f.rows("partyLedgerEntriesTable").length, 0);
-  assert.equal(await balance("3000"), 0);
-  assert.equal((await f.call("delete", "/ar/:id", {}, { id: openingRow.id })).statusCode, 400);
 
-  // Vendor payable opening balance: Dr Capital / Cr Payable.
+  // Receipts settle the opening due through the normal AR workflow.
+  await f.call("put", "/customer-ledger/:id/initial-balance", { amount: 5000, date: "2026-04-01", direction: "receivable" }, { id: 8 });
+  openingRow = f.rows("accountsReceivableTable").find(row => row.sourceType === "Opening Balance" && row.sourceId === 8);
+  const receipt = await f.call("post", "/ar/:id/payment", { ...body, amount: 2000, receiptId: "ob-receipt" }, { id: openingRow.id });
+  assert.equal(receipt.statusCode, 201);
+  assert.equal((await customer(8)).closingBalance, 3000);
+
+  // Once the party has a transaction the opening is locked; AR-tab deletes of
+  // opening rows are refused.
+  const locked = await f.call("put", "/customer-ledger/:id/initial-balance", { amount: 1000, date: "2026-04-01", direction: "receivable" }, { id: 8 });
+  assert.equal(locked.statusCode, 409);
+  assert.equal((await customer(8)).openingBalance, 5000);
+  assert.equal((await f.call("delete", "/ar/:id", {}, { id: openingRow.id })).statusCode, 400);
+  assert.equal(f.rows("journalEntriesTable").filter(j => /Opening Balance/.test(String(j.sourceType))).length, 0);
+
+  // Vendor payable opening balance: no journal either.
   await f.call("put", "/vendor-ledger/:id/initial-balance", { amount: 4000, date: "2026-04-01", direction: "payable" }, { id: 9 });
   const vendor = (await f.call("get", "/vendor-ledger")).body.find(row => row.vendorId === 9);
   assert.equal(vendor.closingBalance, 4000);
-  assert.equal(journalNet("2100"), -4000);
+  assert.equal(journalNet("2100"), 0);
 
   // Activity before the selected period rolls into that period's opening.
-  await f.call("put", "/customer-ledger/:id/initial-balance", { amount: 1500, date: "2026-04-01", direction: "receivable" }, { id: 7 });
-  const period = await customer(7, { dateFrom: "2026-10-01" });
+  f.rows("contactsTable").push({ id: 11, type: "client", name: "Client P", contactCode: "C11" });
+  await f.call("put", "/customer-ledger/:id/initial-balance", { amount: 1500, date: "2026-04-01", direction: "receivable" }, { id: 11 });
+  f.rows("accountsReceivableTable").push({ id: 40, organizationId: 1, sourceType: "Manual", entryType: "Invoice", clientId: 11, clientName: "Client P", invoiceNumber: "AR-P", invoiceDate: "2026-09-01", dueDate: "2026-09-30", amount: 10000, receivedAmount: 0, adjustedAmount: 0 });
+  const period = await customer(11, { dateFrom: "2026-10-01" });
   assert.equal(period.openingBalance, 1500);
   assert.equal(period.broughtForward, 10000);
   assert.equal(period.periodOpening, 11500);

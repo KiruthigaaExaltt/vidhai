@@ -7,6 +7,8 @@ import {
 } from "./flexData";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { DeleteButton, useDeleteDocument } from "@/components/DeleteDocumentDialog";
+import { useAuth } from "@/lib/auth";
 import { Shell } from "@/components/layout/Shell";
 import { FlexTabs } from "./FlexTabs";
 import { Card, CardContent } from "@/components/ui/card";
@@ -63,6 +65,7 @@ import {
   BadgeCheck,
 } from "lucide-react";
 import { toast } from "sonner";
+import { AttachmentActions, AttachmentField, type AttachmentUpload } from "@/components/AttachmentField";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -89,6 +92,9 @@ interface PurchaseInvoiceItem {
   markedCompleteAt?: string | null;
   markedCompleteBy?: string;
   lineItems: any[];
+  attachmentName?: string;
+  attachmentUrl?: string;
+  attachmentMimeType?: string;
 }
 
 interface InvoiceLineItem {
@@ -135,6 +141,9 @@ async function fetchPurchaseInvoices(): Promise<PurchaseInvoiceItem[]> {
         markedCompleteAt: inv.markedCompleteAt || null,
         markedCompleteBy: inv.markedCompleteBy || "",
         lineItems: Array.isArray(inv.lineItems) ? inv.lineItems : [],
+        attachmentName: inv.attachmentName || inv.documentName || "",
+        attachmentUrl: inv.attachmentUrl || "",
+        attachmentMimeType: inv.attachmentMimeType || "",
       }));
     }
   } catch (error) { throw error; }
@@ -236,6 +245,9 @@ async function exportPurchaseInvoices() {
 
 export default function PurchaseInvoices() {
   const queryClient = useQueryClient();
+  // Posted documents are deleted by reversal with approval.
+  const { can } = useAuth();
+  const { requestDelete, deleteDialog } = useDeleteDocument(() => void queryClient.invalidateQueries());
   const {
     data: invoices = [],
     refetch,
@@ -274,7 +286,7 @@ export default function PurchaseInvoices() {
   const [vendorPhone, setVendorPhone] = useState("");
   const [invoiceTotalAmount, setInvoiceTotalAmount] = useState("");
   const [lineItems, setLineItems] = useState<InvoiceLineItem[]>([]);
-  const [attachmentName, setAttachmentName] = useState("");
+  const [attachment, setAttachment] = useState<AttachmentUpload>(undefined);
 
   const markMatchedMutation = useMutation({
     mutationFn: markPurchaseInvoiceMatched,
@@ -336,7 +348,7 @@ export default function PurchaseInvoices() {
     setVendorPhone("");
     setInvoiceTotalAmount("");
     setLineItems([]);
-    setAttachmentName("");
+    setAttachment(undefined);
   };
 
   const filtered = useMemo(() => {
@@ -663,7 +675,7 @@ export default function PurchaseInvoices() {
       invoiceDate,
       paymentDueDays,
       status: "Unpaid",
-      attachmentName,
+      attachment,
     });
   };
 
@@ -947,6 +959,9 @@ export default function PurchaseInvoices() {
                               Mark as complete
                             </Button>
                           )}
+                          {inv.payment !== "Cancelled" && can("flex.purchase_invoices.delete") && (
+                            <DeleteButton onClick={() => requestDelete("purchase_invoice", inv.id)} />
+                          )}
                           <button
                             onClick={() => setViewInvoice(inv)}
                             className="text-muted-foreground hover:text-primary p-1 rounded-md transition-colors"
@@ -1100,6 +1115,13 @@ export default function PurchaseInvoices() {
                           })}
                         </tbody>
                       </table>
+                    </div>
+                  )}
+
+                  {(viewInvoice.attachmentName || viewInvoice.attachmentUrl) && (
+                    <div className="rounded-md border p-3">
+                      <div className="mb-1.5 text-xs font-semibold text-muted-foreground">Supporting Document</div>
+                      <AttachmentActions attachment={{ name: viewInvoice.attachmentName, url: viewInvoice.attachmentUrl, mimeType: viewInvoice.attachmentMimeType }} />
                     </div>
                   )}
 
@@ -1689,59 +1711,7 @@ export default function PurchaseInvoices() {
                   <Label className="text-xs font-medium text-slate-500 mb-1.5 block">
                     {FLEX_TEXT.supportingDocumentOptional}
                   </Label>
-                  <div
-                    onClick={() =>
-                      document.getElementById("pi-file-input")?.click()
-                    }
-                    className="border border-slate-200 rounded-xl p-3.5 bg-white flex items-center justify-between cursor-pointer hover:bg-slate-50 transition-colors"
-                  >
-                    <div className="flex items-center gap-3">
-                      <div className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400">
-                        <Paperclip className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <Label className="text-xs font-bold text-slate-800 cursor-pointer block">
-                          {FLEX_TEXT.clickToAttachFile}
-                        </Label>
-                        <span className="text-[10px] text-slate-400">
-                          {FLEX_TEXT.pdfJpgPngWebpMax250Kb}
-                        </span>
-                      </div>
-                    </div>
-                    {attachmentName ? (
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs text-primary font-semibold">
-                          {attachmentName}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setAttachmentName("");
-                          }}
-                          className="text-slate-400 hover:text-slate-600 font-bold text-xs"
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    ) : (
-                      <span className="px-3 py-1 bg-slate-100 text-slate-700 text-xs font-semibold rounded-md border border-slate-200">
-                        {FLEX_TEXT.chooseFile}
-                      </span>
-                    )}
-                    <Input
-                      type="file"
-                      id="pi-file-input"
-                      className="hidden"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) {
-                          setAttachmentName(file.name);
-                          toast.success(`${FLEX_TEXT.attached}${file.name}`);
-                        }
-                      }}
-                    />
-                  </div>
+                  <AttachmentField inputId="pi-file-input" upload={attachment} onChange={setAttachment} />
                 </div>
               </div>
 
@@ -1766,6 +1736,7 @@ export default function PurchaseInvoices() {
           </DialogContent>
         </Dialog>
       </div>
+      {deleteDialog}
     </Shell>
   );
 }

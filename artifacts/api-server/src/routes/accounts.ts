@@ -1,6 +1,7 @@
 import { receiptAccounts } from "../lib/receivableAccounts";
 import { disbursementAccounts } from "../lib/payableAccounts";
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Router } from "express";
@@ -24,13 +25,16 @@ import {
   contactsTable,
   vendorPaymentsTable,
 } from "@workspace/db";
-import { paginateQuery, paginationMetadata } from "../lib/pagination";
+import { paginateQuery, paginationMetadata, wantsPage } from "../lib/pagination";
 import { isPurchaseInvoicePostable, postMatchedPurchaseInvoice } from "../lib/procurementAutomation";
 import { effectivePermissions, getAuthUser } from "../lib/access";
 import { normalizePermissionKey } from "../lib/permissionCatalog";
-import { resolveUploadPath } from "../lib/uploadStorage";
+import { firstExistingPath, resolveUploadPath } from "../lib/uploadStorage";
 import { groupMovement, isTransactionGroup, prepareGroupInput, resolveTransactionGroup, STATEMENT_HEADS } from "../lib/accountGroups";
-import { addBankChargeLines, bankCashExportRow, buildBankChargeJournalLines, paymentDetails, paymentMethods, paymentMoney, prepareBankCash } from "../lib/accountPayments";
+import { buildBulkJournalLines, buildSetOff, bulkTexts, mirrorLines, nextSequence, payableStatuses, receivableStatus, resolveAllocations, type BulkKind } from "../lib/bulkPayments";
+import { buildFinancialStatements } from "../lib/financialStatements";
+import { buildDocumentReport, buildLineReport, parseTallyFilters, TALLY_REPORTS, tallyReportCsv, tallyReportXml, type TallyReport, type TallyReportKey } from "../lib/tallyReports";
+import { addBankChargeLines, bankCashExportRow, chosenAccount, buildBankChargeJournalLines, paymentDetails, paymentMethods, paymentMoney, prepareBankCash } from "../lib/accountPayments";
 const router = Router(),
   m = (v: any) => {
     const parsed = Number(v?.$numberDecimal ?? v?.toString?.() ?? v ?? 0);
@@ -90,6 +94,15 @@ async function nextReference(org: number, prefix: string) {
   const next = Math.max(0, ...refs.map((reference) => refNumber(reference, prefix))) + 1;
   return `${prefix}-${padRef(next)}`;
 }
+// Per-request memo: one request (e.g. a ledger) asks for the contact list
+// several times through different helpers; read the collection once.
+const requestMemo = new AsyncLocalStorage<Map<string, Promise<any>>>();
+function memoized<T>(key: string, load: () => Promise<T>): Promise<T> {
+  const store = requestMemo.getStore();
+  if (!store) return load();
+  if (!store.has(key)) store.set(key, load().catch((error) => { store.delete(key); throw error; }));
+  return store.get(key) as Promise<T>;
+}
 router.use(async (req: any, res, next): Promise<any> => {
   const user = await getAuthUser(req);
   if (!user) return res.status(401).json({ error: "Not authenticated" });
@@ -98,7 +111,9 @@ router.use(async (req: any, res, next): Promise<any> => {
     org: Number(user.organizationId ?? 1),
     p: await effectivePermissions(user),
   };
-  next();
+  // Only reads share the memo; a write sees its own changes.
+  if (req.method === "GET") requestMemo.run(new Map(), () => next());
+  else next();
 });
 // Stored permissions are normalized (e.g. "...edit" is saved as "...update"),
 // so normalize the requested key the same way before comparing.
@@ -225,7 +240,7 @@ async function saveAccountDocument(org: number, userId: number, sourceType: stri
   const buffer = Buffer.from(match[2], "base64");
   if (buffer.length > 10 * 1024 * 1024) throw new Error("Account document must not exceed 10 MB");
   const ext = mimeType.includes("pdf") ? "pdf" : mimeType.includes("png") ? "png" : mimeType.includes("webp") ? "webp" : mimeType.includes("spreadsheet") ? "xlsx" : mimeType.includes("excel") ? "xls" : "jpg";
-  const directory = resolveUploadPath("accounts", String(org), sourceType);
+  const directory = resolveUploadPath("accounts", sanitizeFileName(sourceType));
   await mkdir(directory, { recursive: true });
   const fileName = `${Date.now()}-${randomUUID()}-${sanitizeFileName(data.name || "document")}.${ext}`;
   await writeFile(path.join(directory, fileName), buffer);
@@ -484,15 +499,20 @@ async function coa(org: number) {
     const historyLines = accountLines
       .map((l: any) => {
         const entry = entries.find((e: any) => Number(e.id) === Number(l.journalEntryId));
+        // Lines of a bulk receipt/payment carry the document they settle.
+        const lineMeta = l.metadata && typeof l.metadata === "object" ? l.metadata : {};
         return {
           id: l.id,
           journalEntryId: l.journalEntryId,
           entryDate: entry?.entryDate || "",
-          reference: entry?.reference || l.memo || "",
+          reference: lineMeta.documentReference || entry?.reference || l.memo || "",
           description: entry?.description || l.memo || "",
           sourceType: entry?.sourceType || "",
           sourceId: entry?.sourceId || "",
-          metadata: entry?.metadata || {},
+          metadata: { ...(entry?.metadata || {}), ...lineMeta },
+          reversed: Boolean(entry?.reversedByEntryId),
+          reversal: Boolean(entry?.reversalOfEntryId),
+          bulkPaymentId: (entry?.metadata as any)?.bulkPaymentId ?? null,
           notes: l.memo || "",
           debit: Number(l.debit || 0),
           credit: Number(l.credit || 0),
@@ -508,24 +528,50 @@ async function coa(org: number) {
       h.runningBalance = running;
     }
     a.lines = historyLines;
-    a.receivablePaymentEvents = historyLines.filter((line: any) => line.sourceType === "Manual AR Receipt" || line.sourceType === "Customer Payment");
-    a.payablePaymentEvents = historyLines.filter((line: any) => line.sourceType === "Manual AP Payment" || line.sourceType === "Vendor Payment");
+    a.receivablePaymentEvents = historyLines.filter((line: any) => line.sourceType === "Manual AR Receipt" || line.sourceType === "Customer Payment" || line.sourceType === BULK_SOURCE.customer);
+    a.payablePaymentEvents = historyLines.filter((line: any) => line.sourceType === "Manual AP Payment" || line.sourceType === "Vendor Payment" || line.sourceType === BULK_SOURCE.vendor);
   }
 
-  const [receivableRows, payableRows, salesPaymentRows, vendorPaymentRows, salesInvoiceItemRows, purchaseInvoiceRows] = await Promise.all([
+  const [receivableRows, payableRows, salesPaymentRows, vendorPaymentRows, salesInvoiceItemRows, purchaseInvoiceRows, partyLedgerRows] = await Promise.all([
     db.select().from(accountsReceivableTable).where(eq(accountsReceivableTable.organizationId, org)),
     db.select().from(accountsPayableTable).where(eq(accountsPayableTable.organizationId, org)),
     db.select().from(salesPaymentsTable),
     db.select().from(vendorPaymentsTable).where(eq(vendorPaymentsTable.organizationId, org)),
     db.select().from(salesInvoiceItemsTable),
     db.select().from(purchaseInvoicesTable).where(eq(purchaseInvoicesTable.organizationId, org)),
+    db.select().from(partyLedgerEntriesTable).where(eq(partyLedgerEntriesTable.organizationId, org)),
   ]);
+  // Opening advances post no journal (Tally style): they appear on the
+  // receivable/payable account as derived opening lines. Legacy ones still
+  // carrying a live Capital journal already have their journal line.
+  const liveJournalIds = new Set((entries as any[]).filter((entry: any) => !entry.reversedByEntryId).map((entry: any) => Number(entry.id)));
+  const openingAdvanceLines = (partyType: "customer" | "vendor") =>
+    (partyLedgerRows as any[])
+      .filter((row) => String(row.partyType || "").toLowerCase() === partyType && row.entryType === "Opening Advance" && m(row.amount) > 0)
+      .filter((row) => !row.journalEntryId || !liveJournalIds.has(Number(row.journalEntryId)))
+      .map((row) => ({
+        id: `${partyType === "customer" ? "ar" : "ap"}-open-adv-${row.id}`,
+        journalEntryId: null,
+        entryDate: row.entryDate,
+        reference: row.reference,
+        description: `Opening advance - ${(partyType === "customer" ? row.clientName : row.vendorName) || ""}`,
+        sourceType: "Opening Advance",
+        sourceId: row.id,
+        opening: true,
+        metadata: { clientId: row.clientId, vendorId: row.vendorId, clientName: row.clientName, vendorName: row.vendorName, documentReference: row.reference, notes: row.notes || "" },
+        notes: row.notes || "",
+        // A customer advance is a credit on the receivable; a vendor advance a debit on the payable.
+        debit: partyType === "vendor" ? m(row.amount) : 0,
+        credit: partyType === "customer" ? m(row.amount) : 0,
+      }));
   const resetAccount = async (code: string, balance: number, derivedLines: any[]) => {
     const account = (rows as any[]).find((row: any) => String(row.accountCode) === code);
     if (!account) return;
+    // Balances are debit positive (credit balances negative) like every other
+    // account; `balance` arrives on the account's normal side.
     const isCreditNormal = ["Revenue", "Liability", "Equity"].includes(String(account.accountType));
     let running = m(account.openingBalance || 0);
-    const currentBalance = m(Number(account.openingBalance || 0) + balance);
+    const currentBalance = m(Number(account.openingBalance || 0) + (isCreditNormal ? -balance : balance));
     account.currentBalance = String(currentBalance);
     await db.update(chartOfAccountsTable).set({ currentBalance } as any).where(eq(chartOfAccountsTable.id, account.id));
     account.lines = derivedLines
@@ -547,7 +593,7 @@ async function coa(org: number) {
         return String(left.reference || "").localeCompare(String(right.reference || "")) || Number(left.id || 0) - Number(right.id || 0);
       })
       .map((line, index) => {
-        running = m(running + (isCreditNormal ? m(line.credit) - m(line.debit) : m(line.debit) - m(line.credit)));
+        running = m(running + m(line.debit) - m(line.credit));
         return { id: line.id || `derived-${code}-${index}`, journalEntryId: line.journalEntryId ?? null, ...line, runningBalance: running };
       });
   };
@@ -567,7 +613,7 @@ async function coa(org: number) {
 
   for (const row of invoices) {
     const hasDebit = arJournalLines.some((l: any) =>
-      m(l.debit) > 0 && (
+      m(l.debit) > 0 && !l.reversal && !l.reversed && (
         norm(l.reference) === norm(row.invoiceNumber) ||
         norm(l.metadata?.documentReference) === norm(row.invoiceNumber) ||
         (l.sourceType === "Sales Invoice" && Number(l.sourceId) === Number(row.sourceId))
@@ -576,6 +622,7 @@ async function coa(org: number) {
     if (!hasDebit && m(row.amount) > 0) {
       derivedArLines.push({
         id: `ar-inv-${row.id}`,
+        opening: isOpeningRow(row),
         journalEntryId: row.journalEntryId || null,
         entryDate: row.invoiceDate,
         reference: row.invoiceNumber,
@@ -596,7 +643,7 @@ async function coa(org: number) {
     }
 
     const paymentsInJournal = arJournalLines.filter((l: any) =>
-      m(l.credit) > 0 && (
+      m(l.credit) > 0 && !l.reversal && !l.reversed && (
         Number(l.metadata?.arId) === Number(row.id) ||
         norm(l.metadata?.documentReference) === norm(row.invoiceNumber) ||
         (l.sourceType === "Customer Payment" && Number(l.sourceId) === Number(row.id)) ||
@@ -628,7 +675,7 @@ async function coa(org: number) {
     }
 
     const adjsInJournal = arJournalLines.filter((l: any) =>
-      m(l.credit) > 0 && l.sourceType === "Credit Note" && (
+      m(l.credit) > 0 && !l.reversal && !l.reversed && l.sourceType === "Credit Note" && (
         Number(l.sourceId) === Number(row.id) ||
         norm(l.reference) === norm(row.creditNoteNumber || row.invoiceNumber) ||
         norm(l.metadata?.documentReference) === norm(row.creditNoteNumber || row.invoiceNumber)
@@ -658,6 +705,7 @@ async function coa(org: number) {
     }
   }
 
+  derivedArLines.push(...openingAdvanceLines("customer"));
   await resetAccount(
     "1100",
     invoices.reduce((sum, row) => sum + receivableOutstanding(row), 0),
@@ -682,7 +730,7 @@ async function coa(org: number) {
 
   for (const row of bills) {
     const hasCredit = apJournalLines.some((l: any) =>
-      m(l.credit) > 0 && (
+      m(l.credit) > 0 && !l.reversal && !l.reversed && (
         norm(l.reference) === norm(row.billNumber) ||
         norm(l.metadata?.documentReference) === norm(row.billNumber) ||
         (l.sourceType === "Purchase Invoice" && Number(l.sourceId) === Number(row.sourceId))
@@ -691,6 +739,7 @@ async function coa(org: number) {
     if (!hasCredit && m(row.amount) > 0) {
       derivedApLines.push({
         id: `ap-bill-${row.id}`,
+        opening: isOpeningRow(row),
         journalEntryId: row.journalEntryId || null,
         entryDate: row.billDate,
         reference: row.billNumber,
@@ -711,7 +760,7 @@ async function coa(org: number) {
     }
 
     const paymentsInJournal = apJournalLines.filter((l: any) =>
-      m(l.debit) > 0 && (
+      m(l.debit) > 0 && !l.reversal && !l.reversed && (
         Number(l.metadata?.apId) === Number(row.id) ||
         norm(l.metadata?.documentReference) === norm(row.billNumber) ||
         (l.sourceType === "Vendor Payment" && Number(l.sourceId) === Number(row.id)) ||
@@ -743,7 +792,7 @@ async function coa(org: number) {
     }
 
     const adjsInJournal = apJournalLines.filter((l: any) =>
-      m(l.debit) > 0 && l.sourceType === "Debit Note" && (
+      m(l.debit) > 0 && !l.reversal && !l.reversed && l.sourceType === "Debit Note" && (
         Number(l.sourceId) === Number(row.id) ||
         norm(l.reference) === norm(row.debitNoteNumber || row.billNumber) ||
         norm(l.metadata?.documentReference) === norm(row.debitNoteNumber || row.billNumber)
@@ -773,6 +822,7 @@ async function coa(org: number) {
     }
   }
 
+  derivedApLines.push(...openingAdvanceLines("vendor"));
   await resetAccount(
     "2100",
     bills.reduce((sum, row) => sum + payableOutstanding(row), 0),
@@ -794,16 +844,15 @@ async function coa(org: number) {
   const resetGstAccount = async (accountName: string, derivedLines: any[]) => {
     const account = (rows as any[]).find((row: any) => norm(row.accountName) === norm(accountName));
     if (!account) return;
-    const isCreditNormal = ["Revenue", "Liability", "Equity"].includes(String(account.accountType));
     let running = m(account.openingBalance || 0);
     const filteredLines = derivedLines.filter((line) => m(line.debit) > 0 || m(line.credit) > 0);
-    const balance = m(Number(account.openingBalance || 0) + filteredLines.reduce((sum, line) => sum + (isCreditNormal ? m(line.credit) - m(line.debit) : m(line.debit) - m(line.credit)), 0));
+    const balance = m(Number(account.openingBalance || 0) + filteredLines.reduce((sum, line) => sum + m(line.debit) - m(line.credit), 0));
     account.currentBalance = String(balance);
     await db.update(chartOfAccountsTable).set({ currentBalance: balance } as any).where(eq(chartOfAccountsTable.id, account.id));
     account.lines = filteredLines
       .sort((left, right) => String(left.entryDate).localeCompare(String(right.entryDate)) || String(left.reference).localeCompare(String(right.reference)))
       .map((line, index) => {
-        running = m(running + (isCreditNormal ? m(line.credit) - m(line.debit) : m(line.debit) - m(line.credit)));
+        running = m(running + m(line.debit) - m(line.credit));
         return { id: `derived-gst-${account.id}-${index}`, journalEntryId: null, runningBalance: running, ...line };
       });
   };
@@ -1016,7 +1065,9 @@ async function automate(org: number) {
       ).filter(
         (row: any) =>
           row.sourceType === "Sales Invoice" &&
-          Number(row.sourceId) === Number(x.id),
+          Number(row.sourceId) === Number(x.id) &&
+          // A journal reversed by a deletion stays, netted by its mirror.
+          !row.reversedByEntryId,
       );
       for (const journal of staleJournals)
         await reverseJournal(org, journal.id);
@@ -1042,7 +1093,8 @@ async function automate(org: number) {
     ).filter(
       (entry: any) =>
         entry.sourceType === "Sales Invoice" &&
-        Number(entry.sourceId) === Number(x.id),
+        Number(entry.sourceId) === Number(x.id) &&
+        !entry.reversedByEntryId,
     );
     const linkedJournal = sourceJournals.find(
       (entry: any) => Number(entry.id) === Number(x.journalEntryId),
@@ -1204,6 +1256,9 @@ async function automate(org: number) {
   }
   for (const x of await db.select().from(vendorPaymentsTable)) {
     if (x.status !== "Completed" || Number(x.amount) <= 0) continue;
+    // Only the bank/cash account the payment names: no default Cash account.
+    const settlementId = accounts.find((a: any) => Number(a.id) === Number((x as any).settlementAccountId))?.id;
+    if (!settlementId) continue;
     await post(org, {
       entryDate: x.paymentDate,
       reference: `AUTO:FLEX:PAY:${x.invoiceReference}:${x.paymentNumber}`,
@@ -1212,7 +1267,7 @@ async function automate(org: number) {
       sourceId: x.id,
       lines: [
         { accountId: id("2100"), debit: m(x.amount) },
-        { accountId: id("1030"), credit: m(x.amount) },
+        { accountId: settlementId, credit: m(x.amount) },
       ],
     });
   }
@@ -1279,6 +1334,17 @@ const pg = (xs: any[], r: any) => {
     ...paginationMetadata(xs.length, pagination),
   };
 };
+// Free-text search over a row's values, as the list screens used to do in the
+// browser after downloading everything.
+const matchesSearch = (search: unknown) => {
+  const needle = String(search ?? "").trim().toLowerCase();
+  return needle ? (row: any) => JSON.stringify(row).toLowerCase().includes(needle) : () => true;
+};
+// List GETs: ?page=&pageSize= (or ?skip=&limit=) returns one page as
+// { items, totalCount, currentPage, pageSize, totalPages }. Without any paging
+// parameter the whole list comes back as an array (exports, older callers).
+const listResponse = (rows: any[], r: any) => (wantsPage(r.query) ? pg(rows, r) : rows);
+const flag = (value: unknown) => ["1", "true", "yes"].includes(String(value ?? "").toLowerCase());
 const dateRangeFilter = (query: any, field: string) => {
   const dateFrom = String(query?.dateFrom || "").slice(0, 10);
   const dateTo = String(query?.dateTo || "").slice(0, 10);
@@ -1291,9 +1357,10 @@ const dateRangeFilter = (query: any, field: string) => {
     return (!dateFrom || value >= dateFrom) && (!dateTo || value <= dateTo);
   };
 };
+// A contact marked "customer and vendor" (dualRole) is listed as both.
 async function contactsFor(type?: "client" | "vendor" | "other") {
-  const rows = await db.select().from(contactsTable);
-  return (rows as any[]).filter((row) => !type || String(row.type || "").toLowerCase() === type);
+  const rows = await memoized("contacts", async () => await db.select().from(contactsTable));
+  return (rows as any[]).filter((row) => !type || String(row.type || "").toLowerCase() === type || (type !== "other" && row.dualRole === true));
 }
 async function contactMaps() {
   const contacts = await contactsFor();
@@ -1318,8 +1385,35 @@ async function resolveContact(type: "client" | "vendor", id: any, name?: any) {
   const matches = contacts.filter((contact: any) => norm(contact.name) === norm(name));
   return matches.length === 1 ? matches[0] : null;
 }
+// A manual receivable/payable's share of each live bulk receipt/payment, in
+// the same shape as a single payment record.
+function bulkAllocationPayments(row: any, journals: any[], accounts: any[], kind: BulkKind) {
+  return journals
+    .filter((journal: any) => (journal.sourceType === BULK_SOURCE[kind] || journal.sourceType === SET_OFF_SOURCE) && !journal.reversedByEntryId)
+    .flatMap((journal: any) => {
+      const metadata = journal.metadata || {};
+      // A set-off carries both sides; take this kind's documents only.
+      const side = kind === "customer" ? "receivable" : "payable";
+      return (Array.isArray(metadata.allocations) ? metadata.allocations : [])
+        .filter((allocation: any) => Number(allocation.itemId) === Number(row.id) && (journal.sourceType !== SET_OFF_SOURCE || allocation.side === side))
+        .map((allocation: any) => {
+          const from = accounts.find((account: any) => Number(account.id) === Number(metadata.fromAccountId));
+          const to = accounts.find((account: any) => Number(account.id) === Number(metadata.toAccountId));
+          return {
+            id: `${journal.id}-${allocation.itemId}`, journalEntryId: journal.id, sourceType: journal.sourceType, bulkPaymentId: metadata.bulkPaymentId ?? null, bulkNumber: metadata.bulkNumber || "",
+            paymentDate: metadata.paymentDate || journal.entryDate,
+            [kind === "customer" ? "clientName" : "vendorName"]: kind === "customer" ? row.clientName : row.vendorName,
+            fromAccountId: metadata.fromAccountId ?? null, toAccountId: metadata.toAccountId ?? null,
+            fromAccountName: metadata.fromAccountName || from?.accountName || "", toAccountName: metadata.toAccountName || to?.accountName || "",
+            accountName: (kind === "customer" ? to?.accountName || metadata.toAccountName : from?.accountName || metadata.fromAccountName) || "",
+            paymentMethod: metadata.paymentMethod || "", mode: kind === "customer" ? "Credit" : "Debit", amount: m(allocation.amount),
+            reference: journal.reference, notes: metadata.notes || "", period: "", bankCharges: m(allocation.charges), tdsAmount: m(allocation.tds), transactionFees: 0,
+          };
+        });
+    });
+}
 function manualArPayments(row: any, journals: any[], accounts: any[]) {
-  return journals.filter((journal: any) =>
+  return [...journals.filter((journal: any) => !journal.reversedByEntryId).filter((journal: any) =>
     (journal.sourceType === "Manual AR Receipt" && Number(journal.metadata?.arId) === Number(row.id)) ||
     (journal.sourceType === "Customer Payment" && String(journal.reference).startsWith("AUTO:AR:PAYMENT:") && Number(journal.sourceId) === Number(row.id))
   ).map((journal: any) => {
@@ -1327,16 +1421,17 @@ function manualArPayments(row: any, journals: any[], accounts: any[]) {
     const from = accounts.find((account: any) => Number(account.id) === Number(metadata.fromAccountId));
     const to = accounts.find((account: any) => Number(account.id) === Number(metadata.toAccountId ?? metadata.settlementAccountId));
     return {
-      id: journal.id, journalEntryId: journal.id, paymentDate: journal.entryDate, clientName: row.clientName,
+      id: journal.id, journalEntryId: journal.id, sourceType: journal.sourceType, paymentDate: journal.entryDate, clientName: row.clientName,
       fromAccountId: metadata.fromAccountId ?? null, toAccountId: metadata.toAccountId ?? metadata.settlementAccountId ?? null,
       fromAccountName: metadata.fromAccountName || from?.accountName || "", toAccountName: metadata.toAccountName || to?.accountName || "",
       accountName: to?.accountName || metadata.toAccountName || "", paymentMethod: metadata.paymentMethod || "", mode: "Credit", amount: m(metadata.amount ?? journal.totalCredit),
       reference: metadata.documentReference ?? row.invoiceNumber, notes: metadata.notes || "", period: metadata.period || "", bankCharges: m(metadata.bankCharges), transactionFees: m(metadata.transactionFees)
-    };
-  }).sort((a: any, b: any) => String(b.paymentDate).localeCompare(String(a.paymentDate)) || b.id - a.id);
+    } as any;
+  }), ...(row.sourceType === "Sales Invoice" ? [] : bulkAllocationPayments(row, journals, accounts, "customer"))]
+    .sort((a: any, b: any) => String(b.paymentDate).localeCompare(String(a.paymentDate)) || Number(b.journalEntryId) - Number(a.journalEntryId));
 }
 function manualApPayments(row: any, journals: any[], accounts: any[]) {
-  return journals.filter((journal: any) =>
+  return [...journals.filter((journal: any) => !journal.reversedByEntryId).filter((journal: any) =>
     (journal.sourceType === "Manual AP Payment" && Number(journal.metadata?.apId) === Number(row.id)) ||
     (journal.sourceType === "Vendor Payment" && (Number(journal.sourceId) === Number(row.id) || (journal.metadata?.invoiceReference && norm(journal.metadata.invoiceReference) === norm(row.billNumber))))
   ).map((journal: any) => {
@@ -1346,6 +1441,7 @@ function manualApPayments(row: any, journals: any[], accounts: any[]) {
     return {
       id: journal.id,
       journalEntryId: journal.id,
+      sourceType: journal.sourceType,
       paymentDate: metadata.paymentDate || journal.entryDate,
       vendorName: row.vendorName,
       fromAccountId: metadata.fromAccountId ?? metadata.settlementAccountId ?? null,
@@ -1361,8 +1457,9 @@ function manualApPayments(row: any, journals: any[], accounts: any[]) {
       period: metadata.period || "",
       bankCharges: m(metadata.bankCharges),
       transactionFees: m(metadata.transactionFees),
-    };
-  }).sort((a: any, b: any) => String(b.paymentDate).localeCompare(String(a.paymentDate)) || b.id - a.id);
+    } as any;
+  }), ...(row.sourceType === "Purchase Invoice" ? [] : bulkAllocationPayments(row, journals, accounts, "vendor"))]
+    .sort((a: any, b: any) => String(b.paymentDate).localeCompare(String(a.paymentDate)) || Number(b.journalEntryId) - Number(a.journalEntryId));
 }
 async function enrichReceivables(rows: any[]) {
   const maps = await contactMaps();
@@ -1590,8 +1687,10 @@ async function insertImportJournal(tx: any, org: number, b: any, userId?: number
       debit: line.debit,
       credit: line.credit,
       memo: line.memo || "",
+      metadata: line.metadata || {},
     });
     await tx.update(chartOfAccountsTable).set({ currentBalance: m(Number(account.currentBalance) + line.debit - line.credit) }).where(eq(chartOfAccountsTable.id, account.id));
+    account.currentBalance = m(Number(account.currentBalance) + line.debit - line.credit);
   }
   return entry;
 }
@@ -1946,7 +2045,7 @@ async function bankCashRows(org: number, query: any = {}) {
     const client = clients.find((contact: any) => Number(contact.id) === Number(row.clientId)) || creditContact || debitContact;
     return {
       ...row, paymentDate: row.transactionDate, accountName: account?.accountName || "", accountDisplay: account ? accountLabel(account) : "",
-      counterAccountDisplay: counter ? accountLabel(counter) : "", clientName: client?.name || "", clientDisplay: client ? contactOptionLabel(client) : "",
+      counterAccountDisplay: counter ? accountLabel(counter) : "", bankChargesAccountDisplay: byId(row.bankChargesAccountId) ? accountLabel(byId(row.bankChargesAccountId)) : "", clientName: client?.name || "", clientDisplay: client ? contactOptionLabel(client) : "",
       creditContactName: creditContact?.name || "", creditContactDisplay: creditContact ? contactOptionLabel(creditContact) : "",
       debitContactName: debitContact?.name || "", debitContactDisplay: debitContact ? contactOptionLabel(debitContact) : "",
       paymentMethod: row.paymentMethod || "", period: row.period || "", bankCharges: m(row.bankCharges), transactionFees: m(row.transactionFees),
@@ -1972,7 +2071,11 @@ router.get("/bank-cash-transactions", async (r: any, s): Promise<any> => {
   if (!need(r, s, "accounts.bank_cash.view")) return;
   try {
     await reconcileBankCashCharges(r.acc.org);
-    s.json(await bankCashRows(r.acc.org, r.query));
+    // ?excludeOpening=true leaves out Opening Balance entries (shown elsewhere).
+    const rows = (await bankCashRows(r.acc.org, r.query))
+      .filter((row: any) => !flag(r.query.excludeOpening) || row.transactionTypeName !== "Opening Balance")
+      .filter(matchesSearch(r.query.search));
+    s.json(listResponse(rows, r));
   } catch (error: any) {
     s.status(error?.status || 500).json({ error: error?.message || "Failed to load bank and cash transactions" });
   }
@@ -2018,6 +2121,11 @@ async function approveBankCash(r: any, s: any) {
   if (!entry || Number(entry.organizationId) !== Number(r.acc.org)) return s.status(404).json({ error: "Bank/cash transaction not found" });
   if (entry.approvalStatus === "Rejected") return s.status(409).json({ error: "Rejected transaction cannot be approved" });
   if (entry.approvalStatus === "Approved") return s.json(entry);
+  // Opening balances post no counter entry (Tally style): a bank or cash
+  // account's opening is entered on the account itself in the Chart of
+  // Accounts, with its Dr/Cr side. Legacy pending openings are not approved.
+  if (entry.transactionTypeName === "Opening Balance")
+    return s.status(409).json({ error: "Opening balances are no longer posted as Bank & Cash entries. Reject this entry and enter the opening amount with Dr/Cr on the account in the Chart of Accounts." });
   const approvers = JSON.parse(String(entry.approvedByUserIds || "[]")) as number[];
   if (approvers.includes(Number(r.acc.user.id))) return s.status(409).json({ error: "You already approved this transaction" });
   const nextApprovers = [...approvers, Number(r.acc.user.id)], nextLevel = Number(entry.approvalLevel || 0) + 1;
@@ -2107,7 +2215,13 @@ async function approveBankCash(r: any, s: any) {
   return s.json(updated);
 }
 router.post("/bank-cash-transactions/:id/approve", approveBankCash);
+// Repairs legacy approved entries whose charges were never split into their
+// own journal. Approval now posts the charges journal itself, so this only has
+// to run once per organization per server start, not on every list read.
+const reconciledChargeOrgs = new Set<number>();
 async function reconcileBankCashCharges(org: number) {
+  if (reconciledChargeOrgs.has(org)) return;
+  reconciledChargeOrgs.add(org);
   try {
     const { bankCashTransactionsTable } = await accountTables();
     const txs = await db
@@ -2129,11 +2243,14 @@ async function reconcileBankCashCharges(org: number) {
     );
 
     const accounts = await coa(org);
-    const chargeAccount = (accounts as any[]).find((a) => a.accountCode === "5150" && a.isActive !== false);
+    // Legacy entries posted their charges inline to 5150: those are moved out
+    // to a charges journal on the same account. Otherwise only the account the
+    // user chose on the entry is used; nothing is posted to a default account.
+    const legacyChargeAccount = (accounts as any[]).find((a) => a.accountCode === "5150");
 
     for (const t of chargedTxs) {
       if (existingChargeJournals.has(Number(t.id))) continue;
-      if (!chargeAccount) continue;
+      let chargeAccount: any = t.bankChargesAccountId ? (accounts as any[]).find((a) => Number(a.id) === Number(t.bankChargesAccountId)) : null;
 
       const bank = (accounts as any[]).find((a) => Number(a.id) === Number(t.bankCashAccountId));
       if (!bank) continue;
@@ -2149,10 +2266,11 @@ async function reconcileBankCashCharges(org: number) {
           .select()
           .from(journalLinesTable)
           .where(eq(journalLinesTable.journalEntryId, mainJournal.id));
-        const has5150 = (lines as any[]).some((l) => l.accountCode === "5150" || Number(l.accountId) === Number(chargeAccount.id));
+        const has5150 = Boolean(legacyChargeAccount) && (lines as any[]).some((l) => l.accountCode === "5150" || Number(l.accountId) === Number(legacyChargeAccount.id));
+        if (has5150 && !chargeAccount) chargeAccount = legacyChargeAccount;
 
         if (has5150) {
-          const line5150 = (lines as any[]).find((l) => l.accountCode === "5150" || Number(l.accountId) === Number(chargeAccount.id));
+          const line5150 = (lines as any[]).find((l) => l.accountCode === "5150" || Number(l.accountId) === Number(legacyChargeAccount.id));
           if (line5150) {
             await db.delete(journalLinesTable).where(eq(journalLinesTable.id, line5150.id));
           }
@@ -2170,6 +2288,7 @@ async function reconcileBankCashCharges(org: number) {
         }
       }
 
+      if (!chargeAccount) continue;
       const bankCharges = m(t.bankCharges);
       const chargeLines = [
         { accountId: chargeAccount.id, debit: bankCharges, credit: 0 },
@@ -2201,6 +2320,7 @@ async function reconcileBankCashCharges(org: number) {
       }, t.createdByUserId ? Number(t.createdByUserId) : 1);
     }
   } catch (err) {
+    reconciledChargeOrgs.delete(org); // try again on the next read
     console.error("Failed to reconcile bank cash charges:", err);
   }
 }
@@ -2382,19 +2502,75 @@ router.get("/files/:sourceType/:file", async (r: any, s): Promise<any> => {
   if (!need(r, s, "accounts.bank_cash.view")) return;
   const sourceType = path.basename(String(r.params.sourceType));
   const fileName = path.basename(String(r.params.file));
-  return s.sendFile(resolveUploadPath("accounts", String(r.acc.org), sourceType, fileName), { dotfiles: "deny" });
+  // The document must belong to this organization (folders are shared).
+  const { accountDocumentsTable } = await accountTables();
+  const [doc] = await db.select().from(accountDocumentsTable)
+    .where(and(eq(accountDocumentsTable.organizationId, r.acc.org), eq(accountDocumentsTable.fileName, fileName))).limit(1);
+  if (!doc) return s.status(404).json({ error: "File not found" });
+  const target = await firstExistingPath([
+    resolveUploadPath("accounts", sourceType, fileName),
+    resolveUploadPath("accounts", String(r.acc.org), sourceType, fileName), // before the shared layout
+  ]);
+  return s.sendFile(target, { dotfiles: "deny" }, (error: any) => {
+    if (error && !s.headersSent) s.status(404).json({ error: "File not found" });
+  });
 });
+// Tally Export reports (Dr/Cr registers with Opening and Closing rows). Without
+// ?report (or with report=vouchers) this route exports the TallyPrime ledgers
+// and posted vouchers as before.
+router.get("/tally/options", async (r: any, s): Promise<any> => {
+  if (!need(r, s, "accounts.tally.view")) return;
+  const [accounts, groups] = await Promise.all([coa(r.acc.org), transactionGroups(r.acc.org)]);
+  s.json({
+    reports: Object.entries(TALLY_REPORTS).map(([key, label]) => ({ key, label })),
+    accounts: (accounts as any[]).map((account) => ({ id: account.id, accountCode: account.accountCode, accountName: account.accountName, accountType: account.accountType, isBankCash: Boolean(account.isBankCash), isActive: account.isActive !== false })),
+    groups: (groups as any[]).map((group) => ({ id: group.id, name: group.name, statementHead: group.statementHead || "", isActive: group.isActive !== false })),
+    statementHeads: [...STATEMENT_HEADS.map((head) => head.name), "Unmapped"],
+  });
+});
+async function tallyReport(org: number, query: any): Promise<TallyReport> {
+  const report = String(query.report || "") as TallyReportKey;
+  if (!(report in TALLY_REPORTS)) throw Object.assign(new Error("Choose a report"), { status: 400 });
+  const filters = parseTallyFilters(query);
+  if (report === "payables" || report === "receivables")
+    return buildDocumentReport(report, await exportPartyRows(report === "payables" ? "ap" : "ar", { org }), filters);
+  const { bankCashTransactionsTable } = await accountTables();
+  const [accounts, entries, journalLines, bankCash, groups] = await Promise.all([
+    coa(org),
+    db.select().from(journalEntriesTable).where(eq(journalEntriesTable.organizationId, org)),
+    db.select().from(journalLinesTable).where(eq(journalLinesTable.organizationId, org)),
+    db.select().from(bankCashTransactionsTable).where(eq(bankCashTransactionsTable.organizationId, org)),
+    transactionGroups(org),
+  ]);
+  return buildLineReport({ report, accounts: accounts as any[], entries: entries as any[], journalLines: journalLines as any[], bankCash: bankCash as any[], groups: groups as any[], filters });
+}
 router.get("/tally/export", async (r: any, s): Promise<any> => {
   if (!need(r, s, "accounts.tally.export")) return;
   const format = String(r.query.format || "xml").toLowerCase();
   if (!["xml", "csv", "json"].includes(format)) return s.status(400).json({ error: "Unsupported Tally export format" });
+  if (r.query.report && r.query.report !== "vouchers") {
+    try {
+      const report = await tallyReport(r.acc.org, r.query);
+      const fileName = `${report.report}-${report.filters.dateFrom || "start"}-${report.filters.dateTo || day()}`;
+      if (format === "json") return s.json(report);
+      if (format === "csv") {
+        s.setHeader("Content-Type", "text/csv; charset=utf-8");
+        s.setHeader("Content-Disposition", `attachment; filename="${fileName}.csv"`);
+        return s.send(tallyReportCsv(report));
+      }
+      s.setHeader("Content-Disposition", `attachment; filename="${fileName}.xml"`);
+      return s.type("application/xml").send(tallyReportXml(report));
+    } catch (error: any) {
+      return s.status(error?.status || 500).json({ error: error?.message || "Failed to prepare the report" });
+    }
+  }
   const [accounts, entries, lines] = await Promise.all([
     coa(r.acc.org),
     db.select().from(journalEntriesTable).where(eq(journalEntriesTable.organizationId, r.acc.org)),
     db.select().from(journalLinesTable).where(eq(journalLinesTable.organizationId, r.acc.org)),
   ]);
   const activeAccounts = (accounts as any[]).filter((a) => a.isActive !== false);
-  const postedEntries = (entries as any[]).filter((e) => e.status === "Posted" || e.approvalStatus === "Approved");
+  const postedEntries = (entries as any[]).filter((e) => String(e.status || "Posted").toLowerCase() === "posted");
   const entryLines = (entryId: any) => (lines as any[]).filter((l) => Number(l.journalEntryId) === Number(entryId));
   const ledgers = activeAccounts.map((a) => ({
     accountCode: a.accountCode,
@@ -2402,7 +2578,9 @@ router.get("/tally/export", async (r: any, s): Promise<any> => {
     parentGroup: a.tallyGroupName || a.groupName || (a.accountType === "Asset" ? "Current Assets" : a.accountType),
     accountType: a.accountType,
     openingBalance: m(a.openingBalance || 0),
+    openingDrCr: openingSide(a.openingBalance),
     currentBalance: m(a.currentBalance || 0),
+    balanceDrCr: openingSide(a.currentBalance),
   }));
   const vouchers = postedEntries.map((e) => ({
     voucherId: e.id,
@@ -2439,10 +2617,11 @@ router.get("/tally/export", async (r: any, s): Promise<any> => {
     s.setHeader("Content-Disposition", `attachment; filename="${downloadName("csv")}"`);
     return s.send(rows.map((row) => row.map(csv).join(",")).join("\n"));
   }
-  const ledgerXml = ledgers.map((a) => `<TALLYMESSAGE xmlns:UDF="TallyUDF"><LEDGER NAME="${xml(a.ledgerName)}" RESERVEDNAME=""><PARENT>${xml(a.parentGroup)}</PARENT><OPENINGBALANCE>${a.openingBalance}</OPENINGBALANCE></LEDGER></TALLYMESSAGE>`).join("");
+  // TallyPrime XML: debit amounts are negative (ISDEEMEDPOSITIVE Yes), credits positive.
+  const ledgerXml = ledgers.map((a) => `<TALLYMESSAGE xmlns:UDF="TallyUDF"><LEDGER NAME="${xml(a.ledgerName)}" RESERVEDNAME=""><PARENT>${xml(a.parentGroup)}</PARENT><OPENINGBALANCE>${(-a.openingBalance).toFixed(2)}</OPENINGBALANCE></LEDGER></TALLYMESSAGE>`).join("");
   const voucherXml = postedEntries.map((e) => {
     const linesForEntry = entryLines(e.id);
-    return `<TALLYMESSAGE xmlns:UDF="TallyUDF"><VOUCHER VCHTYPE="${xml(e.tallyVoucherType || e.voucherType || "Journal")}" ACTION="Create"><DATE>${tallyDate(e.entryDate)}</DATE><VOUCHERTYPENAME>${xml(e.tallyVoucherType || e.voucherType || "Journal")}</VOUCHERTYPENAME><VOUCHERNUMBER>${xml(e.reference)}</VOUCHERNUMBER><NARRATION>${xml(e.description)}</NARRATION>${linesForEntry.map((l) => { const amount = m(l.debit) > 0 ? m(l.debit) : -m(l.credit); return `<LEDGERENTRIES.LIST><LEDGERNAME>${xml(l.accountName)}</LEDGERNAME><ISDEEMEDPOSITIVE>${amount < 0 ? "Yes" : "No"}</ISDEEMEDPOSITIVE><AMOUNT>${amount.toFixed(2)}</AMOUNT></LEDGERENTRIES.LIST>`; }).join("")}</VOUCHER></TALLYMESSAGE>`;
+    return `<TALLYMESSAGE xmlns:UDF="TallyUDF"><VOUCHER VCHTYPE="${xml(e.tallyVoucherType || e.voucherType || "Journal")}" ACTION="Create"><DATE>${tallyDate(e.entryDate)}</DATE><VOUCHERTYPENAME>${xml(e.tallyVoucherType || e.voucherType || "Journal")}</VOUCHERTYPENAME><VOUCHERNUMBER>${xml(e.reference)}</VOUCHERNUMBER><NARRATION>${xml(e.description)}</NARRATION>${linesForEntry.map((l) => { const debit = m(l.debit) > 0; const amount = debit ? -m(l.debit) : m(l.credit); return `<LEDGERENTRIES.LIST><LEDGERNAME>${xml(l.accountName)}</LEDGERNAME><ISDEEMEDPOSITIVE>${debit ? "Yes" : "No"}</ISDEEMEDPOSITIVE><AMOUNT>${amount.toFixed(2)}</AMOUNT></LEDGERENTRIES.LIST>`; }).join("")}</VOUCHER></TALLYMESSAGE>`;
   }).join("");
   const body = `<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER><BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>All Masters</REPORTNAME></REQUESTDESC><REQUESTDATA>${ledgerXml}${voucherXml}</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>`;
   s.setHeader("Content-Disposition", `attachment; filename="${downloadName("xml")}"`);
@@ -2477,12 +2656,25 @@ router.post("/coa/migrate-canonical", async (r: any, s): Promise<any> => {
   if (need(r, s, "accounts.chart_of_accounts.edit"))
     s.json(await coa(r.acc.org));
 });
+// Opening balances are stored debit positive: a Dr opening is positive, a Cr
+// opening negative. Screens and imports send an amount with a Dr/Cr side; a
+// negative amount without a side is a Cr opening.
+function signedOpening(source: any, fallback: unknown = 0) {
+  const raw = source?.openingBalance ?? source?.["Opening Balance"] ?? source?.balance;
+  const amount = m(raw === undefined || raw === null || raw === "" ? fallback : raw);
+  const side = String(source?.openingBalanceSide ?? source?.["Dr/Cr"] ?? source?.["Opening Dr/Cr"] ?? source?.drCr ?? "").trim().toLowerCase();
+  if (!side) return amount;
+  if (side === "cr" || side === "credit") return -Math.abs(amount);
+  if (side === "dr" || side === "debit") return Math.abs(amount);
+  throw Object.assign(new Error(`Opening balance side must be Dr or Cr, not "${side}"`), { status: 400 });
+}
+const openingSide = (value: unknown) => (m(value) < 0 ? "Cr" : m(value) > 0 ? "Dr" : "");
 router.post("/coa", async (r: any, s): Promise<any> => {
   if (!need(r, s, "accounts.chart_of_accounts.create")) return;
   try {
     const existing = await coa(r.acc.org);
     const input = accountInput(r.body, existing);
-    const openingBalance = m(r.body.openingBalance ?? r.body.currentBalance ?? 0);
+    const openingBalance = signedOpening(r.body, r.body.currentBalance ?? 0);
     const [x] = await db
       .insert(chartOfAccountsTable)
       .values({
@@ -2524,7 +2716,8 @@ router.post("/coa/import", async (r: any, s): Promise<any> => {
     // Normalize type to Title Case (Asset, Liability, Equity, Revenue, Expense)
     const matchedType = Array.from(validTypes).find(t => t.toLowerCase() === rawType.toLowerCase());
     const accountType = matchedType || rawType;
-    const openingBalance = m(row.openingBalance ?? row.balance ?? row["Opening Balance"] ?? 0);
+    let openingBalance = 0;
+    try { openingBalance = signedOpening(row); } catch (error: any) { errors.push(`Row ${rowNum}: ${error.message}`); }
     const description = String(row.description ?? row.notes ?? row["Description"] ?? "").trim();
 
     if (!accountCode) errors.push(`Row ${rowNum}: Account Code is required`);
@@ -2610,8 +2803,10 @@ router.get("/coa/export", async (r: any, s): Promise<any> => {
     "Account Code": String(a.accountCode || ""),
     "Account Name": String(a.accountName || ""),
     "Account Type": String(a.accountType || ""),
-    "Opening Balance": m(a.openingBalance || 0),
-    "Current Balance": m(a.currentBalance || 0),
+    "Opening Balance": Math.abs(m(a.openingBalance || 0)),
+    "Opening Dr/Cr": openingSide(a.openingBalance),
+    "Current Balance": Math.abs(m(a.currentBalance || 0)),
+    "Balance Dr/Cr": openingSide(a.currentBalance),
     "Description": String(a.description || ""),
     "Status": a.isActive !== false ? "Active" : "Inactive",
   }));
@@ -2627,7 +2822,7 @@ router.patch("/coa/:id", async (r: any, s): Promise<any> => {
     if (await accountHasTransactions(r.acc.org, id))
       return s.status(409).json({ error: "This ledger account already has transactions and cannot be edited." });
     const input = accountInput({ ...current, ...r.body }, existing, id);
-    const openingBalance = m(r.body.openingBalance ?? r.body.currentBalance ?? current.openingBalance ?? current.currentBalance ?? 0);
+    const openingBalance = signedOpening(r.body, r.body.currentBalance ?? current.openingBalance ?? current.currentBalance ?? 0);
     const updates: any = {
       ...input,
       groupName: input.accountType,
@@ -2726,8 +2921,9 @@ router.post("/journal-entries", async (r: any, s): Promise<any> => {
 });
 router.delete("/journal-entries/:id", async (r: any, s): Promise<any> => {
   if (!need(r, s, "accounts.journal_entries.delete")) return;
-  await reverseJournal(r.acc.org, Number(r.params.id));
-  s.status(204).send();
+  // Journals are never erased: deletion posts a reversing entry after a
+  // second user's approval (/deletion-requests).
+  return s.status(409).json({ error: "Posted documents are deleted by reversal, which needs Delete Approve. Use the Delete button on the document." });
 });
 for (const c of [
   {
@@ -2758,8 +2954,31 @@ for (const c of [
           db.select().from(journalEntriesTable).where(eq(journalEntriesTable.organizationId, r.acc.org)),
           db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, r.acc.org)),
         ]);
+        const [vendorPayments, bulks] = await Promise.all([
+          db.select().from(vendorPaymentsTable).where(eq(vendorPaymentsTable.organizationId, r.acc.org)),
+          db.select().from((await accountTables()).bulkPaymentsTable).where(eq((await accountTables()).bulkPaymentsTable.organizationId, r.acc.org)),
+        ]);
+        const bulkNumbers = new Map((bulks as any[]).map((bulk) => [Number(bulk.id), bulk.bulkNumber]));
         for (const row of enriched as any[]) {
-          if (row.sourceType === "Purchase Invoice") continue;
+          if (row.sourceType === "Purchase Invoice") {
+            // Each approved vendor payment, so it can be opened (and deleted).
+            row.paymentHistory = (vendorPayments as any[])
+              .filter((payment) => payment.status === "Approved" && (Number(payment.payableId) === Number(row.id) || (!payment.payableId && norm(payment.invoiceReference) === norm(row.billNumber))))
+              .map((payment) => {
+                const from = accounts.find((account: any) => Number(account.id) === Number(payment.settlementAccountId));
+                return {
+                  id: `vp-${payment.id}`, vendorPaymentId: payment.id, paymentNumber: payment.paymentNumber, journalEntryId: payment.journalEntryId ?? null,
+                  bulkPaymentId: payment.bulkPaymentId ?? null, bulkNumber: bulkNumbers.get(Number(payment.bulkPaymentId)) || "",
+                  sourceType: "Vendor Payment", paymentDate: payment.paymentDate, vendorName: row.vendorName,
+                  fromAccountName: from?.accountName || "", toAccountName: "Accounts Payable", accountName: from?.accountName || "",
+                  paymentMethod: payment.paymentMode || "", mode: "Debit", amount: m(payment.amount),
+                  reference: payment.transactionReference || payment.paymentNumber, notes: payment.notes || "",
+                  tdsAmount: m(payment.tdsAmount), bankCharges: m(payment.bankCharges),
+                };
+              })
+              .sort((a, b) => String(b.paymentDate).localeCompare(String(a.paymentDate)));
+            continue;
+          }
           row.paymentHistory = manualApPayments(row, journals, accounts);
         }
       }
@@ -2768,8 +2987,31 @@ for (const c of [
           db.select().from(journalEntriesTable).where(eq(journalEntriesTable.organizationId, r.acc.org)),
           db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, r.acc.org)),
         ]);
+        const [salesPayments, bulks] = await Promise.all([
+          db.select().from(salesPaymentsTable),
+          db.select().from((await accountTables()).bulkPaymentsTable).where(eq((await accountTables()).bulkPaymentsTable.organizationId, r.acc.org)),
+        ]);
+        const bulkNumbers = new Map((bulks as any[]).map((bulk) => [Number(bulk.id), bulk.bulkNumber]));
         for (const row of enriched as any[]) {
-          if (row.sourceType === "Sales Invoice") continue;
+          if (row.sourceType === "Sales Invoice") {
+            // Each receipt of the sales invoice, so it can be opened (and deleted).
+            row.paymentHistory = (salesPayments as any[])
+              .filter((payment) => Number(payment.invoiceId) === Number(row.sourceId))
+              .map((payment) => {
+                const to = accounts.find((account: any) => Number(account.id) === Number(payment.settlementAccountId));
+                return {
+                  id: `sp-${payment.id}`, salesPaymentId: payment.id, paymentNumber: payment.paymentNumber, journalEntryId: payment.journalEntryId ?? null,
+                  bulkPaymentId: payment.bulkPaymentId ?? null, bulkNumber: bulkNumbers.get(Number(payment.bulkPaymentId)) || "",
+                  sourceType: "Sales Payment", paymentDate: payment.paymentDate, clientName: row.clientName,
+                  fromAccountName: "Accounts Receivable", toAccountName: to?.accountName || "", accountName: to?.accountName || "",
+                  paymentMethod: payment.paymentMethod || "", mode: "Credit", amount: m(payment.amount),
+                  reference: payment.reference || payment.paymentNumber, notes: payment.notes || "",
+                  tdsAmount: m(payment.tdsAmount), bankCharges: m(payment.bankCharges),
+                };
+              })
+              .sort((a, b) => String(b.paymentDate).localeCompare(String(a.paymentDate)));
+            continue;
+          }
           row.paymentHistory = manualArPayments(row, journals, accounts);
         }
       }
@@ -2929,6 +3171,8 @@ for (const c of [
     if (need(r, s, `${c.k}.delete`)) {
       const [o] = await db.select().from(c.t).where(and(eq(c.t.organizationId, r.acc.org), eq(c.t.id, Number(r.params.id)))).limit(1);
       if (isOpeningRow(o)) return s.status(400).json({ error: `Clear opening balances from the ${c.p === "ap" ? "Vendor" : "Customer"} Ledger` });
+      // Approved entries are posted: delete them by reversal with approval.
+      if (o?.approvalStatus === "Approved") return s.status(409).json({ error: "Posted documents are deleted by reversal, which needs Delete Approve. Use the Delete button on the document." });
       await db.delete(c.t).where(eq(c.t.id, Number(r.params.id)));
       s.status(204).send();
     }
@@ -2949,12 +3193,13 @@ function prepareArReceipt(body: any, accounts: any[], clients: any[], entry: any
   if (tds < 0 || charges < 0 || net < 0)
     throw new Error("TDS and bank charges must be manually entered, non-negative, and cannot exceed the payment");
   const { settlement: settlementAccount, receivable: receivableAccount } = receiptAccounts(body, accounts);
-  const tdsAccount = accounts.find((account: any) => account.accountCode === "5160");
-  const chargesAccount = accounts.find((account: any) => account.accountCode === "5150");
+  // TDS and bank charges go to the accounts the user chose (no defaults).
+  const tdsAccount = chosenAccount(accounts, body.tdsAccountId, "TDS Account", tds);
+  const chargesAccount = chosenAccount(accounts, body.chargesAccountId ?? body.bankChargesAccountId, "Bank Charges Account", charges);
   if (!settlementAccount)
     throw new Error("To Account: choose a valid active Chart of Accounts account");
-  if (!receivableAccount || (tds > 0 && !tdsAccount) || (charges > 0 && !chargesAccount))
-    throw new Error("Required receivable, TDS, or bank-charge account is not configured");
+  if (!receivableAccount)
+    throw new Error("Required receivable account is not configured");
   return { details, amount, receiptId, tds, charges, net, settlementAccount, receivableAccount, tdsAccount, chargesAccount };
 }
 async function insertArReceipt(tx: any, org: number, entryId: number, prepared: ReturnType<typeof prepareArReceipt>, userId: number) {
@@ -2975,6 +3220,7 @@ async function insertArReceipt(tx: any, org: number, entryId: number, prepared: 
     documentReference: details.reference || current.invoiceNumber, paymentMethod: details.paymentMethod,
     paymentDate: details.transactionDate, notes: details.remarks, period: details.period,
     bankCharges: charges, transactionFees: details.transactionFees, amount, tdsAmount: tds, settlementAccountId: settlementAccount.id,
+    tdsAccountId: tdsAccount?.id ?? null, chargesAccountId: chargesAccount?.id ?? null,
     fromAccountId: receivableAccount.id, toAccountId: settlementAccount.id,
     fromAccountName: receivableAccount.accountName, toAccountName: settlementAccount.accountName
   };
@@ -3044,12 +3290,13 @@ function prepareApPayment(body: any, accounts: any[], vendors: any[], entry: any
   if (tds < 0 || charges < 0 || net < 0)
     throw new Error("TDS and bank charges must be manually entered, non-negative, and cannot exceed the payment");
   const { settlement: settlementAccount, payable: payableAccount } = disbursementAccounts(body, accounts);
-  const tdsAccount = accounts.find((account: any) => account.accountCode === "5160");
-  const chargesAccount = accounts.find((account: any) => account.accountCode === "5150");
+  // TDS and bank charges go to the accounts the user chose (no defaults).
+  const tdsAccount = chosenAccount(accounts, body.tdsAccountId, "TDS Account", tds);
+  const chargesAccount = chosenAccount(accounts, body.chargesAccountId ?? body.bankChargesAccountId, "Bank Charges Account", charges);
   if (!settlementAccount)
     throw new Error("From Account: choose a valid active Chart of Accounts account");
-  if (!payableAccount || (tds > 0 && !tdsAccount) || (charges > 0 && !chargesAccount))
-    throw new Error("Required payable, TDS, or bank-charge account is not configured");
+  if (!payableAccount)
+    throw new Error("Required payable account is not configured");
   return { details, amount, paymentId, tds, charges, net, settlementAccount, payableAccount, tdsAccount, chargesAccount };
 }
 async function insertApPayment(tx: any, org: number, entryId: number, prepared: ReturnType<typeof prepareApPayment>, userId: number) {
@@ -3070,6 +3317,7 @@ async function insertApPayment(tx: any, org: number, entryId: number, prepared: 
     documentReference: details.reference || current.billNumber, paymentMethod: details.paymentMethod,
     paymentDate: details.transactionDate, notes: details.remarks, period: details.period,
     bankCharges: charges, transactionFees: details.transactionFees, amount, tdsAmount: tds, settlementAccountId: settlementAccount.id,
+    tdsAccountId: tdsAccount?.id ?? null, chargesAccountId: chargesAccount?.id ?? null,
     fromAccountId: settlementAccount.id, toAccountId: payableAccount.id,
     fromAccountName: settlementAccount.accountName, toAccountName: payableAccount.accountName
   };
@@ -3493,6 +3741,479 @@ router.get("/dashboard-summary", async (r: any, s): Promise<any> => {
     apAging: age(ap, "paidAmount", ["Paid"]),
   });
 });
+// Posts the mirror of a journal entry (debits become credits) dated on the
+// reversal date. The original stays posted and both net to zero, so earlier
+// periods are unchanged and the history shows what happened.
+async function postReversalJournal(
+  tx: any,
+  org: number,
+  entryId: number,
+  options: { date?: string; reason?: string; userId?: number; description?: string } = {},
+) {
+  const [entry] = await tx.select().from(journalEntriesTable)
+    .where(and(eq(journalEntriesTable.organizationId, org), eq(journalEntriesTable.id, Number(entryId)))).limit(1);
+  if (!entry) throw Object.assign(new Error(`Journal entry ${entryId} not found`), { status: 404 });
+  if (entry.reversedByEntryId) throw Object.assign(new Error(`Journal ${entry.reference} is already reversed`), { status: 409 });
+  if (entry.reversalOfEntryId) throw Object.assign(new Error(`Journal ${entry.reference} is itself a reversal`), { status: 409 });
+  const lines = await tx.select().from(journalLinesTable).where(eq(journalLinesTable.journalEntryId, entry.id));
+  if (!lines.length) throw Object.assign(new Error(`Journal ${entry.reference} has no lines to reverse`), { status: 409 });
+  const date = options.date || day();
+  const existingRefs = new Set((await tx.select().from(journalEntriesTable).where(eq(journalEntriesTable.organizationId, org))).map((row: any) => String(row.reference)));
+  let reference = `REV:${entry.reference}`;
+  for (let n = 2; existingRefs.has(reference); n++) reference = `REV${n}:${entry.reference}`;
+  const reversal = await insertImportJournal(tx, org, {
+    entryDate: date,
+    reference,
+    description: options.description || `Reversal of ${entry.description}`,
+    voucherType: entry.voucherType || "Journal",
+    tallyVoucherType: entry.tallyVoucherType || entry.voucherType || "Journal",
+    sourceType: `${entry.sourceType || "Manual"} Reversal`,
+    sourceId: entry.sourceId,
+    metadata: {
+      ...(entry.metadata || {}),
+      reversalOfEntryId: entry.id,
+      originalReference: entry.reference,
+      originalDate: entry.entryDate,
+      reversalReason: options.reason || "",
+      paymentDate: date,
+      notes: `Reversal of ${entry.reference}${options.reason ? ` – ${options.reason}` : ""}`,
+    },
+    lines: mirrorLines(lines as any[]).map((line: any) => ({
+      accountId: line.accountId, debit: line.debit, credit: line.credit, memo: line.memo || "",
+      metadata: { ...(line.metadata || {}), reversal: true },
+    })),
+  }, options.userId);
+  await tx.update(journalEntriesTable).set({ reversalOfEntryId: entry.id }).where(eq(journalEntriesTable.id, reversal.id));
+  await tx.update(journalEntriesTable).set({ reversedByEntryId: reversal.id }).where(eq(journalEntriesTable.id, entry.id));
+  return { ...reversal, reversalOfEntryId: entry.id };
+}
+
+// ── Bulk receipts / payments ────────────────────────────────────────────────
+// One customer receipt or vendor payment settling several open documents of
+// the same party in a single journal entry: one bank/cash line for the money
+// that moved, one receivable/payable line per document. Per-document records
+// (sales payments, vendor payments, AR/AP paid amounts) are still written so
+// invoice history keeps working; all of it commits or none of it does.
+const BULK_SOURCE = { customer: "Customer Bulk Receipt", vendor: "Vendor Bulk Payment" } as const;
+const SET_OFF_SOURCE = "Party Set-off";
+const isBulkSource = (sourceType: unknown) => sourceType === BULK_SOURCE.customer || sourceType === BULK_SOURCE.vendor;
+const nextFreeCode = (taken: Set<string>, make: (n: number) => string, start: number) => {
+  let n = Math.max(1, start);
+  while (taken.has(make(n).toLowerCase())) n++;
+  const code = make(n);
+  taken.add(code.toLowerCase());
+  return code;
+};
+const salesReceiptCode = (n: number) => `RCPT-${new Date().getFullYear()}-${String(n).padStart(5, "0")}`;
+const vendorPaymentCode = (n: number) => `PAY-${String(n).padStart(6, "0")}`;
+
+async function recordBulkPayment(r: any, s: any) {
+  const body = r.body || {};
+  const kind: BulkKind = body.partyType === "vendor" ? "vendor" : "customer";
+  const isClient = kind === "customer";
+  if (!need(r, s, isClient ? "accounts.accounts_receivable.edit" : "accounts.accounts_payable.edit")) return;
+  try {
+    const org = Number(r.acc.org);
+    const userId = Number(r.acc.user.id);
+    const contact = await resolveContact(isClient ? "client" : "vendor", body.partyId);
+    if (!contact) return s.status(404).json({ error: isClient ? "CRM Client not found" : "CRM Vendor not found" });
+    const details = paymentDetails(body);
+    const tds = paymentMoney(body.tdsAmount, "TDS", true);
+    const charges = details.bankCharges;
+    const advance = paymentMoney(body.advanceAmount, "Advance", true);
+    const requestId = String(body.requestId || "");
+    if (!/^[a-zA-Z0-9-]{1,80}$/.test(requestId)) return s.status(400).json({ error: "Request identity is required for retry protection" });
+    const { bulkPaymentsTable } = await accountTables();
+    const [repeat] = await db.select().from(bulkPaymentsTable)
+      .where(and(eq(bulkPaymentsTable.organizationId, org), eq(bulkPaymentsTable.requestId, requestId))).limit(1);
+    if (repeat) return s.json(repeat);
+
+    const accounts = await coa(org);
+    const control = accounts.find((account: any) => account.accountCode === (isClient ? "1100" : "2100") && account.isActive !== false);
+    if (!control) return s.status(409).json({ error: `${isClient ? "Accounts Receivable (1100)" : "Accounts Payable (2100)"} is not configured` });
+    if (body.controlAccountId && Number(body.controlAccountId) !== Number(control.id))
+      return s.status(400).json({ error: `${isClient ? "From" : "To"} Account must be ${control.accountCode} ${control.accountName}` });
+    const settlement = accounts.find((account: any) => Number(account.id) === Number(body.settlementAccountId) && account.isActive !== false);
+    if (!settlement || Number(settlement.id) === Number(control.id))
+      return s.status(400).json({ error: "Choose a valid active bank or cash account" });
+    // TDS and bank charges go to the accounts the user chose (no defaults).
+    let tdsAccount: any, chargesAccount: any;
+    try {
+      tdsAccount = chosenAccount(accounts, body.tdsAccountId, "TDS Account", tds);
+      chargesAccount = chosenAccount(accounts, body.chargesAccountId ?? body.bankChargesAccountId, "Bank Charges Account", charges);
+    } catch (error: any) {
+      return s.status(400).json({ error: error.message });
+    }
+
+    const openItems = isClient ? await customerOpenItems(org, Number(contact.id)) : await vendorOpenItems(org, Number(contact.id));
+    const allocations = resolveAllocations(openItems as any[], Array.isArray(body.allocations) ? body.allocations : [], {
+      paymentDate: details.transactionDate, tds, charges, advance, docLabel: isClient ? "invoice" : "bill",
+    });
+    const { lines, totals } = buildBulkJournalLines(kind, {
+      settlementAccountId: Number(settlement.id), controlAccountId: Number(control.id),
+      tdsAccountId: tdsAccount?.id ?? null, chargesAccountId: chargesAccount?.id ?? null,
+    }, allocations, advance);
+
+    const typedReference = String(details.reference || "").trim();
+    if (typedReference) {
+      const [bulks, salesPayments, vendorPayments] = await Promise.all([
+        db.select().from(bulkPaymentsTable).where(eq(bulkPaymentsTable.organizationId, org)),
+        isClient ? db.select().from(salesPaymentsTable) : Promise.resolve([]),
+        isClient ? Promise.resolve([]) : db.select().from(vendorPaymentsTable).where(eq(vendorPaymentsTable.organizationId, org)),
+      ]);
+      const used = [
+        ...(bulks as any[]).filter((row) => row.status !== "Reversed").map((row) => row.userReference),
+        ...(salesPayments as any[]).map((row) => row.reference),
+        ...(vendorPayments as any[]).map((row) => row.transactionReference),
+      ];
+      if (used.some((value) => norm(value) === norm(typedReference)))
+        return s.status(409).json({ error: `Reference "${typedReference}" is already used by another payment` });
+    }
+
+    const bulk = await db.transaction(async (tx: any) => {
+      // Re-read every document inside the transaction: the outstanding the
+      // user allocated against must still be current.
+      const current = isClient ? await customerOpenItems(org, Number(contact.id), tx) : await vendorOpenItems(org, Number(contact.id), tx);
+      for (const allocation of allocations) {
+        const item = (current as any[]).find((row) => Number(row.id) === allocation.itemId);
+        if (!item || Math.abs(m(item.outstanding) - allocation.outstandingBefore) > 0.009)
+          throw Object.assign(new Error(`${allocation.documentNumber} changed while posting. Reload and try again.`), { status: 409 });
+      }
+      const existingBulks = await tx.select().from(bulkPaymentsTable).where(eq(bulkPaymentsTable.organizationId, org));
+      const bulkNumber = nextSequence((existingBulks as any[]).map((row) => row.bulkNumber), isClient ? "BR" : "BP");
+      const texts = bulkTexts(kind, {
+        bulkNumber, partyName: contact.name, documents: allocations.map((row) => row.documentNumber),
+        advance: totals.advance, typedReference, notes: details.remarks,
+      });
+      const [created] = await tx.insert(bulkPaymentsTable).values({
+        organizationId: org, bulkNumber, partyType: kind, partyId: Number(contact.id), partyName: contact.name,
+        paymentDate: details.transactionDate, paymentMethod: details.paymentMethod || "",
+        settlementAccountId: Number(settlement.id), controlAccountId: Number(control.id),
+        allocatedAmount: totals.allocated, advanceAmount: totals.advance, totalAmount: totals.total,
+        tdsAmount: totals.tds, bankCharges: totals.charges, netAmount: totals.net,
+        tdsAccountId: tdsAccount?.id ?? null, chargesAccountId: chargesAccount?.id ?? null,
+        reference: texts.reference, userReference: typedReference, notes: texts.notes,
+        allocations, status: "Posted", source: String(body.source || "ledger").slice(0, 30), requestId,
+        createdByUserId: userId,
+      }).returning();
+      const journalRefs = new Set((await tx.select().from(journalEntriesTable).where(eq(journalEntriesTable.organizationId, org))).map((row: any) => norm(row.reference)));
+      if (journalRefs.has(norm(texts.reference)))
+        throw Object.assign(new Error(`Reference "${texts.reference}" is already used by another journal`), { status: 409 });
+      const journal = await insertImportJournal(tx, org, {
+        entryDate: details.transactionDate,
+        reference: texts.reference,
+        description: texts.description,
+        voucherType: isClient ? "Receipt" : "Payment",
+        sourceType: BULK_SOURCE[kind],
+        sourceId: created.id,
+        metadata: {
+          bulkPaymentId: created.id, bulkNumber,
+          [isClient ? "clientId" : "vendorId"]: contact.id, [isClient ? "clientName" : "vendorName"]: contact.name,
+          documentReference: allocations.map((row) => row.documentNumber).concat(totals.advance > 0 ? ["Advance"] : []).join(", "),
+          paymentMethod: details.paymentMethod || "", paymentDate: details.transactionDate, notes: texts.notes,
+          amount: totals.total, tdsAmount: totals.tds, bankCharges: totals.charges, netAmount: totals.net, advanceAmount: totals.advance,
+          settlementAccountId: settlement.id,
+          fromAccountId: isClient ? control.id : settlement.id, toAccountId: isClient ? settlement.id : control.id,
+          fromAccountName: isClient ? control.accountName : settlement.accountName, toAccountName: isClient ? settlement.accountName : control.accountName,
+          allocations: allocations.map((row) => ({ itemId: row.itemId, documentNumber: row.documentNumber, sourceType: row.sourceType, sourceId: row.sourceId, amount: row.amount, tds: row.tds, charges: row.charges })),
+        },
+        lines,
+      }, userId);
+      await tx.update(bulkPaymentsTable).set({ journalEntryId: journal.id }).where(eq(bulkPaymentsTable.id, created.id));
+
+      const head = typedReference || bulkNumber;
+      if (isClient) {
+        const salesPayments = await tx.select().from(salesPaymentsTable);
+        const taken = new Set<string>((salesPayments as any[]).map((row) => String(row.paymentNumber).toLowerCase()));
+        let sequence = salesPayments.length + 1;
+        for (const allocation of allocations) {
+          const [ar] = await tx.select().from(accountsReceivableTable).where(eq(accountsReceivableTable.id, allocation.itemId)).limit(1);
+          if (allocation.sourceType === "Sales Invoice" && allocation.sourceId) {
+            await tx.insert(salesPaymentsTable).values({
+              invoiceId: Number(allocation.sourceId), paymentNumber: nextFreeCode(taken, salesReceiptCode, sequence++),
+              paymentDate: details.transactionDate, amount: String(allocation.amount), tdsAmount: String(allocation.tds),
+              bankCharges: String(allocation.charges), netReceived: String(m(allocation.amount - allocation.tds - allocation.charges)),
+              settlementAccountId: Number(settlement.id), paymentMethod: details.paymentMethod || "Bank Transfer",
+              reference: `${head} / ${allocation.documentNumber}`, notes: texts.notes,
+              journalEntryId: journal.id, bulkPaymentId: created.id, createdByUserId: userId,
+            });
+            // Loaded on use: salesAccounting imports this module, and a static
+            // import both ways deadlocks the bundled server at startup.
+            const { recalculateInvoiceAccounting } = await import("../lib/salesAccounting");
+            await recalculateInvoiceAccounting(Number(allocation.sourceId), org, tx);
+          } else {
+            const receivedAmount = m(m(ar.receivedAmount) + allocation.amount);
+            await tx.update(accountsReceivableTable).set({ receivedAmount, status: receivableStatus(ar, receivedAmount) }).where(eq(accountsReceivableTable.id, ar.id));
+          }
+        }
+      } else {
+        const vendorPayments = await tx.select().from(vendorPaymentsTable).where(eq(vendorPaymentsTable.organizationId, org));
+        const taken = new Set<string>((vendorPayments as any[]).map((row) => String(row.paymentNumber).toLowerCase()));
+        let sequence = vendorPayments.length + 1;
+        for (const allocation of allocations) {
+          const [bill] = await tx.select().from(accountsPayableTable).where(eq(accountsPayableTable.id, allocation.itemId)).limit(1);
+          const paidAmount = m(m(bill.paidAmount) + allocation.amount);
+          const statuses = payableStatuses(bill, paidAmount, day());
+          await tx.update(accountsPayableTable).set({ paidAmount, status: statuses.billStatus }).where(eq(accountsPayableTable.id, bill.id));
+          if (allocation.sourceType === "Purchase Invoice" && allocation.sourceId) {
+            const [invoice] = await tx.select().from(purchaseInvoicesTable).where(eq(purchaseInvoicesTable.id, Number(allocation.sourceId))).limit(1);
+            if (invoice) await tx.update(purchaseInvoicesTable).set({ status: statuses.invoiceStatus }).where(eq(purchaseInvoicesTable.id, invoice.id));
+            await tx.insert(vendorPaymentsTable).values({
+              organizationId: org, paymentNumber: nextFreeCode(taken, vendorPaymentCode, sequence++),
+              vendorName: invoice?.vendorName || bill.vendorName, invoiceReference: bill.billNumber, payableId: Number(bill.id),
+              amount: allocation.amount, settlementAccountId: Number(settlement.id),
+              paymentMode: details.paymentMethod || "Bank Transfer", transactionReference: `${head} / ${allocation.documentNumber}`,
+              notes: texts.notes, paymentDate: details.transactionDate, status: "Approved", requiredApprovals: 1, approvalLevel: 1,
+              approvalRemarks: `Bulk payment ${bulkNumber}`, approvedByUserIds: [userId], approvedByUserId: userId, approvedAt: new Date(),
+              journalEntryId: journal.id, bulkPaymentId: created.id, tdsAmount: allocation.tds, bankCharges: allocation.charges,
+              createdByUserId: userId,
+            });
+          }
+        }
+      }
+      if (totals.advance > 0) {
+        const idField = isClient ? "clientId" : "vendorId";
+        await tx.insert(partyLedgerEntriesTable).values({
+          organizationId: org, partyType: kind, [idField]: contact.id,
+          [isClient ? "clientName" : "vendorName"]: contact.name,
+          entryType: LEDGER_ADVANCE[isClient ? "client" : "vendor"], amount: totals.advance,
+          drCr: isClient ? "Credit" : "Debit", entryDate: details.transactionDate,
+          reference: `${head} / Advance`, notes: texts.notes, journalEntryId: journal.id, bulkPaymentId: created.id,
+        });
+      }
+      return { ...created, journalEntryId: journal.id };
+    });
+    r.res.locals.auditDescription = `posted ${isClient ? "bulk receipt" : "bulk payment"} ${bulk.bulkNumber} of ${totals.total} ${isClient ? "from" : "to"} ${contact.name} settling ${allocations.map((row) => row.documentNumber).join(", ") || "advance only"}`;
+    r.res.locals.auditAction = "create";
+    return s.status(201).json(bulk);
+  } catch (error: any) {
+    return s.status(error?.status || 400).json({ error: error?.message || "Unable to record bulk payment" });
+  }
+}
+router.post("/bulk-payments", recordBulkPayment);
+
+// Set-off (contra) for a contact who is both customer and vendor: what we owe
+// them on bills is set against what they owe us on invoices. One journal
+// (Dr Payable per bill / Cr Receivable per invoice, no bank line), stored as a
+// bulk record (partyType "setoff") so the delete flow reverses it as one.
+async function recordSetOff(r: any, s: any) {
+  if (!need(r, s, "accounts.accounts_receivable.edit") || !need(r, s, "accounts.accounts_payable.edit")) return;
+  const body = r.body || {};
+  try {
+    const org = Number(r.acc.org);
+    const userId = Number(r.acc.user.id);
+    const contactId = Number(body.contactId);
+    const [asCustomer, asVendor] = await Promise.all([resolveContact("client", contactId), resolveContact("vendor", contactId)]);
+    if (!asCustomer || !asVendor || Number(asCustomer.id) !== contactId || Number(asVendor.id) !== contactId)
+      return s.status(400).json({ error: "Set-off needs a CRM contact marked as both customer and vendor" });
+    const contact = asCustomer;
+    const requestId = String(body.requestId || "");
+    if (!/^[a-zA-Z0-9-]{1,80}$/.test(requestId)) return s.status(400).json({ error: "Request identity is required for retry protection" });
+    const details = paymentDetails({ ...body, paymentDate: body.entryDate || body.paymentDate });
+    const { bulkPaymentsTable } = await accountTables();
+    const [repeat] = await db.select().from(bulkPaymentsTable)
+      .where(and(eq(bulkPaymentsTable.organizationId, org), eq(bulkPaymentsTable.requestId, requestId))).limit(1);
+    if (repeat) return s.json(repeat);
+    const accounts = await coa(org);
+    const receivable = accounts.find((account: any) => account.accountCode === "1100" && account.isActive !== false);
+    const payable = accounts.find((account: any) => account.accountCode === "2100" && account.isActive !== false);
+    if (!receivable || !payable) return s.status(409).json({ error: "Accounts Receivable (1100) and Accounts Payable (2100) must both be configured" });
+    const input = {
+      receivables: Array.isArray(body.receivables) ? body.receivables : [],
+      payables: Array.isArray(body.payables) ? body.payables : [],
+      entryDate: details.transactionDate,
+    };
+    const ids = { receivableAccountId: Number(receivable.id), payableAccountId: Number(payable.id) };
+    const plan = buildSetOff(await customerOpenItems(org, contactId) as any[], await vendorOpenItems(org, contactId) as any[], input, ids);
+    const typedReference = String(details.reference || "").trim();
+
+    const record = await db.transaction(async (tx: any) => {
+      // Recheck every document inside the transaction.
+      buildSetOff(await customerOpenItems(org, contactId, tx) as any[], await vendorOpenItems(org, contactId, tx) as any[], input, ids);
+      const existing = await tx.select().from(bulkPaymentsTable).where(eq(bulkPaymentsTable.organizationId, org));
+      const number = nextSequence((existing as any[]).map((row) => row.bulkNumber), "SO");
+      const documents = plan.allocations.map((row) => row.documentNumber);
+      const reference = `${number} – ${contact.name} – ${documents.join(", ")}`.slice(0, 250);
+      const notes = [typedReference && `Ref: ${typedReference}`, details.remarks].filter(Boolean).join(" · ");
+      const [created] = await tx.insert(bulkPaymentsTable).values({
+        organizationId: org, bulkNumber: number, partyType: "setoff", partyId: contactId, partyName: contact.name,
+        paymentDate: details.transactionDate, paymentMethod: "Set-off",
+        settlementAccountId: Number(payable.id), controlAccountId: Number(receivable.id),
+        allocatedAmount: plan.amount, advanceAmount: 0, totalAmount: plan.amount, tdsAmount: 0, bankCharges: 0, netAmount: plan.amount,
+        reference, userReference: typedReference, notes, allocations: plan.allocations, status: "Posted",
+        source: "party-ledger", requestId, createdByUserId: userId,
+      }).returning();
+      const journalRefs = new Set((await tx.select().from(journalEntriesTable).where(eq(journalEntriesTable.organizationId, org))).map((row: any) => norm(row.reference)));
+      if (journalRefs.has(norm(reference))) throw Object.assign(new Error(`Reference "${reference}" is already used by another journal`), { status: 409 });
+      const journal = await insertImportJournal(tx, org, {
+        entryDate: details.transactionDate, reference,
+        description: `Set-off ${number}: ${contact.name}'s bills against their invoices`,
+        voucherType: "Journal", sourceType: SET_OFF_SOURCE, sourceId: created.id,
+        metadata: {
+          bulkPaymentId: created.id, bulkNumber: number, clientId: contactId, vendorId: contactId, clientName: contact.name, vendorName: contact.name,
+          documentReference: documents.join(", "), paymentMethod: "Set-off", paymentDate: details.transactionDate, notes, amount: plan.amount,
+          // Each side reads as "from Receivable, to Payable" in its history.
+          fromAccountId: receivable.id, toAccountId: payable.id, fromAccountName: receivable.accountName, toAccountName: payable.accountName,
+          allocations: plan.allocations.map((row) => ({ side: row.side, itemId: row.itemId, documentNumber: row.documentNumber, sourceType: row.sourceType, sourceId: row.sourceId, amount: row.amount, tds: 0, charges: 0 })),
+        },
+        lines: plan.lines,
+      }, userId);
+      await tx.update(bulkPaymentsTable).set({ journalEntryId: journal.id }).where(eq(bulkPaymentsTable.id, created.id));
+
+      const salesPayments = await tx.select().from(salesPaymentsTable);
+      const takenReceipts = new Set<string>((salesPayments as any[]).map((row) => String(row.paymentNumber).toLowerCase()));
+      let receiptSequence = salesPayments.length + 1;
+      const vendorPayments = await tx.select().from(vendorPaymentsTable).where(eq(vendorPaymentsTable.organizationId, org));
+      const takenPayments = new Set<string>((vendorPayments as any[]).map((row) => String(row.paymentNumber).toLowerCase()));
+      let paymentSequence = vendorPayments.length + 1;
+      for (const allocation of plan.allocations) {
+        const memo = `${number} / ${allocation.documentNumber}`;
+        if (allocation.side === "receivable") {
+          if (allocation.sourceType === "Sales Invoice" && allocation.sourceId) {
+            await tx.insert(salesPaymentsTable).values({
+              invoiceId: Number(allocation.sourceId), paymentNumber: nextFreeCode(takenReceipts, salesReceiptCode, receiptSequence++),
+              paymentDate: details.transactionDate, amount: String(allocation.amount), tdsAmount: "0", bankCharges: "0",
+              netReceived: String(allocation.amount), settlementAccountId: Number(payable.id), paymentMethod: "Set-off",
+              reference: memo, notes, journalEntryId: journal.id, bulkPaymentId: created.id, createdByUserId: userId,
+            });
+            // Loaded on use (see recordBulkPayment): a static import deadlocks the bundle.
+            const { recalculateInvoiceAccounting } = await import("../lib/salesAccounting");
+            await recalculateInvoiceAccounting(Number(allocation.sourceId), org, tx);
+          } else {
+            const [ar] = await tx.select().from(accountsReceivableTable).where(eq(accountsReceivableTable.id, allocation.itemId)).limit(1);
+            const receivedAmount = m(m(ar.receivedAmount) + allocation.amount);
+            await tx.update(accountsReceivableTable).set({ receivedAmount, status: receivableStatus(ar, receivedAmount) }).where(eq(accountsReceivableTable.id, ar.id));
+          }
+        } else {
+          const [bill] = await tx.select().from(accountsPayableTable).where(eq(accountsPayableTable.id, allocation.itemId)).limit(1);
+          const paidAmount = m(m(bill.paidAmount) + allocation.amount);
+          const statuses = payableStatuses(bill, paidAmount, day());
+          await tx.update(accountsPayableTable).set({ paidAmount, status: statuses.billStatus }).where(eq(accountsPayableTable.id, bill.id));
+          if (allocation.sourceType === "Purchase Invoice" && allocation.sourceId) {
+            const [invoice] = await tx.select().from(purchaseInvoicesTable).where(eq(purchaseInvoicesTable.id, Number(allocation.sourceId))).limit(1);
+            if (invoice) await tx.update(purchaseInvoicesTable).set({ status: statuses.invoiceStatus }).where(eq(purchaseInvoicesTable.id, invoice.id));
+            await tx.insert(vendorPaymentsTable).values({
+              organizationId: org, paymentNumber: nextFreeCode(takenPayments, vendorPaymentCode, paymentSequence++),
+              vendorName: invoice?.vendorName || bill.vendorName, invoiceReference: bill.billNumber, payableId: Number(bill.id),
+              amount: allocation.amount, settlementAccountId: Number(receivable.id), paymentMode: "Set-off", transactionReference: memo,
+              notes, paymentDate: details.transactionDate, status: "Approved", requiredApprovals: 1, approvalLevel: 1,
+              approvalRemarks: `Set-off ${number}`, approvedByUserIds: [userId], approvedByUserId: userId, approvedAt: new Date(),
+              journalEntryId: journal.id, bulkPaymentId: created.id, tdsAmount: 0, bankCharges: 0, createdByUserId: userId,
+            });
+          }
+        }
+      }
+      return { ...created, journalEntryId: journal.id };
+    });
+    r.res.locals.auditDescription = `posted set-off ${record.bulkNumber} of ${plan.amount} for ${contact.name}: ${plan.allocations.map((row) => row.documentNumber).join(", ")}`;
+    r.res.locals.auditAction = "create";
+    return s.status(201).json(record);
+  } catch (error: any) {
+    return s.status(error?.status || 400).json({ error: error?.message || "Unable to record the set-off" });
+  }
+}
+router.post("/set-offs", recordSetOff);
+
+// Combined ledger per party: the customer-ledger and vendor-ledger rows side
+// by side with the net position (positive = the party owes us, negative = we
+// owe the party).
+//   ?role=both (default)  contacts marked "Customer and vendor"
+//   ?role=customer        every contact acting as a customer (incl. both)
+//   ?role=vendor          every contact acting as a vendor (incl. both)
+//   ?role=all             every customer and vendor
+//   ?search=  ?dateFrom=  ?dateTo=  ?page=  ?pageSize=  (see listResponse)
+const PARTY_ROLES = ["both", "customer", "vendor", "all"] as const;
+// accounts.party_ledger.<action>; until roles are migrated
+// (scripts: party-ledger:grant), holding the action on both old ledgers counts.
+const canPartyLedger = (r: any, action: "view" | "update") =>
+  can(r, `accounts.party_ledger.${action}`) ||
+  (can(r, `accounts.customer_ledger.${action}`) && can(r, `accounts.vendor_ledger.${action}`));
+router.get("/party-ledger", async (r: any, s): Promise<any> => {
+  if (!canPartyLedger(r, "view")) return s.status(403).json({ error: "Missing permission: accounts.party_ledger.view" });
+  try {
+    const role = (PARTY_ROLES as readonly string[]).includes(String(r.query.role)) ? String(r.query.role) : "both";
+    const [customers, vendors, contacts] = await Promise.all([customerLedgerData(r), vendorLedgerData(r), contactsFor()]);
+    const roleOf = (contact: any) => {
+      const type = String(contact.type || "").toLowerCase();
+      const dual = contact.dualRole === true && (type === "client" || type === "vendor");
+      return { dual, isCustomer: type === "client" || dual, isVendor: type === "vendor" || dual };
+    };
+    const customerById = new Map((customers as any[]).filter((row) => row.clientId).map((row) => [Number(row.clientId), row]));
+    const vendorById = new Map((vendors as any[]).filter((row) => row.vendorId).map((row) => [Number(row.vendorId), row]));
+    const parties = (contacts as any[]).filter((contact) => {
+      const { dual, isCustomer, isVendor } = roleOf(contact);
+      return role === "both" ? dual : role === "customer" ? isCustomer : role === "vendor" ? isVendor : isCustomer || isVendor;
+    });
+    const { bulkPaymentsTable } = await accountTables();
+    const setOffs = (await db.select().from(bulkPaymentsTable).where(eq(bulkPaymentsTable.organizationId, Number(r.acc.org))))
+      .filter((row: any) => row.partyType === "setoff");
+    const rows = parties.map((contact) => {
+      const { dual, isCustomer, isVendor } = roleOf(contact);
+      const customer = customerById.get(Number(contact.id)) || null;
+      const vendor = vendorById.get(Number(contact.id)) || null;
+      const receivable = m(customer?.closingBalance || 0);
+      const payable = m(vendor?.closingBalance || 0);
+      return {
+        contactId: contact.id, contactCode: contact.contactCode || "", name: contact.name, display: contactLabel(contact),
+        dualRole: dual, isCustomer, isVendor,
+        receivableOpening: m(customer?.periodOpening || 0), payableOpening: m(vendor?.periodOpening || 0),
+        receivable, payable, net: m(receivable - payable), customer, vendor,
+        setOffs: setOffs.filter((row: any) => Number(row.partyId) === Number(contact.id)).map((row: any) => serializeMoneyFields(row)),
+      };
+    }).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    // Totals cover every matching party, not just the page shown.
+    const filtered = rows.filter(matchesSearch(r.query.search));
+    const totals = filtered.reduce((sum, row) => ({ receivable: m(sum.receivable + row.receivable), payable: m(sum.payable + row.payable), net: m(sum.net + row.net) }), { receivable: 0, payable: 0, net: 0 });
+    s.json(wantsPage(r.query) ? { ...pg(filtered, r), totals, role } : filtered);
+  } catch (error: any) {
+    s.status(error?.status || 500).json({ error: error?.message || "Failed to load the party ledger" });
+  }
+});
+// Parties with approved open documents, for starting a bulk receipt/payment
+// from the Accounts Receivable / Payable control account.
+router.get("/bulk-payments/parties", async (r: any, s): Promise<any> => {
+  const isClient = r.query.partyType !== "vendor";
+  if (!need(r, s, isClient ? "accounts.accounts_receivable.view" : "accounts.accounts_payable.view")) return;
+  const org = Number(r.acc.org);
+  const rows = isClient
+    ? await enrichReceivables(await db.select().from(accountsReceivableTable).where(eq(accountsReceivableTable.organizationId, org)))
+    : await enrichPayables(await db.select().from(accountsPayableTable).where(eq(accountsPayableTable.organizationId, org)));
+  const parties = new Map<number, { id: number; name: string; openCount: number; outstanding: number }>();
+  for (const row of rows as any[]) {
+    const partyId = Number(isClient ? row.clientId : row.vendorId);
+    if (!partyId || row.approvalStatus !== "Approved" || row.entryType === (isClient ? "Credit Note" : "Debit Note")) continue;
+    const due = isClient ? receivableOutstanding(row) : payableOutstanding(row);
+    if (due <= 0.009) continue;
+    const party = parties.get(partyId) || { id: partyId, name: String(isClient ? row.customerDisplay || row.clientName : row.vendorDisplay || row.vendorName), openCount: 0, outstanding: 0 };
+    party.openCount += 1;
+    party.outstanding = m(party.outstanding + due);
+    parties.set(partyId, party);
+  }
+  s.json([...parties.values()].sort((a, b) => a.name.localeCompare(b.name)));
+});
+router.get("/bulk-payments", async (r: any, s): Promise<any> => {
+  const partyType = ["vendor", "customer", "setoff"].includes(String(r.query.partyType)) ? String(r.query.partyType) : "";
+  // Set-offs touch both ledgers: either view permission shows them.
+  if (partyType === "setoff" && !can(r, "accounts.accounts_receivable.view") && !can(r, "accounts.accounts_payable.view"))
+    return s.status(403).json({ error: "Missing permission: accounts.accounts_payable.view" });
+  if (partyType && partyType !== "setoff" && !need(r, s, partyType === "customer" ? "accounts.accounts_receivable.view" : "accounts.accounts_payable.view")) return;
+  if (!partyType && !can(r, "accounts.accounts_receivable.view") && !can(r, "accounts.accounts_payable.view"))
+    return s.status(403).json({ error: "Missing permission: accounts.accounts_receivable.view" });
+  const { bulkPaymentsTable } = await accountTables();
+  let rows = await db.select().from(bulkPaymentsTable).where(eq(bulkPaymentsTable.organizationId, Number(r.acc.org))).orderBy(desc(bulkPaymentsTable.createdAt));
+  if (partyType) rows = rows.filter((row: any) => row.partyType === partyType);
+  if (!partyType) rows = rows.filter((row: any) => row.partyType === "setoff" || can(r, row.partyType === "customer" ? "accounts.accounts_receivable.view" : "accounts.accounts_payable.view"));
+  if (r.query.partyId) rows = rows.filter((row: any) => Number(row.partyId) === Number(r.query.partyId));
+  if (r.query.status) rows = rows.filter((row: any) => norm(row.status) === norm(r.query.status));
+  rows = rows.filter(dateRangeFilter(r.query, "paymentDate"));
+  const accounts = await db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, Number(r.acc.org)));
+  const accountName = (id: any) => { const a = (accounts as any[]).find((row) => Number(row.id) === Number(id)); return a ? `${a.accountCode} - ${a.accountName}` : ""; };
+  s.json(rows.map((row: any) => ({
+    ...serializeMoneyFields(row),
+    settlementAccountName: accountName(row.settlementAccountId),
+    controlAccountName: accountName(row.controlAccountId),
+  })));
+});
 router.get("/business-dashboard", async (r: any, s): Promise<any> => {
   if (!need(r, s, "accounts.finance_dashboard.view")) return;
   try {
@@ -3606,64 +4327,22 @@ async function financialStatementData(org: number, query: any) {
     throw Object.assign(new Error("From date must be on or before To date"), {
       status: 400,
     });
-
-  const [accounts, entries, lines] = await Promise.all([
+  const { bankCashTransactionsTable } = await accountTables();
+  const [accounts, entries, bankCash, groups] = await Promise.all([
     coa(org),
-    db
-      .select()
-      .from(journalEntriesTable)
-      .where(eq(journalEntriesTable.organizationId, org)),
-    db
-      .select()
-      .from(journalLinesTable)
-      .where(eq(journalLinesTable.organizationId, org)),
+    db.select().from(journalEntriesTable).where(eq(journalEntriesTable.organizationId, org)),
+    db.select().from(bankCashTransactionsTable).where(eq(bankCashTransactionsTable.organizationId, org)),
+    transactionGroups(org),
   ]);
-  const hasDateFilter = Boolean(dateFrom || dateTo);
-  const entryIds = new Set(
-    entries
-      .filter((entry: any) => {
-        const entryDate = String(entry.entryDate || "").slice(0, 10);
-        return (
-          String(entry.status || "Posted").toLowerCase() === "posted" &&
-          (!dateFrom || entryDate >= dateFrom) &&
-          (!dateTo || entryDate <= dateTo)
-        );
-      })
-      .map((entry: any) => String(entry.id)),
-  );
-  const activity = new Map<string, { debit: number; credit: number }>();
-  for (const line of lines) {
-    if (!entryIds.has(String(line.journalEntryId))) continue;
-    const account = accounts.find(
-      (candidate: any) =>
-        String(candidate.id) === String(line.accountId ?? "") ||
-        String(candidate.accountCode) === String(line.accountCode ?? ""),
-    );
-    if (!account) continue;
-    const key = String(account.id);
-    const total = activity.get(key) || { debit: 0, credit: 0 };
-    total.debit = m(total.debit + m(line.debit));
-    total.credit = m(total.credit + m(line.credit));
-    activity.set(key, total);
-  }
-  return {
-    dateFrom: dateFrom || null,
-    dateTo: dateTo || null,
-    accounts: accounts.map((account: any) => {
-      const period = activity.get(String(account.id));
-      const periodDebit = m(period?.debit ?? 0);
-      const periodCredit = m(period?.credit ?? 0);
-      return {
-        ...account,
-        periodDebit,
-        periodCredit,
-        periodBalance:
-          !hasDateFilter && !period
-            ? m(account.currentBalance)
-            : m(periodDebit - periodCredit),
-      };
-    }),
-  };
+  return buildFinancialStatements({
+    accounts: accounts as any[],
+    entries: entries as any[],
+    bankCash: bankCash as any[],
+    groups: groups as any[],
+    dateFrom,
+    dateTo,
+    detail: String(query?.detail || "") === "1",
+  });
 }
 router.get("/financial-statements", async (r: any, s): Promise<any> => {
   if (!need(r, s, "accounts.financial_statements.view")) return;
@@ -3705,7 +4384,7 @@ function isOpeningAdvance(row: any) {
 }
 async function saveOpeningBalance(r: any, s: any, kind: "client" | "vendor") {
   const isClient = kind === "client";
-  if (!need(r, s, isClient ? "accounts.customer_ledger.update" : "accounts.vendor_ledger.update")) return;
+  if (!can(r, "accounts.party_ledger.update") && !need(r, s, isClient ? "accounts.customer_ledger.update" : "accounts.vendor_ledger.update")) return;
   try {
     const org = Number(r.acc.org);
     const amount = m(r.body?.amount);
@@ -3718,8 +4397,7 @@ async function saveOpeningBalance(r: any, s: any, kind: "client" | "vendor") {
     if (!contact) return s.status(404).json({ error: isClient ? "CRM Client not found" : "CRM Vendor not found" });
     const accounts = await coa(org);
     const control = accounts.find((account: any) => account.accountCode === (isClient ? "1100" : "2100"));
-    const capital = accounts.find((account: any) => account.accountCode === "3000");
-    if (!control || !capital) return s.status(409).json({ error: "Receivable/Payable or Capital account is not configured" });
+    if (!control) return s.status(409).json({ error: "Receivable/Payable account is not configured" });
 
     const dueTable: any = isClient ? accountsReceivableTable : accountsPayableTable;
     const settledField = isClient ? "receivedAmount" : "paidAmount";
@@ -3745,33 +4423,18 @@ async function saveOpeningBalance(r: any, s: any, kind: "client" | "vendor") {
     if (hasTransactions)
       return s.status(409).json({ error: "This ledger account already has transactions and cannot be edited." });
 
-    // Replace the previous opening journal(s) so COA balances follow the edit.
+    // Opening balances post no journal (Tally style): the opening due row /
+    // opening advance itself is the receivable/payable account's opening, and
+    // nothing is posted to Capital or any other account the user didn't pick.
+    // Openings saved before this rule had a Capital journal: reverse it.
     for (const journalId of [existingDue?.journalEntryId, existingAdvance?.journalEntryId])
       if (journalId) await reverseJournal(org, Number(journalId));
 
     const dueAmount = amount > 0 && !advance ? amount : 0;
     const advanceAmount = amount > 0 && advance ? amount : 0;
-    // A customer due / vendor advance debits the control account; the reverse credits it.
-    const debitControl = isClient !== advance;
     const reference = existingDue?.[isClient ? "invoiceNumber" : "billNumber"] || existingAdvance?.reference || await nextReference(org, "OB");
     const result = await db.transaction(async (tx) => {
-      let journal: any = null;
-      if (amount > 0) {
-        journal = await insertImportJournal(tx, org, {
-          entryDate: date,
-          reference: `AUTO:${isClient ? "AR" : "AP"}:OPENING:${org}:${contact.id}`,
-          description: `${advance ? OPENING_ADVANCE : OPENING_BALANCE} - ${contact.name}`,
-          sourceType: isClient ? "Customer Opening Balance" : "Vendor Opening Balance",
-          sourceId: Number(contact.id),
-          // documentReference ties the journal to the opening due row so coa()
-          // doesn't derive a second AR/AP line for it.
-          metadata: { [idField]: contact.id, direction: advance ? "advance" : isClient ? "receivable" : "payable", amount, notes, ...(advance ? {} : { documentReference: reference }) },
-          lines: [
-            { accountId: control.id, debit: debitControl ? amount : 0, credit: debitControl ? 0 : amount, memo: reference },
-            { accountId: capital.id, debit: debitControl ? 0 : amount, credit: debitControl ? amount : 0, memo: reference },
-          ],
-        }, r.acc.user.id);
-      }
+      const journal: any = null;
 
       // Opening due row. Rows that already carry receipts/payments are kept at
       // zero rather than deleted so the settlement history stays in the ledger.
@@ -3869,6 +4532,13 @@ function finishLedgerGroups(groups: Map<string, any>, contacts: any[], keyPrefix
 router.get("/customer-ledger", async (r: any, s): Promise<any> => {
   if (!need(r, s, "accounts.customer_ledger.view")) return;
   try {
+    s.json(listResponse((await customerLedgerData(r)).filter(matchesSearch(r.query.search)), r));
+  } catch (error: any) {
+    s.status(error?.status || 500).json({ error: error?.message || "Failed to load customer ledger" });
+  }
+});
+async function customerLedgerData(r: any): Promise<any[]> {
+  {
     const period = ledgerPeriod(r.query);
     const [receivableRows, partyEntries, payments, journals, accounts, clients] = await Promise.all([
       db.select().from(accountsReceivableTable).where(eq(accountsReceivableTable.organizationId, r.acc.org)),
@@ -4054,17 +4724,22 @@ router.get("/customer-ledger", async (r: any, s): Promise<any> => {
           id: `advance-${row.id}`, invoiceNumber: row.reference, invoiceDate: row.entryDate,
           invoicedAmount: 0, receivedAmount: value, credits: 0, outstanding: 0,
           paidDate: String(row.entryDate || "").slice(0, 10), status: LEDGER_ADVANCE.client,
-          sourceType: LEDGER_ADVANCE.client, sourceId: row.id, payments: [], creditNotes: [],
+          sourceType: LEDGER_ADVANCE.client, sourceId: row.id, bulkPaymentId: row.bulkPaymentId ?? null, payments: [], creditNotes: [],
         });
     }
-    s.json(finishLedgerGroups(groups, clients, "client", (contact) => ensureGroup({ clientId: contact.id, clientCode: contact.contactCode, clientName: contact.name, customerDisplay: contactLabel(contact) }), "invoiceDate"));
-  } catch (error: any) {
-    s.status(error?.status || 500).json({ error: error?.message || "Failed to load customer ledger" });
+    return finishLedgerGroups(groups, clients, "client", (contact) => ensureGroup({ clientId: contact.id, clientCode: contact.contactCode, clientName: contact.name, customerDisplay: contactLabel(contact) }), "invoiceDate");
   }
-});
+}
 router.get("/vendor-ledger", async (r: any, s): Promise<any> => {
   if (!need(r, s, "accounts.vendor_ledger.view")) return;
   try {
+    s.json(listResponse((await vendorLedgerData(r)).filter(matchesSearch(r.query.search)), r));
+  } catch (error: any) {
+    s.status(error?.status || 500).json({ error: error?.message || "Failed to load vendor ledger" });
+  }
+});
+async function vendorLedgerData(r: any): Promise<any[]> {
+  {
     const period = ledgerPeriod(r.query);
     const [payableRows, partyEntries, payments, journals, accounts, vendors] = await Promise.all([
       db.select().from(accountsPayableTable).where(eq(accountsPayableTable.organizationId, r.acc.org)),
@@ -4251,14 +4926,12 @@ router.get("/vendor-ledger", async (r: any, s): Promise<any> => {
           id: `advance-${row.id}`, billNumber: row.reference, billedDate: row.entryDate,
           billedAmount: 0, paidAmount: value, debitNote: 0, outstanding: 0,
           paidDate: String(row.entryDate || "").slice(0, 10), status: LEDGER_ADVANCE.vendor,
-          sourceType: LEDGER_ADVANCE.vendor, sourceId: row.id, payments: [], debitNotes: [],
+          sourceType: LEDGER_ADVANCE.vendor, sourceId: row.id, bulkPaymentId: row.bulkPaymentId ?? null, payments: [], debitNotes: [],
         });
     }
-    s.json(finishLedgerGroups(groups, vendors, "vendor", (contact) => ensureGroup({ vendorId: contact.id, vendorCode: contact.contactCode, vendorName: contact.name, vendorDisplay: contactLabel(contact) }), "billedDate"));
-  } catch (error: any) {
-    s.status(error?.status || 500).json({ error: error?.message || "Failed to load vendor ledger" });
+    return finishLedgerGroups(groups, vendors, "vendor", (contact) => ensureGroup({ vendorId: contact.id, vendorCode: contact.contactCode, vendorName: contact.name, vendorDisplay: contactLabel(contact) }), "billedDate");
   }
-});
+}
 
 // Open items a ledger receipt/payment can be allocated against, oldest first
 // (FIFO by document date, then document number). Only approved, unsettled
@@ -4268,15 +4941,13 @@ const fifoOrder = (a: any, b: any) =>
   String(a.documentDate).localeCompare(String(b.documentDate)) ||
   String(a.documentNumber).localeCompare(String(b.documentNumber), undefined, { numeric: true }) ||
   Number(a.id) - Number(b.id);
-router.get("/customer-ledger/:id/open-items", async (r: any, s): Promise<any> => {
-  if (!need(r, s, "accounts.accounts_receivable.view")) return;
-  const clientId = Number(r.params.id);
+async function customerOpenItems(org: number, clientId: number, database: any = db) {
   const [rows, invoices] = await Promise.all([
-    db.select().from(accountsReceivableTable).where(eq(accountsReceivableTable.organizationId, r.acc.org)),
-    db.select().from(salesInvoicesTable),
+    database.select().from(accountsReceivableTable).where(eq(accountsReceivableTable.organizationId, org)),
+    database.select().from(salesInvoicesTable),
   ]);
   const invoicesById = new Map((invoices as any[]).map((invoice) => [Number(invoice.id), invoice]));
-  const items = (await enrichReceivables(rows as any[]))
+  return (await enrichReceivables(rows as any[]))
     .filter((row: any) => Number(row.clientId) === clientId)
     .filter((row: any) => row.entryType !== "Credit Note" && row.approvalStatus === "Approved")
     .map((row: any) => {
@@ -4294,20 +4965,17 @@ router.get("/customer-ledger/:id/open-items", async (r: any, s): Promise<any> =>
     })
     .filter((item: any) => item && item.outstanding > 0.009)
     .sort(fifoOrder);
-  s.json(items);
-});
-router.get("/vendor-ledger/:id/open-items", async (r: any, s): Promise<any> => {
-  if (!need(r, s, "accounts.accounts_payable.view")) return;
-  const vendorId = Number(r.params.id);
+}
+async function vendorOpenItems(org: number, vendorId: number, database: any = db) {
   const [rows, invoices] = await Promise.all([
-    db.select().from(accountsPayableTable).where(eq(accountsPayableTable.organizationId, r.acc.org)),
-    db.select().from(purchaseInvoicesTable).where(eq(purchaseInvoicesTable.organizationId, r.acc.org)),
+    database.select().from(accountsPayableTable).where(eq(accountsPayableTable.organizationId, org)),
+    database.select().from(purchaseInvoicesTable).where(eq(purchaseInvoicesTable.organizationId, org)),
   ]);
   // The vendor-payment workflow matches the vendor name exactly as stored on
   // the purchase invoice / bill, so keep that rather than the CRM display name.
   const rawNames = new Map((rows as any[]).map((row) => [Number(row.id), row.vendorName]));
   const invoiceVendor = new Map((invoices as any[]).map((invoice) => [String(invoice.invoiceNumber), invoice.vendorName]));
-  const items = (await enrichPayables(rows as any[]))
+  return (await enrichPayables(rows as any[]))
     .filter((row: any) => Number(row.vendorId) === vendorId)
     .filter((row: any) => row.entryType !== "Debit Note" && row.approvalStatus === "Approved")
     .map((row: any) => ({
@@ -4318,7 +4986,14 @@ router.get("/vendor-ledger/:id/open-items", async (r: any, s): Promise<any> => {
     }))
     .filter((item: any) => item.outstanding > 0.009)
     .sort(fifoOrder);
-  s.json(items);
+}
+router.get("/customer-ledger/:id/open-items", async (r: any, s): Promise<any> => {
+  if (!need(r, s, "accounts.accounts_receivable.view")) return;
+  s.json(await customerOpenItems(Number(r.acc.org), Number(r.params.id)));
+});
+router.get("/vendor-ledger/:id/open-items", async (r: any, s): Promise<any> => {
+  if (!need(r, s, "accounts.accounts_payable.view")) return;
+  s.json(await vendorOpenItems(Number(r.acc.org), Number(r.params.id)));
 });
 // Excess of a ledger receipt/payment over the party's open documents. Stored
 // as a party ledger entry (the ledger counts it as received/paid, so closing
@@ -4401,7 +5076,7 @@ router.get("/business-dashboard", async (r: any, s): Promise<any> => {
   if (need(r, s, "accounts.finance_dashboard.view"))
     s.redirect(307, "./dashboard-summary");
 });
-export { post as postJournal, coa as ensureCanonicalAccounts, reverseJournal, assertJournalBalanced };
+export { post as postJournal, coa as ensureCanonicalAccounts, reverseJournal, assertJournalBalanced, postReversalJournal, insertImportJournal, BULK_SOURCE, isBulkSource };
 export default router;
 
 

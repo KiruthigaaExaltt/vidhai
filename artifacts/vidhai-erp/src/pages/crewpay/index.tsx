@@ -1,6 +1,4 @@
-import { pdf } from "@react-pdf/renderer";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import SalarySlipPdf from "./SalarySlipPdf";
 import { useEffect, useMemo, useState } from "react";
 import { DataPagination } from "@/components/ui/data-pagination";
 import {
@@ -130,7 +128,10 @@ export default function CrewPay() {
   };
   const showPdf = async (download = true) => {
                 try {
-                  const org = await api("organization");
+                  // The PDF library loads only when a slip is opened or downloaded.
+                  const [org, { pdf }, { default: SalarySlipPdf }] = await Promise.all([
+                    api("organization"), import("@react-pdf/renderer"), import("./SalarySlipPdf"),
+                  ]);
                   const blob = await pdf(<SalarySlipPdf slip={selected} organization={org} />).toBlob();
                   const url = URL.createObjectURL(blob);
                   if (!download) { setPdfPreview({ url, name: `${String(selected.employeeName).replace(/[^a-z0-9]/gi, "-")}-${selected.payrollMonth}.pdf` }); return; }

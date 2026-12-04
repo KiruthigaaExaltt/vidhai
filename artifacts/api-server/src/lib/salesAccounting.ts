@@ -30,9 +30,9 @@ async function accountIds(organizationId: number) {
   return id;
 }
 
-async function invoiceAr(organizationId: number, invoice: any) {
+async function invoiceAr(organizationId: number, invoice: any, database: any = db) {
   return (
-    await db
+    await database
       .select()
       .from(accountsReceivableTable)
       .where(
@@ -49,23 +49,25 @@ async function invoiceAr(organizationId: number, invoice: any) {
 export async function recalculateInvoiceAccounting(
   invoiceId: number,
   organizationId: number,
+  // Pass a transaction to recalculate as part of a larger atomic posting.
+  database: any = db,
 ) {
-  const [invoice] = await db
+  const [invoice] = await database
     .select()
     .from(salesInvoicesTable)
     .where(eq(salesInvoicesTable.id, invoiceId))
     .limit(1);
   if (!invoice) throw new Error("Invoice not found");
 
-  const payments = await db
+  const payments = await database
     .select()
     .from(salesPaymentsTable)
     .where(eq(salesPaymentsTable.invoiceId, invoiceId));
-  const adjustments = await db
+  const adjustments = await database
     .select()
     .from(salesReceivableAdjustmentsTable)
     .where(eq(salesReceivableAdjustmentsTable.invoiceId, invoiceId));
-  const returns = await db
+  const returns = await database
     .select()
     .from(salesReturnsTable)
     .where(eq(salesReturnsTable.invoiceId, invoiceId));
@@ -104,7 +106,7 @@ export async function recalculateInvoiceAccounting(
         ? "Approved"
         : invoice.status;
 
-  await db
+  await database
     .update(salesInvoicesTable)
     .set({
       amountPaid: String(totalPaid),
@@ -114,7 +116,7 @@ export async function recalculateInvoiceAccounting(
     })
     .where(eq(salesInvoicesTable.id, invoiceId));
 
-  const ar = await invoiceAr(organizationId, invoice);
+  const ar = await invoiceAr(organizationId, invoice, database);
   if (ar) {
     const arStatus =
       balanceDue <= 0
@@ -126,7 +128,7 @@ export async function recalculateInvoiceAccounting(
           : totalPaid > 0 || adjustedAmount > 0
             ? "Partial"
             : "Pending";
-    await db
+    await database
       .update(accountsReceivableTable)
       .set({
         receivedAmount: String(totalPaid),
@@ -256,8 +258,10 @@ export async function triggerPaymentReceived(
         fromAccountName: accounts.find((account: any) => account.accountCode === "1100")?.accountName || "", toAccountName: settlementAccount.accountName },
       lines: [
         { accountId: settlementAccount.id, debit: net },
-        { accountId: id("5160"), debit: tds },
-        { accountId: id("5150"), debit: charges },
+        // The accounts chosen on the payment; only payments recorded before
+        // the choice was required fall back to the old fixed accounts.
+        { accountId: (payment as any).tdsAccountId || id("5160"), debit: tds },
+        { accountId: (payment as any).chargesAccountId || id("5150"), debit: charges },
         { accountId: id("1100"), credit: amount },
       ].filter((line) => money(line.debit ?? line.credit) > 0),
     },
@@ -560,6 +564,10 @@ export async function deletePaymentAccounting(
   // here would undo the cash receipt itself.
   if (payment.paymentMethod === "Advance Adjustment")
     throw new Error("A customer advance applied to this invoice cannot be deleted here");
+  // A bulk receipt's invoices share one journal; only the bulk receipt as a
+  // whole can be deleted (Accounts > Bulk Payments).
+  if ((payment as any).bulkPaymentId)
+    throw Object.assign(new Error("This payment is part of a bulk receipt. Delete the bulk receipt instead."), { status: 409 });
   if (payment.journalEntryId)
     await reverseJournal(organizationId, Number(payment.journalEntryId));
   await db.delete(salesPaymentsTable).where(eq(salesPaymentsTable.id, paymentId));
@@ -646,6 +654,8 @@ export async function cancelInvoiceAccounting(
     .select()
     .from(salesReceivableAdjustmentsTable)
     .where(eq(salesReceivableAdjustmentsTable.invoiceId, invoiceId));
+  if (payments.some((payment: any) => payment.bulkPaymentId))
+    throw Object.assign(new Error("This invoice was paid through a bulk receipt. Delete the bulk receipt first."), { status: 409 });
   for (const payment of payments)
     if (payment.journalEntryId)
       await reverseJournal(organizationId, Number(payment.journalEntryId));

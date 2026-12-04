@@ -30,7 +30,7 @@ const uploadRoot = path.normalize(
 );
 
 const folders = {
-  avatars: ["users", "avatars"],
+  avatars: ["settings", "user-avatars"],
   "ooty-verification": ["production", "ooty", "stage-verification"],
   "coimbatore-verification": ["production", "coimbatore", "stage-verification"],
   "legacy-production-verification": [

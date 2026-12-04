@@ -7,6 +7,8 @@ import {
 } from "./flexData";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { DeleteButton, useDeleteDocument } from "@/components/DeleteDocumentDialog";
+import { useAuth } from "@/lib/auth";
 import { Shell } from "@/components/layout/Shell";
 import { FlexTabs } from "./FlexTabs";
 import { Card, CardContent } from "@/components/ui/card";
@@ -43,6 +45,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
+import { AttachmentActions, AttachmentField, type AttachmentUpload } from "@/components/AttachmentField";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -57,6 +60,9 @@ interface PurchaseReturnItem {
   date: string;
   status: string;
   lineItems: ReturnLine[];
+  attachmentName?: string;
+  attachmentUrl?: string;
+  attachmentMimeType?: string;
 }
 
 interface ReturnLine {
@@ -93,6 +99,9 @@ async function fetchPurchaseReturns(): Promise<PurchaseReturnItem[]> {
     date: r.returnDate,
     status: r.status,
     lineItems: Array.isArray(r.lineItems) ? r.lineItems : [],
+    attachmentName: r.attachmentName || "",
+    attachmentUrl: r.attachmentUrl || "",
+    attachmentMimeType: r.attachmentMimeType || "",
   }));
 }
 
@@ -125,6 +134,9 @@ async function updatePurchaseReturnStatus(id: number, status: string) {
 
 export default function PurchaseReturns() {
   const queryClient = useQueryClient();
+  // Posted documents are deleted by reversal with approval.
+  const { can } = useAuth();
+  const { requestDelete, deleteDialog } = useDeleteDocument(() => void queryClient.invalidateQueries());
   const { data: returnsList = [] } = useQuery({
     queryKey: ["get", "/api/flex/purchase-returns"],
     queryFn: fetchPurchaseReturns,
@@ -155,7 +167,7 @@ export default function PurchaseReturns() {
   );
   const [lineItems, setLineItems] = useState<ReturnLine[]>([]);
   const [notes, setNotes] = useState("");
-  const [attachmentName, setAttachmentName] = useState("");
+  const [attachment, setAttachment] = useState<AttachmentUpload>(undefined);
 
   const refundAmount = useMemo(
     () =>
@@ -198,7 +210,7 @@ export default function PurchaseReturns() {
       setReason("");
       setLineItems([]);
       setNotes("");
-      setAttachmentName("");
+      setAttachment(undefined);
     },
     onError: (err: any) => {
       toast.error(err.message || FLEX_TEXT.failedToInitiateReturn);
@@ -288,7 +300,7 @@ export default function PurchaseReturns() {
       refundAmount,
       lineItems: validLines,
       notes: notes.trim(),
-      attachmentName,
+      attachment,
       status: "Draft",
     });
   };
@@ -569,6 +581,11 @@ export default function PurchaseReturns() {
                           </span>
                         </td>
                         <td className="px-4 py-3 text-right">
+                          {ret.attachmentUrl && (
+                            <span className="mr-1 inline-flex">
+                              <AttachmentActions compact attachment={{ name: ret.attachmentName, url: ret.attachmentUrl, mimeType: ret.attachmentMimeType }} />
+                            </span>
+                          )}
                           {(ret.status === "Draft" ||
                             ret.status === "Requested") && (
                             <div className="inline-flex items-center gap-1 mr-1">
@@ -602,6 +619,9 @@ export default function PurchaseReturns() {
                                 <XCircle className="w-3.5 h-3.5" /> Reject
                               </Button>
                             </div>
+                          )}
+                          {ret.status === "Product Dispatched" && can("flex.purchase_returns.delete") && (
+                            <DeleteButton onClick={() => requestDelete("purchase_return", ret.id)} />
                           )}
                           <button
                             type="button"
@@ -1012,24 +1032,7 @@ export default function PurchaseReturns() {
                 </div>
                 <div className="space-y-2">
                   <Label>Supporting Document (optional)</Label>
-                  <label className="flex cursor-pointer items-center gap-3 rounded-xl border p-4">
-                    <Paperclip className="h-4 w-4" />
-                    <span>{attachmentName || "Click to attach file"}</span>
-                    <Input
-                      type="file"
-                      className="hidden"
-                      accept=".pdf,.jpg,.jpeg,.png,.webp"
-                      onChange={(event) => {
-                        const file = event.target.files?.[0];
-                        if (!file) return;
-                        if (file.size > 250 * 1024) {
-                          toast.error("File must be 250 KB or smaller");
-                          return;
-                        }
-                        setAttachmentName(file.name);
-                      }}
-                    />
-                  </label>
+                  <AttachmentField upload={attachment} onChange={setAttachment} />
                 </div>
               </div>
               <DialogFooter className="border-t pt-4">
@@ -1051,6 +1054,7 @@ export default function PurchaseReturns() {
           </DialogContent>
         </Dialog>
       </div>
+      {deleteDialog}
     </Shell>
   );
 }

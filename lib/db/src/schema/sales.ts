@@ -458,12 +458,18 @@ export const salesPaymentsTable = mongoTable("sales_payments", {
   amount: numeric("amount").notNull(),
   tdsAmount: numeric("tds_amount").notNull().default("0"),
   bankCharges: numeric("bank_charges").notNull().default("0"),
+  // Accounts the user chose for TDS and bank charges (no defaults).
+  tdsAccountId: integer("tds_account_id"),
+  chargesAccountId: integer("charges_account_id"),
   netReceived: numeric("net_received").notNull().default("0"),
   settlementAccountId: integer("settlement_account_id"),
   paymentMethod: text("payment_method").default("Bank Transfer"),
   reference: text("reference").default(""),
   notes: text("notes").default(""),
   journalEntryId: integer("journal_entry_id"),
+  // Set when this payment is one invoice's share of a bulk receipt; the
+  // journal is shared, so only the bulk receipt as a whole can be deleted.
+  bulkPaymentId: integer("bulk_payment_id"),
   createdByUserId: integer("created_by_user_id"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });

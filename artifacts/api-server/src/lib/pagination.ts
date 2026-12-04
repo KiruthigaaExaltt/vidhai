@@ -12,19 +12,28 @@ const integer = (value: unknown, fallback: number) => {
   return Number.isInteger(parsed) ? parsed : fallback;
 };
 
+// Accepts ?page=<1-based>&pageSize=<n> or the older ?skip=<n>&limit=<n>.
+// page/pageSize win when both are sent.
 export function paginateQuery(
   query: Record<string, unknown>,
   defaultLimit = DEFAULT_PAGE_SIZE,
 ): PaginationParams {
   const safeDefault = Math.min(MAX_PAGE_SIZE, Math.max(1, defaultLimit));
-  const skip = Math.max(0, integer(query.skip, 0));
   const limit = Math.min(
     MAX_PAGE_SIZE,
-    Math.max(1, integer(query.limit, safeDefault)),
+    Math.max(1, integer(query.pageSize ?? query.limit, safeDefault)),
   );
+  const skip =
+    query.page !== undefined
+      ? (Math.max(1, integer(query.page, 1)) - 1) * limit
+      : Math.max(0, integer(query.skip, 0));
 
   return { skip, limit, currentPage: Math.floor(skip / limit) + 1 };
 }
+
+// True when the request asks for a page (any paging parameter is present).
+export const wantsPage = (query: Record<string, unknown>) =>
+  ["page", "pageSize", "skip", "limit"].some((key) => query[key] !== undefined && query[key] !== "");
 
 export function paginationMetadata(
   totalCount: number,

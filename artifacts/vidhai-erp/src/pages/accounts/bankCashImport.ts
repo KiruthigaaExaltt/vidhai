@@ -9,7 +9,7 @@ const aliases: Record<string, string> = {
   "credit name": "creditName", "credit contact": "creditName",
   "debit name": "debitName", "debit contact": "debitName",
   "payment method": "paymentMethod", "payment mode": "paymentMethod", period: "period",
-  "bank charges": "bankCharges", "transaction fees": "transactionFees",
+  "bank charges": "bankCharges", "bank charges account": "bankChargesAccount", "transaction fees": "transactionFees",
   group: "groupName", "group name": "groupName",
 };
 export function parseBankCashSheet(data: unknown[][]) {

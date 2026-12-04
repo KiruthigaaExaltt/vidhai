@@ -129,6 +129,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [user]);
   const login = (newUser: User, token?: string) => {
     if (token) setAccessToken(token);
+    queryClient.removeQueries({ queryKey: ["accounts"] });
     setLoggedOut(false);
     queryClient.setQueryData(["/api/auth/me"], newUser);
     setUser(newUser);
@@ -136,6 +137,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = () => {
     setAccessToken(null);
     queryClient.setQueryData(["/api/auth/me"], null);
+    // Cached screen data belongs to the user who is leaving.
+    queryClient.removeQueries({ queryKey: ["accounts"] });
     setLoggedOut(true);
     setUser(null);
     setPermissions([]);

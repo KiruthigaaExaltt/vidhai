@@ -1,4 +1,5 @@
 import { Router } from "express";
+import path from "node:path";
 import {
   isPurchaseInvoicePostable,
   postMatchedPurchaseInvoice,
@@ -7,6 +8,14 @@ import { ensureCanonicalAccounts, postJournal } from "./accounts";
 import { paginateQuery, paginatedResponse } from "../lib/pagination";
 import { publishNotification } from "../lib/notificationService";
 import { db, eq, desc, and } from "@workspace/db";
+import { contactRole } from "../lib/contactRoles";
+import {
+  deleteProcurementDocument,
+  procurementUploadFolder,
+  resolveProcurementUploadPath,
+  saveProcurementDocument,
+  type ProcurementUploadArea,
+} from "../lib/uploadStorage";
 import {
   purchaseRequestsTable,
   purchaseOrdersTable,
@@ -246,7 +255,7 @@ async function getVendorMap() {
   const vendors = await db
     .select()
     .from(contactsTable)
-    .where(eq(contactsTable.type, "vendor"));
+    .where(contactRole("vendor"));
   return new Map(
     vendors.map((vendor: any) => [
       String(vendor.name).toLowerCase(),
@@ -297,7 +306,7 @@ router.get("/dashboard", requireAuth, async (req, res) => {
   const vendors = await db
     .select()
     .from(contactsTable)
-    .where(and(eq(contactsTable.type, "vendor")));
+    .where(and(contactRole("vendor")));
 
   const returnCountByVendor = new Map<string, number>();
   returns.forEach((item: any) =>
@@ -426,7 +435,7 @@ router.get("/vendors", requireAuth, async (_req, res) => {
   const vendors = await db
     .select()
     .from(contactsTable)
-    .where(eq(contactsTable.type, "vendor"));
+    .where(contactRole("vendor"));
 
   return res.json(
     vendors.map((v: any) => ({
@@ -451,7 +460,7 @@ router.get("/master-data", requireAuth, async (req, res) => {
     db
       .select()
       .from(contactsTable)
-      .where(eq(contactsTable.type, "vendor"))
+      .where(contactRole("vendor"))
       .orderBy(contactsTable.name),
     db.select().from(usersTable).where(eq(usersTable.organizationId, org)),
     db
@@ -538,7 +547,7 @@ router.get("/purchase-requests", requireAuth, async (req, res) => {
   const vendorRecords = await db
     .select()
     .from(contactsTable)
-    .where(eq(contactsTable.type, "vendor"));
+    .where(contactRole("vendor"));
   const vendorNameById = new Map(
     vendorRecords.map((vendor: any) => [
       String(vendor.id),
@@ -613,12 +622,58 @@ router.get("/purchase-requests", requireAuth, async (req, res) => {
         quantity: Number(pr.quantity || 1),
         unit: pr.unit,
         project: pr.project || "",
-        attachmentName: pr.attachmentName || "",
+        ...attachmentOut(pr),
         notes: pr.notes || "",
         approvalNotes: pr.approvalNotes || "",
       };
     }),
   );
+});
+
+// ── Attachments ──────────────────────────────────────────────────────────────
+// A form sends `attachment: { name, content: <data URL> }` to store a new file
+// under UPLOAD_ROOT/procurement/<document type>/, or `attachment: null` to
+// remove the current one. Without `attachment` the stored file is kept.
+async function attachmentFields(body: any, area: ProcurementUploadArea, current?: any) {
+  if (body?.attachment === undefined) return {};
+  if (body.attachment === null) {
+    if (current?.attachmentUrl) await deleteProcurementDocument(current.attachmentUrl);
+    return { attachmentName: "", attachmentUrl: "", attachmentMimeType: "" };
+  }
+  const saved = await saveProcurementDocument(body.attachment, area);
+  if (current?.attachmentUrl) await deleteProcurementDocument(current.attachmentUrl);
+  return { attachmentName: saved.name, attachmentUrl: saved.url, attachmentMimeType: saved.mimeType };
+}
+// The document table that owns each attachment area.
+const attachmentTables = {
+  "purchase-requests": purchaseRequestsTable,
+  "purchase-orders": purchaseOrdersTable,
+  "goods-receipts": goodsReceiptsTable,
+  "purchase-invoices": purchaseInvoicesTable,
+  "purchase-returns": purchaseReturnsTable,
+  "vendor-payments": vendorPaymentsTable,
+} satisfies Record<ProcurementUploadArea, unknown>;
+const attachmentOut = (row: any) => ({
+  attachmentName: row.attachmentName || "",
+  attachmentUrl: row.attachmentUrl || "",
+  attachmentMimeType: row.attachmentMimeType || "",
+});
+// Attachment files: viewing one needs view permission on its document type
+// (checked by the flex scope in routes/index.ts).
+router.get("/attachments/:area/:file", requireAuth, async (req, res) => {
+  const area = String(req.params.area) as ProcurementUploadArea;
+  if (!(area in procurementUploadFolder)) return res.status(404).json({ error: "File not found" });
+  const fileName = path.basename(String(req.params.file));
+  const url = `/api/flex/attachments/${area}/${fileName}`;
+  const table = attachmentTables[area] as any;
+  const [owner] = await db.select().from(table)
+    .where(and(eq(table.organizationId, orgId(req)), eq(table.attachmentUrl, url))).limit(1);
+  if (!owner) return res.status(404).json({ error: "File not found" });
+  if (req.query.download !== undefined)
+    res.setHeader("Content-Disposition", `attachment; filename="${String(owner.attachmentName || fileName).replace(/["\\\r\n]/g, "_")}"`);
+  return res.sendFile(resolveProcurementUploadPath(area, fileName), { dotfiles: "deny" }, (error: any) => {
+    if (error && !res.headersSent) res.status(404).json({ error: "File not found" });
+  });
 });
 
 router.post("/purchase-requests", requireAuth, async (req, res) => {
@@ -675,7 +730,7 @@ router.post("/purchase-requests", requireAuth, async (req, res) => {
   const vendorRecordsForCreate = await db
     .select()
     .from(contactsTable)
-    .where(eq(contactsTable.type, "vendor"));
+    .where(contactRole("vendor"));
   const vendorById = new Map(
     vendorRecordsForCreate.map((vendor: any) => [String(vendor.id), vendor]),
   );
@@ -761,6 +816,7 @@ router.post("/purchase-requests", requireAuth, async (req, res) => {
       requiredDate,
       project: String(req.body.project ?? ""),
       attachmentName: String(req.body.attachmentName ?? ""),
+      ...(await attachmentFields(req.body, "purchase-requests")),
       termsConditions: String(req.body.termsConditions ?? ""),
       notes: String(req.body.notes ?? ""),
     })
@@ -856,6 +912,7 @@ router.patch("/purchase-requests/:id", requireAuth, async (req, res) => {
   ]) {
     if (req.body[key] !== undefined) updates[key] = req.body[key];
   }
+  Object.assign(updates, await attachmentFields(req.body, "purchase-requests", pr));
 
   // Update version on edit or status change
   if (req.body.status && req.body.status !== pr.status) {
@@ -1000,7 +1057,7 @@ router.get("/purchase-orders", requireAuth, async (req, res) => {
   const vendorContacts = await db
     .select()
     .from(contactsTable)
-    .where(eq(contactsTable.type, "vendor"));
+    .where(contactRole("vendor"));
   const vendorContactById = new Map(
     vendorContacts.map((vendor: any) => [String(vendor.id), vendor]),
   );
@@ -1057,7 +1114,7 @@ router.get("/purchase-orders", requireAuth, async (req, res) => {
         project: po.project,
         department: po.department,
         notes: po.notes || "",
-        attachmentName: po.attachmentName || "",
+        ...attachmentOut(po),
         termsConditions: po.termsConditions || "",
         sentAt: po.sentAt || null,
         status: po.status,
@@ -1183,6 +1240,7 @@ router.post("/purchase-orders", requireAuth, async (req, res) => {
       department,
       notes: String(req.body.notes ?? ""),
       attachmentName: String(req.body.attachmentName ?? ""),
+      ...(await attachmentFields(req.body, "purchase-orders")),
       termsConditions: String(req.body.termsConditions ?? ""),
       status,
       createdByUserId: creatingUser ? userId : null,
@@ -1236,6 +1294,7 @@ router.patch("/purchase-orders/:id", requireAuth, async (req, res) => {
   ]) {
     if (req.body[key] !== undefined) updates[key] = req.body[key];
   }
+  Object.assign(updates, await attachmentFields(req.body, "purchase-orders", req.body.attachment !== undefined ? (await db.select().from(purchaseOrdersTable).where(and(eq(purchaseOrdersTable.id, id), eq(purchaseOrdersTable.organizationId, org))))[0] : undefined));
 
   if (updates.status === "Sent") updates.sentAt = new Date();
 
@@ -1361,7 +1420,7 @@ router.get("/goods-receipts", requireAuth, async (req, res) => {
         inspectedBy:
           userMap.get(g.inspectedByUserId) || g.inspectedByName || "",
         notes: g.notes || "",
-        attachmentName: g.attachmentName || "",
+        ...attachmentOut(g),
         receivedQuantity:
           g.receivedQuantity != null
             ? Number(g.receivedQuantity)
@@ -1528,7 +1587,7 @@ router.post("/goods-receipts", requireAuth, async (req, res) => {
         .where(
           and(
             eq(contactsTable.id, numericId),
-            eq(contactsTable.type, "vendor"),
+            contactRole("vendor"),
           ),
         )
         .limit(1)
@@ -1581,6 +1640,7 @@ router.post("/goods-receipts", requireAuth, async (req, res) => {
       })
       .from(goodsReceiptsTable)
       .where(eq(goodsReceiptsTable.organizationId, org))
+      .then((rows: any[]) => rows.filter((row) => row.status !== "Cancelled"))
     : [];
   const priorByPo = new Map<number, Map<string, number>>();
   for (const po of purchaseOrders) {
@@ -1594,7 +1654,8 @@ router.post("/goods-receipts", requireAuth, async (req, res) => {
       .from(goodsReceiptsTable)
       .where(eq(goodsReceiptsTable.organizationId, org));
     const priorByItem = new Map<string, number>();
-    for (const receipt of prior as any[])
+    // A deleted (reversed) receipt no longer counts as received.
+    for (const receipt of (prior as any[]).filter((row) => row.status !== "Cancelled"))
       for (const line of Array.isArray(receipt.lineItems)
         ? receipt.lineItems.filter(
           (item: any) =>
@@ -1897,6 +1958,7 @@ router.post("/goods-receipts", requireAuth, async (req, res) => {
     inspectedByName: inspector.displayName || inspector.username || "",
     notes: String(req.body.notes || ""),
     attachmentName: String(req.body.attachmentName || ""),
+    ...(await attachmentFields(req.body, "goods-receipts")),
     status: receiptStatus,
   };
   let created: any;
@@ -2354,6 +2416,7 @@ router.patch("/goods-receipts/:id", requireAuth, async (req, res) => {
   const updates: Record<string, unknown> = {};
   for (const key of ["receivedDate", "notes", "attachmentName", "status"])
     if (req.body[key] !== undefined) updates[key] = req.body[key];
+  Object.assign(updates, await attachmentFields(req.body, "goods-receipts", req.body.attachment !== undefined ? (await db.select().from(goodsReceiptsTable).where(and(eq(goodsReceiptsTable.id, id), eq(goodsReceiptsTable.organizationId, org))))[0] : undefined));
   const [updated] = await db
     .update(goodsReceiptsTable)
     .set(updates)
@@ -2433,6 +2496,12 @@ router.patch("/goods-receipts/:id", requireAuth, async (req, res) => {
 router.delete("/goods-receipts/:id", requireAuth, async (req, res) => {
   const org = orgId(req),
     id = Number(req.params.id);
+  // A goods receipt adds stock the moment it is saved, so erasing it would
+  // leave the stock behind: it is deleted by reversal with approval instead.
+  const [receipt] = await db.select().from(goodsReceiptsTable)
+    .where(and(eq(goodsReceiptsTable.id, id), eq(goodsReceiptsTable.organizationId, org))).limit(1);
+  if (receipt && receipt.status !== "Cancelled")
+    return res.status(409).json({ error: "Posted documents are deleted by reversal, which needs Delete Approve. Use the Delete button on the document." });
   await db
     .delete(goodsReceiptsTable)
     .where(
@@ -2775,7 +2844,7 @@ router.get("/purchase-invoices", requireAuth, async (req, res) => {
       documentPath: inv.documentPath || "",
       documentName: inv.documentName || inv.attachmentName || "",
       notes: inv.notes,
-      attachmentName: inv.attachmentName || "",
+      ...attachmentOut(inv),
       createdBy: userMap.get(inv.createdByUserId) || "",
     })),
   );
@@ -3083,6 +3152,7 @@ router.post("/purchase-invoices", requireAuth, async (req, res) => {
       status: String(req.body.status ?? "Unpaid"),
       notes: String(req.body.notes ?? ""),
       attachmentName: String(req.body.attachmentName ?? ""),
+      ...(await attachmentFields(req.body, "purchase-invoices")),
       documentPath: String(req.body.documentPath ?? ""),
       documentName: String(
         req.body.documentName ?? req.body.attachmentName ?? "",
@@ -3214,6 +3284,7 @@ router.patch("/purchase-invoices/:id", requireAuth, async (req, res) => {
   ]) {
     if (req.body[key] !== undefined) updates[key] = req.body[key];
   }
+  Object.assign(updates, await attachmentFields(req.body, "purchase-invoices", previous));
 
   const [updated] = await db
     .update(purchaseInvoicesTable)
@@ -3632,7 +3703,7 @@ router.get("/vendor-payments", requireAuth, async (req, res) => {
       bankAccount: p.bankAccount || "",
       transactionReference: p.transactionReference || "",
       notes: p.notes || "",
-      attachmentName: p.attachmentName || "",
+      ...attachmentOut(p),
       paymentDate: p.paymentDate,
       status: p.status,
       requiredApprovals: Number(p.requiredApprovals || 1),
@@ -3785,6 +3856,7 @@ router.post("/vendor-payments", requireAuth, async (req, res) => {
       transactionReference,
       notes: String(req.body.notes ?? ""),
       attachmentName: String(req.body.attachmentName ?? ""),
+      ...(await attachmentFields(req.body, "vendor-payments")),
       documentPath: String(req.body.documentPath ?? ""),
       paymentDate,
       status: "Pending Approval",
@@ -3919,6 +3991,10 @@ router.delete("/vendor-payments/:id", requireAuth, async (req, res) => {
     .limit(1);
   if (!payment)
     return res.status(404).json({ error: "Vendor payment not found" });
+  if ((payment as any).bulkPaymentId)
+    return res
+      .status(409)
+      .json({ error: "This payment is part of a bulk payment. Delete the bulk payment instead." });
   if (payment.status === "Approved" || payment.journalEntryId)
     return res
       .status(409)
@@ -3961,7 +4037,7 @@ router.get("/purchase-returns", requireAuth, async (req, res) => {
       refundAmount: Number(r.refundAmount),
       lineItems: Array.isArray(r.lineItems) ? r.lineItems : [],
       notes: r.notes || "",
-      attachmentName: r.attachmentName || "",
+      ...attachmentOut(r),
       status: r.status,
       returnDate:
         r.returnDate || new Date(r.createdAt).toISOString().slice(0, 10),
@@ -4048,6 +4124,7 @@ router.post("/purchase-returns", requireAuth, async (req, res) => {
       lineItems,
       notes: String(req.body.notes ?? ""),
       attachmentName: String(req.body.attachmentName ?? ""),
+      ...(await attachmentFields(req.body, "purchase-returns")),
       status: String(req.body.status ?? "Draft"),
       createdByUserId: userId,
     })
@@ -4502,6 +4579,7 @@ router.patch("/purchase-returns/:id", requireAuth, async (req, res) => {
   ]) {
     if (req.body[key] !== undefined) updates[key] = req.body[key];
   }
+  Object.assign(updates, await attachmentFields(req.body, "purchase-returns", existingReturn));
 
   const [updated] = await db
     .update(purchaseReturnsTable)
@@ -4534,6 +4612,10 @@ router.patch("/purchase-returns/:id", requireAuth, async (req, res) => {
 router.delete("/purchase-returns/:id", requireAuth, async (req, res) => {
   const org = orgId(req);
   const id = Number(req.params.id);
+  const [existing] = await db.select().from(purchaseReturnsTable)
+    .where(and(eq(purchaseReturnsTable.id, id), eq(purchaseReturnsTable.organizationId, org))).limit(1);
+  if (existing?.status === "Product Dispatched")
+    return res.status(409).json({ error: "Posted documents are deleted by reversal, which needs Delete Approve. Use the Delete button on the document." });
   await db
     .delete(purchaseReturnsTable)
     .where(

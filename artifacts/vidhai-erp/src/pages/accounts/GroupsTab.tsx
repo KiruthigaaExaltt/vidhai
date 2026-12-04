@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, Filter, Loader2, Pencil, Plus, Power, RefreshCw, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, FileSpreadsheet, FileText, Filter, Loader2, Pencil, Plus, Power, RefreshCw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { exportReportExcel, exportReportPdf, type ReportDocument, type ReportRow } from "@/lib/reportExport";
 
 type Request = (path: string, options?: RequestInit) => Promise<any>;
 type StatementHead = { name: string; parent: string | null; nature: string; statement: string };
@@ -35,6 +36,59 @@ const monthStart = () => {
   return localDay(new Date(d.getFullYear(), d.getMonth(), 1));
 };
 const amountCell = (value: number) => (value ? inr(value) : "—");
+
+const lineColumns = [
+  { key: "transactionDate", label: "Date", width: 0.8 },
+  { key: "reference", label: "Reference", width: 1 },
+  { key: "mode", label: "Type", width: 0.6 },
+  { key: "accountName", label: "Bank / Cash Account", width: 1.3 },
+  { key: "counterAccountDisplay", label: "Counter Account", width: 1.4 },
+  { key: "partyName", label: "Party", width: 1.2 },
+  { key: "paymentMethod", label: "Method", width: 0.8 },
+  { key: "notes", label: "Notes", width: 1.6 },
+  { key: "inflow", label: "Receipt (In)", money: true },
+  { key: "outflow", label: "Payment (Out)", money: true },
+  { key: "transfer", label: "Transfer", money: true },
+  { key: "runningNet", label: "Running Net", money: true },
+  { key: "approvalStatus", label: "Status", width: 0.8 },
+];
+
+// Group statement as a report: a summary sheet, then one section per group
+// with its transactions for the period.
+function groupReport(groupsToExport: GroupSummary[], linesByKey: Record<string, GroupLine[]>, dateFrom: string, dateTo: string): ReportDocument {
+  const summaryRows: ReportRow[] = groupsToExport.map((group) => ({
+    name: group.name, statementHead: group.statementHead, count: group.count, pendingCount: group.pendingCount,
+    inflow: group.inflow, outflow: group.outflow, transfer: group.transfer, net: group.net,
+  }));
+  const sum = (key: "inflow" | "outflow" | "transfer" | "net") => groupsToExport.reduce((total, group) => total + Number(group[key] || 0), 0);
+  summaryRows.push({ _style: "total", name: "Total", inflow: sum("inflow"), outflow: sum("outflow"), transfer: sum("transfer"), net: sum("net") });
+  return {
+    title: groupsToExport.length === 1 ? `Group Statement - ${groupsToExport[0].name}` : "Group Statement",
+    subtitle: `Period: ${dateFrom || "start"} to ${dateTo || "today"} · approved entries totalled; pending entries listed`,
+    landscape: true,
+    sections: [
+      {
+        name: "Summary",
+        columns: [
+          { key: "name", label: "Group", width: 1.8 },
+          { key: "statementHead", label: "Statement Head", width: 1.4 },
+          { key: "count", label: "Posted", width: 0.6 },
+          { key: "pendingCount", label: "Pending", width: 0.6 },
+          { key: "inflow", label: "Receipts (In)", money: true },
+          { key: "outflow", label: "Payments (Out)", money: true },
+          { key: "transfer", label: "Transfers", money: true },
+          { key: "net", label: "Net", money: true },
+        ],
+        rows: summaryRows,
+      },
+      ...groupsToExport.map((group) => {
+        const rows: ReportRow[] = (linesByKey[group.key] || []).map((line) => ({ ...line, runningNet: line.runningNet ?? "" }));
+        rows.push({ _style: "total", transactionDate: "Total", inflow: group.inflow, outflow: group.outflow, transfer: group.transfer, runningNet: group.net });
+        return { name: group.name, title: `${group.name}${group.statementHead ? ` (${group.statementHead})` : ""}`, columns: lineColumns, rows };
+      }),
+    ],
+  };
+}
 
 function GroupStatement({ request, groups }: { request: Request; groups: MasterGroup[] }) {
   const [dateFrom, setDateFrom] = useState(monthStart());
@@ -85,6 +139,38 @@ function GroupStatement({ request, groups }: { request: Request; groups: MasterG
     () => [...groups.map((g) => ({ key: String(g.id), name: g.name + (g.isActive ? "" : " (inactive)") })), { key: "ungrouped", name: "Ungrouped" }],
     [groups],
   );
+  const [exporting, setExporting] = useState("");
+  const exportGroups = async (kind: "excel" | "pdf", only?: GroupSummary) => {
+    const chosen = only ? [only] : summary;
+    if (!chosen.length) return;
+    setExporting(`${kind}-${only?.key || "all"}`);
+    try {
+      const linesByKey: Record<string, GroupLine[]> = {};
+      for (const group of chosen) {
+        const cached = lines[group.key];
+        linesByKey[group.key] = Array.isArray(cached) ? cached : await request(`/groups/${group.key}/transactions?${range}`);
+      }
+      const doc = groupReport(chosen, linesByKey, dateFrom, dateTo);
+      const file = `${doc.title}_${dateFrom}_${dateTo}`;
+      if (kind === "excel") await exportReportExcel(doc, file);
+      else await exportReportPdf(doc, file);
+    } catch (error: any) {
+      toast.error(error.message || "Unable to export");
+    } finally {
+      setExporting("");
+    }
+  };
+  const exportButtons = (only?: GroupSummary) => (
+    <span className="flex gap-1.5">
+      {(["excel", "pdf"] as const).map((kind) => (
+        <Button key={kind} type="button" size="sm" variant="outline" className="h-8 text-xs" disabled={Boolean(exporting) || loading}
+          onClick={(event) => { event.stopPropagation(); void exportGroups(kind, only); }}>
+          {exporting === `${kind}-${only?.key || "all"}` ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : kind === "excel" ? <FileSpreadsheet className="mr-1 h-3.5 w-3.5" /> : <FileText className="mr-1 h-3.5 w-3.5" />}
+          {kind === "excel" ? "Excel" : "PDF"}
+        </Button>
+      ))}
+    </span>
+  );
   const totals = summary.reduce(
     (t, g) => ({ inflow: t.inflow + g.inflow, outflow: t.outflow + g.outflow }),
     { inflow: 0, outflow: 0 },
@@ -132,6 +218,7 @@ function GroupStatement({ request, groups }: { request: Request; groups: MasterG
           <Button variant="ghost" className="h-10" onClick={() => void loadSummary()} disabled={loading}>
             <RefreshCw className={`mr-2 h-4 w-4 ${loading ? "animate-spin" : ""}`} />Refresh
           </Button>
+          {summary.length > 0 && exportButtons()}
           <div className="ml-auto text-right text-xs text-muted-foreground">
             <div>Receipts <span className="font-semibold text-emerald-700">{inr(totals.inflow)}</span></div>
             <div>Payments <span className="font-semibold text-rose-700">{inr(totals.outflow)}</span></div>
@@ -170,6 +257,7 @@ function GroupStatement({ request, groups }: { request: Request; groups: MasterG
                 </button>
                 {isOpen && (
                   <div className="border-t bg-muted/10 p-3">
+                    <div className="mb-2 flex justify-end">{exportButtons(group)}</div>
                     {state === "loading" || state === undefined ? (
                       <div className="flex justify-center py-6"><Loader2 className="h-4 w-4 animate-spin text-muted-foreground" /></div>
                     ) : "error" in (state as any) ? (

@@ -1,19 +1,19 @@
 import { Router } from "express";
 import {
-  resolveStoredUploadPath,
+  findStoredUpload,
   storedUploadFolder,
   type StoredUploadArea,
 } from "../lib/uploadStorage";
 
 const router = Router();
 
-router.get("/:area/:file", (req, res, next) => {
+router.get("/:area/:file", async (req, res, next) => {
   const area = req.params.area as StoredUploadArea;
   if (!(area in storedUploadFolder))
     return res.status(404).json({ error: "Upload area not found" });
   try {
     return res.sendFile(
-      resolveStoredUploadPath(area, req.params.file),
+      await findStoredUpload(area, req.params.file),
       { dotfiles: "deny" },
       (error) => {
         if (!error) return;

@@ -30,6 +30,19 @@ export function paymentDetails(body: Record<string, any>, defaultDate?: string) 
     transactionFees: paymentMoney(body.transactionFees, "Transaction Fees", true),
   };
 }
+// An account the user chose for an amount such as TDS or bank charges: there
+// is no default account, so a non-zero amount needs one.
+export function chosenAccount(accounts: any[], id: unknown, label: string, amount: number) {
+  if (!(amount > 0)) return null;
+  if (!supplied(id)) throw new Error(`${label}: choose the account for this amount`);
+  // An id from the screens; imports may give the code, the name or "code - name".
+  const active = accounts.filter((item) => item.isActive !== false);
+  const text = norm(id);
+  const account = (validId(id) ? active.find((item) => Number(item.id) === Number(id)) : null)
+    || active.find((item) => norm(item.accountCode) === text || norm(item.accountName) === text || norm(`${item.accountCode} - ${item.accountName}`) === text);
+  if (!account) throw new Error(`${label}: choose a valid active Chart of Accounts account`);
+  return account;
+}
 export function prepareBankCash(body: Record<string, any>, accounts: any[], clients: any[], defaultDate?: string) {
   const details = paymentDetails(body, defaultDate);
   const amount = paymentMoney(body.amount, "Amount");
@@ -144,14 +157,16 @@ export function prepareBankCash(body: Record<string, any>, accounts: any[], clie
   const clientId = creditContactId || debitContactId || (hasClientId ? Number(body.clientId) : null);
  
   if (mode === "Credit" && details.bankCharges > amount) throw new Error("Bank Charges cannot exceed the receipt amount");
-  return { ...details, amount, mode, bankCashAccountId, transferToAccountId, counterAccountId, clientId, creditContactId, debitContactId };
+  const chargesAccount = chosenAccount(accounts, body.bankChargesAccountId || body.chargesAccountId || body.bankChargesAccount || body["Bank Charges Account"], "Bank Charges Account", details.bankCharges);
+  if (chargesAccount && [bankCashAccountId, transferToAccountId].some((id) => Number(id) === Number(chargesAccount.id)))
+    throw new Error("Bank Charges Account must differ from the bank/cash account");
+  return { ...details, bankChargesAccountId: chargesAccount ? Number(chargesAccount.id) : null, amount, mode, bankCashAccountId, transferToAccountId, counterAccountId, clientId, creditContactId, debitContactId };
 }
 export function addBankChargeLines(lines: any[], entry: any, accounts: any[]) {
   const charges = paymentMoney(String(entry.bankCharges ?? 0), "Bank Charges", true);
   if (!charges) return lines;
   if (entry.transactionTypeName === "Opening Balance") throw new Error("Bank Charges cannot be applied to an opening balance");
-  const chargeAccount = accounts.find((account) => account.accountCode === "5150" && account.isActive !== false);
-  if (!chargeAccount) throw new Error("The existing bank-charge COA account is not configured or active");
+  const chargeAccount = chosenAccount(accounts, entry.bankChargesAccountId, "Bank Charges Account", charges);
   const result = lines.map((line) => ({ ...line }));
   if (norm(entry.mode) === "credit") {
     if (charges > Number(entry.amount)) throw new Error("Bank Charges cannot exceed the receipt amount");
@@ -162,7 +177,7 @@ export function addBankChargeLines(lines: any[], entry: any, accounts: any[]) {
     // Outgoing charges are paid from the source account, in addition to the principal.
     result.push({ accountId: entry.bankCashAccountId, credit: charges });
   }
-  result.push({ accountId: chargeAccount.id, debit: charges });
+  result.push({ accountId: chargeAccount!.id, debit: charges });
   // Transaction fees are informational until a posting rule is established.
   // The shared poster updates each account from its starting balance, so combine
   // repeated accounts before posting the principal and its charge together.
@@ -180,8 +195,7 @@ export function buildBankChargeJournalLines(entry: any, accounts: any[]) {
   const charges = paymentMoney(String(entry.bankCharges ?? 0), "Bank Charges", true);
   if (!charges) return [];
   if (entry.transactionTypeName === "Opening Balance") throw new Error("Bank Charges cannot be applied to an opening balance");
-  const chargeAccount = accounts.find((account) => account.accountCode === "5150" && account.isActive !== false);
-  if (!chargeAccount) throw new Error("The existing bank-charge COA account is not configured or active");
+  const chargeAccount = chosenAccount(accounts, entry.bankChargesAccountId, "Bank Charges Account", charges)!;
   return [
     { accountId: chargeAccount.id, debit: charges, credit: 0 },
     { accountId: Number(entry.bankCashAccountId), debit: 0, credit: charges },
@@ -201,6 +215,7 @@ export function bankCashExportRow(row: any) {
     "Payment Method": row.paymentMethod || "",
     "Period": row.period || "",
     "Bank Charges": Number(row.bankCharges || 0),
+    "Bank Charges Account": row.bankChargesAccountDisplay || "",
     "Transaction Fees": Number(row.transactionFees || 0),
     "Group": row.groupName || "",
   };

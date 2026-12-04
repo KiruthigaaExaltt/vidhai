@@ -4,7 +4,7 @@ import path from "node:path";
 import { Router } from "express";
 import { db, eq, organizationDetailsTable } from "@workspace/db";
 import { effectivePermissions, getAuthUser } from "../lib/access";
-import { resolveUploadPath } from "../lib/uploadStorage";
+import { firstExistingPath, resolveUploadPath } from "../lib/uploadStorage";
 
 const router = Router();
 const DEFAULT_TERMS = [
@@ -81,11 +81,7 @@ async function storeAsset(
   const extension = match[1].toLowerCase().startsWith("jp")
     ? "jpg"
     : match[1].toLowerCase();
-  const directory = resolveUploadPath(
-    "company-profile",
-    String(organizationId),
-    assetFolders[folder],
-  );
+  const directory = resolveUploadPath("settings", "company-profile", assetFolders[folder]);
   await mkdir(directory, { recursive: true });
   const fileName = `${Date.now()}-${randomUUID()}.${extension}`;
   const fullPath = path.join(directory, fileName);
@@ -96,25 +92,29 @@ async function storeAsset(
   };
 }
 
-function storedPath(
+// settings/company-profile/<folder>/<file>; files saved before that layout
+// are still under company-profile/<organization>/<folder>.
+function assetPath(folder: AssetFolder, file: string, organizationId: number) {
+  const fileName = path.basename(file);
+  return firstExistingPath([
+    resolveUploadPath("settings", "company-profile", assetFolders[folder], fileName),
+    resolveUploadPath("company-profile", String(organizationId), assetFolders[folder], fileName),
+  ]);
+}
+
+async function storedPath(
   value: unknown,
   organizationId: number,
-): string | undefined {
+): Promise<string | undefined> {
   const match = String(value ?? "").match(
     /^\/api\/organization-settings\/files\/(logo|watermark|payment-qr)\/([^/]+)$/,
   );
   if (!match) return undefined;
-  const folder = match[1] as AssetFolder;
-  return resolveUploadPath(
-    "company-profile",
-    String(organizationId),
-    assetFolders[folder],
-    path.basename(match[2]),
-  );
+  return assetPath(match[1] as AssetFolder, match[2], organizationId);
 }
 
 async function removeStoredAsset(value: unknown, organizationId: number) {
-  const target = storedPath(value, organizationId);
+  const target = await storedPath(value, organizationId);
   if (!target) return;
   await unlink(target).catch((error: any) => {
     if (error?.code !== "ENOENT") throw error;
@@ -165,12 +165,11 @@ router.get("/files/:folder/:file", async (req: any, res: any): Promise<any> => {
     return res.status(404).json({ error: "Branding file not found" });
 
   const fileName = path.basename(String(req.params.file));
-  const target = resolveUploadPath(
-    "company-profile",
-    String(auth.organizationId),
-    assetFolders[folder],
-    fileName,
-  );
+  // Folders are shared by organizations: serve only this organization's file.
+  const organization = await findOrganization(auth.organizationId);
+  if (!organization || !JSON.stringify(organization).includes(`/${folder}/${fileName}`))
+    return res.status(404).json({ error: "Branding file not found" });
+  const target = await assetPath(folder, fileName, auth.organizationId);
   try {
     await access(target);
     return res.sendFile(target, { dotfiles: "deny" });

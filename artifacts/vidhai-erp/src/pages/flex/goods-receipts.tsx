@@ -3,6 +3,8 @@ import { FLEX_TEXT } from "./flexText";
 import { useFlexMasterData, useFlexPurchaseOrders } from "./flexData";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { DeleteButton, useDeleteDocument } from "@/components/DeleteDocumentDialog";
+import { useAuth } from "@/lib/auth";
 import { Shell } from "@/components/layout/Shell";
 import { FlexTabs } from "./FlexTabs";
 import { Card, CardContent } from "@/components/ui/card";
@@ -48,6 +50,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
+import { AttachmentActions, AttachmentField, type AttachmentUpload } from "@/components/AttachmentField";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 const unitLabel = (line: GRNLineItem) => line.customSpec || "units";
@@ -95,6 +98,8 @@ export interface GoodsReceiptItem {
   remainingQuantity: number;
   notes?: string;
   attachmentName?: string;
+  attachmentUrl?: string;
+  attachmentMimeType?: string;
 }
 
 function receiptPurchaseOrderKeys(receipt: GoodsReceiptItem): string[] {
@@ -146,6 +151,8 @@ async function fetchGoodsReceipts(skip: number, limit: number, search: string): 
     remainingQuantity: Number(g.remainingQuantity || 0),
     notes: g.notes || "",
     attachmentName: g.attachmentName || "",
+    attachmentUrl: g.attachmentUrl || "",
+    attachmentMimeType: g.attachmentMimeType || "",
   })) };
 }
 async function createGoodsReceipt(payload: any) {
@@ -164,6 +171,9 @@ async function createGoodsReceipt(payload: any) {
 
 export default function GoodsReceipts() {
   const queryClient = useQueryClient();
+  // Posted documents are deleted by reversal with approval.
+  const { can } = useAuth();
+  const { requestDelete, deleteDialog } = useDeleteDocument(() => void queryClient.invalidateQueries());
   const [search, setSearch] = useState("");
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
@@ -208,7 +218,7 @@ export default function GoodsReceipts() {
   );
   const [receivedBy, setReceivedBy] = useState("");
   const [notes, setNotes] = useState("");
-  const [attachmentName, setAttachmentName] = useState("");
+  const [attachment, setAttachment] = useState<AttachmentUpload>(undefined);
   const [externalItemType, setExternalItemType] = useState<
     "spawn" | "casing_soil" | "grow_bag" | null
   >(null);
@@ -327,7 +337,7 @@ export default function GoodsReceipts() {
     setVendorAddress("");
     setVendorPhone("");
     setNotes("");
-    setAttachmentName("");
+    setAttachment(undefined);
     setReceiptMode("manual");
   };
 
@@ -799,7 +809,7 @@ export default function GoodsReceipts() {
       receivedDate,
       inspectedByUserId: Number(receivedBy),
       notes,
-      attachmentName,
+      attachment,
       lineItems: receiptLines.map((line) => ({
         purchaseOrderId: line.purchaseOrderId,
         itemId: line.itemId,
@@ -1020,6 +1030,9 @@ export default function GoodsReceipts() {
                             >
                               Mark Complete
                             </Button>
+                          )}
+                          {receipt.status !== "Cancelled" && can("flex.goods_receipts.delete") && (
+                            <DeleteButton onClick={() => requestDelete("goods_receipt", receipt.id)} />
                           )}
                           <button
                             onClick={() => setViewReceipt(receipt)}
@@ -1529,59 +1542,7 @@ export default function GoodsReceipts() {
                   <Label className="text-xs font-semibold text-muted-foreground mb-1 block">
                     {FLEX_TEXT.attachGoodsDeliverySlipPhotoOptional}
                   </Label>
-                  <div
-                    onClick={() =>
-                      document.getElementById("grn-file-input")?.click()
-                    }
-                    className="border border-slate-200 rounded-xl p-3.5 bg-white flex items-center justify-between cursor-pointer hover:bg-slate-50 transition-colors"
-                  >
-                    <div className="flex items-center gap-3">
-                      <div className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400">
-                        <Paperclip className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <Label className="text-xs font-bold text-slate-800 cursor-pointer block">
-                          {FLEX_TEXT.clickToAttachFile}
-                        </Label>
-                        <span className="text-[10px] text-slate-400">
-                          {FLEX_TEXT.pdfJpgPngWebpMax250Kb}
-                        </span>
-                      </div>
-                    </div>
-                    {attachmentName ? (
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs text-primary font-semibold">
-                          {attachmentName}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setAttachmentName("");
-                          }}
-                          className="text-slate-400 hover:text-slate-600 font-bold text-xs"
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    ) : (
-                      <span className="px-3 py-1 bg-slate-100 text-slate-700 text-xs font-semibold rounded-md border border-slate-200">
-                        {FLEX_TEXT.chooseFile}
-                      </span>
-                    )}
-                    <Input
-                      type="file"
-                      id="grn-file-input"
-                      className="hidden"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) {
-                          setAttachmentName(file.name);
-                          toast.success(`${FLEX_TEXT.attached}${file.name}`);
-                        }
-                      }}
-                    />
-                  </div>
+                  <AttachmentField inputId="grn-file-input" upload={attachment} onChange={setAttachment} />
                 </div>
               </div>
 
@@ -1836,12 +1797,14 @@ export default function GoodsReceipts() {
                     </p>
                   </div>
                 )}
-                {viewReceipt.attachmentName && (
+                {(viewReceipt.attachmentName || viewReceipt.attachmentUrl) && (
                   <div>
                     <div className="text-xs font-semibold text-muted-foreground">
                       Supporting Document
                     </div>
-                    <div className="mt-1">{viewReceipt.attachmentName}</div>
+                    <div className="mt-1">
+                      <AttachmentActions attachment={{ name: viewReceipt.attachmentName, url: viewReceipt.attachmentUrl, mimeType: viewReceipt.attachmentMimeType }} />
+                    </div>
                   </div>
                 )}
               </div>
@@ -1858,6 +1821,7 @@ export default function GoodsReceipts() {
           </DialogContent>
         </Dialog>
       </div>
+      {deleteDialog}
     </Shell>
   );
 }

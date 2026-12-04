@@ -1,7 +1,8 @@
 import { receiptAccounts } from "../lib/receivableAccounts";
-import { paymentDetails } from "../lib/accountPayments";
+import { chosenAccount, paymentDetails } from "../lib/accountPayments";
 import { Router } from "express";
 import { db } from "@workspace/db";
+import { contactRole } from "../lib/contactRoles";
 import {
   salesOrdersTable,
   locationsTable,
@@ -39,9 +40,6 @@ import {
 } from "../lib/vaultSales";
 import { publishNotification } from "../lib/notificationService";
 import {
-  cancelInvoiceAccounting,
-  deletePaymentAccounting,
-  deleteReceivableAdjustment,
   recalculateInvoiceAccounting,
   triggerInvoiceApproved,
   triggerPaymentReceived,
@@ -60,7 +58,7 @@ router.get("/clients", requireAuth, async (_req, res) => {
   const clients = await db
     .select()
     .from(contactsTable)
-    .where(eq(contactsTable.type, "client"))
+    .where(contactRole("client"))
     .orderBy(contactsTable.name);
   return res.json(clients);
 });
@@ -2839,32 +2837,10 @@ router.delete("/invoices/:id", requireAuth, async (req, res) => {
   return res.status(204).send();
 });
 
-router.post("/invoices/:id/cancel", requireAuth, async (req, res) => {
-  try {
-    const id = Number(req.params.id);
-    const [invoice] = await db
-      .select()
-      .from(salesInvoicesTable)
-      .where(eq(salesInvoicesTable.id, id))
-      .limit(1);
-    if (!invoice) return res.status(404).json({ error: "Invoice not found" });
-    if (invoice.status === "Cancelled")
-      return res.json(serializeProforma(invoice));
-    if (!["Approved", "Paid"].includes(invoice.status))
-      return res
-        .status(409)
-        .json({ error: "Only approved or paid invoices can be cancelled" });
-    const context = await accountingContext(req);
-    await cancelInvoiceAccounting(id, context.organizationId);
-    const [cancelled] = await db
-      .select()
-      .from(salesInvoicesTable)
-      .where(eq(salesInvoicesTable.id, id))
-      .limit(1);
-    return res.json(serializeProforma(cancelled));
-  } catch (error: any) {
-    return res.status(500).json({ error: error.message });
-  }
+router.post("/invoices/:id/cancel", requireAuth, async (_req, res) => {
+  // Cancelling a posted invoice is now "Delete" with approval
+  // (/deletion-requests), which reverses its journal instead of erasing it.
+  return res.status(409).json({ error: "Posted documents are deleted by reversal, which needs Delete Approve. Use the Delete button on the document." });
 });
 
 router.get("/payments", requireAuth, async (req, res) => {
@@ -2952,6 +2928,14 @@ router.post("/payments", requireAuth, async (req, res) => {
       return res.status(400).json({
         error: "Payment amount cannot exceed the invoice balance due",
       });
+    // TDS and bank charges post to the accounts the user chose (no defaults).
+    let tdsAccount: any, chargesAccount: any;
+    try {
+      tdsAccount = chosenAccount(settlementAccounts, req.body?.tdsAccountId, "TDS Account", tdsAmount);
+      chargesAccount = chosenAccount(settlementAccounts, req.body?.chargesAccountId ?? req.body?.bankChargesAccountId, "Bank Charges Account", bankCharges);
+    } catch (error: any) {
+      return res.status(400).json({ error: error.message });
+    }
     const paymentDate = String(
       req.body.paymentDate || new Date().toISOString().slice(0, 10),
     );
@@ -2999,6 +2983,8 @@ router.post("/payments", requireAuth, async (req, res) => {
         bankCharges: String(bankCharges),
         netReceived: String(amount - tdsAmount - bankCharges),
         settlementAccountId,
+        tdsAccountId: tdsAccount?.id ?? null,
+        chargesAccountId: chargesAccount?.id ?? null,
         paymentMethod: req.body.paymentMethod || "Bank Transfer",
         reference,
         notes: req.body.notes || "",
@@ -3046,18 +3032,8 @@ router.post("/payments", requireAuth, async (req, res) => {
   }
 });
 
-router.delete("/payments/:id", requireAuth, async (req, res) => {
-  try {
-    const context = await accountingContext(req);
-    const deleted = await deletePaymentAccounting(
-      Number(req.params.id),
-      context.organizationId,
-    );
-    if (!deleted) return res.status(404).json({ error: "Payment not found" });
-    return res.status(204).send();
-  } catch (error: any) {
-    return res.status(500).json({ error: error.message });
-  }
+router.delete("/payments/:id", requireAuth, async (_req, res) => {
+  return res.status(409).json({ error: "Posted documents are deleted by reversal, which needs Delete Approve. Use the Delete button on the document." });
 });
 
 router.get("/receivable-adjustments", requireAuth, async (req, res) => {
@@ -3158,19 +3134,8 @@ router.post("/receivable-adjustments", requireAuth, async (req, res) => {
   }
 });
 
-router.delete("/receivable-adjustments/:id", requireAuth, async (req, res) => {
-  try {
-    const context = await accountingContext(req);
-    const deleted = await deleteReceivableAdjustment(
-      Number(req.params.id),
-      context.organizationId,
-    );
-    if (!deleted)
-      return res.status(404).json({ error: "Receivable adjustment not found" });
-    return res.status(204).send();
-  } catch (error: any) {
-    return res.status(500).json({ error: error.message });
-  }
+router.delete("/receivable-adjustments/:id", requireAuth, async (_req, res) => {
+  return res.status(409).json({ error: "Posted documents are deleted by reversal, which needs Delete Approve. Use the Delete button on the document." });
 });
 
 function salesReturnData(payload: any) {

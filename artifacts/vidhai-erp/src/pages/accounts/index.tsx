@@ -15,6 +15,8 @@ import {
 } from "react";
 import { Shell } from "@/components/layout/Shell";
 import { useAuth } from "@/lib/auth";
+import { DeleteButton, useDeleteDocument } from "@/components/DeleteDocumentDialog";
+import { deleteTargetForJournal, deleteTargetForPayment } from "@/lib/deleteTargets";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -86,8 +88,15 @@ import { FinancialStatements } from "./FinancialStatements";
 import { FinanceDashboard } from "./FinanceDashboard";
 import { OpeningBalanceDialog, type OpeningBalanceParty } from "./OpeningBalanceDialog";
 import { LedgerPaymentDialog, type LedgerPaymentParty } from "./LedgerPaymentDialog";
+import { AccountHistoryPanel } from "./AccountHistoryPanel";
+import { BulkPartyPicker } from "./BulkPartyPicker";
+import { BulkPaymentsList } from "./BulkPaymentsList";
 import { parseBankCashSheet } from "./bankCashImport";
 import { GroupsTab } from "./GroupsTab";
+import { TallyExport } from "./TallyExport";
+import { PartyLedgerTab } from "./PartyLedgerTab";
+import { appQueryClient } from "@/lib/queryClient";
+import { ChargeAccountSelect, chargeAccountError } from "./ChargeAccountSelect";
 const base = import.meta.env.BASE_URL?.replace(/\/$/, "") ?? "",
   api = (p: string, o?: RequestInit) =>
     fetch(`${base}/api/accounts${p}`, {
@@ -100,6 +109,9 @@ const base = import.meta.env.BASE_URL?.replace(/\/$/, "") ?? "",
         throw Error(
           (await r.json().catch(() => ({}))).error || "Request failed",
         );
+      // A write changes balances everywhere: cached lists must be refetched.
+      if ((o?.method || "GET").toUpperCase() !== "GET")
+        void appQueryClient.invalidateQueries({ queryKey: ["accounts"], refetchType: "none" });
       return r.status === 204 ? null : r.json();
     }),
   salesApi = (p: string, o?: RequestInit) =>
@@ -134,6 +146,8 @@ const numberValue = (value: any) => {
   );
   return Number.isFinite(parsed) ? parsed : 0;
 };
+// Balances are stored debit positive (credit negative); shown as amount + Dr/Cr.
+const drCrLabel = (value: any) => (numberValue(value) < 0 ? "Cr" : numberValue(value) > 0 ? "Dr" : "");
 const inr = (v: any) =>
   new Intl.NumberFormat("en-IN", {
     style: "currency",
@@ -158,13 +172,18 @@ const emptyPartyEntry = (kind: ManualPartyEntryKind, date: string) => ({
   toAccountId: "",
   notes: "",
 });
-const emptyBankForm = () => ({ mode: "Credit", transactionTypeId: "", transactionTypeName: "", bankCashAccountId: "", transferToAccountId: "", counterAccountId: "", creditContactId: "", debitContactId: "", amount: "", transactionDate: new Date().toISOString().slice(0, 10), reference: "", remarks: "", clientId: "", paymentMethod: "Bank Transfer", period: "", bankCharges: "", transactionFees: "", groupId: "" });
+const emptyBankForm = () => ({ mode: "Credit", transactionTypeId: "", transactionTypeName: "", bankCashAccountId: "", transferToAccountId: "", counterAccountId: "", creditContactId: "", debitContactId: "", amount: "", transactionDate: new Date().toISOString().slice(0, 10), reference: "", remarks: "", clientId: "", paymentMethod: "Bank Transfer", period: "", bankCharges: "", bankChargesAccountId: "", transactionFees: "", groupId: "" });
 
+// Lists paged on the server: journals, payables, receivables, bank & cash,
+// customer ledger, vendor ledger.
+type ListKey = "j" | "ap" | "ar" | "bc" | "cu" | "v";
+// Cached list data younger than this is shown without asking the server again.
+const FRESH_MS = 15_000;
 interface AccountsTableContextValue {
-  listPaging: Record<"j" | "ap" | "ar", { page: number; size: number }>;
-  listMeta: Record<"j" | "ap" | "ar", { totalCount: number; totalPages: number }>;
+  listPaging: Record<ListKey, { page: number; size: number }>;
+  listMeta: Record<ListKey, { totalCount: number; totalPages: number }>;
   setListPaging: React.Dispatch<
-    React.SetStateAction<Record<"j" | "ap" | "ar", { page: number; size: number }>>
+    React.SetStateAction<Record<ListKey, { page: number; size: number }>>
   >;
   loading: boolean;
 }
@@ -200,7 +219,7 @@ const Table = ({
   rows: any[];
   cols: [string, string, ((v: any, row: any) => React.ReactNode)?][];
   showFooter?: boolean;
-  serverKey?: "j" | "ap" | "ar";
+  serverKey?: ListKey;
   tableId?: string;
   loading?: boolean;
 }) => {
@@ -375,6 +394,24 @@ const Table = ({
   );
 };
 
+// Pager for the server-paged lists that are not tables (the ledgers).
+const LedgerPager = ({ listKey }: { listKey: ListKey }) => {
+  const context = useContext(AccountsTableContext);
+  if (!context) return null;
+  return (
+    <DataPagination
+      currentPage={context.listPaging[listKey].page}
+      pageSize={context.listPaging[listKey].size}
+      totalCount={context.listMeta[listKey].totalCount}
+      totalPages={context.listMeta[listKey].totalPages}
+      pageSizeOptions={[10, 25, 50, 100]}
+      onPageChange={(page) => context.setListPaging((current) => ({ ...current, [listKey]: { ...current[listKey], page } }))}
+      onPageSizeChange={(size) => context.setListPaging((current) => ({ ...current, [listKey]: { page: 1, size } }))}
+      loading={context.loading}
+    />
+  );
+};
+
 export default function Accounts() {
   const { can } = useAuth();
   const { toast } = useToast();
@@ -390,8 +427,11 @@ export default function Accounts() {
     [masters, setMasters] = useState<any>({ transactionTypes: [], sourceRegistry: {} }),
     [bankCash, setBankCash] = useState<any[]>([]),
     [bankDecision, setBankDecision] = useState<{ row: any; remarks: string } | null>(null),
-    [activeTab, setActiveTab] = useState("dashboard"),
+    // The open tab is kept for the browser session, so leaving Accounts and
+    // coming back returns to it.
+    [activeTab, setActiveTabState] = useState(() => sessionStorage.getItem("accounts.activeTab") || "dashboard"),
     [search, setSearch] = useState(""),
+    [debouncedSearch, setDebouncedSearch] = useState(""),
     [fromDate, setFromDate] = useState(""),
     [toDate, setToDate] = useState(""),
     [apStatusFilter, setApStatusFilter] = useState("All"),
@@ -436,19 +476,44 @@ export default function Accounts() {
   const [apSubTab, setApSubTab] = useState("bills");
   const [arSubTab, setArSubTab] = useState("invoices");
   const [listPaging, setListPaging] = useState<
-    Record<"j" | "ap" | "ar", { page: number; size: number }>
+    Record<ListKey, { page: number; size: number }>
   >({
     j: { page: 1, size: 10 },
     ap: { page: 1, size: 10 },
     ar: { page: 1, size: 10 },
+    bc: { page: 1, size: 10 },
+    cu: { page: 1, size: 25 },
+    v: { page: 1, size: 25 },
   });
   const [listMeta, setListMeta] = useState<
-    Record<"j" | "ap" | "ar", { totalCount: number; totalPages: number }>
+    Record<ListKey, { totalCount: number; totalPages: number }>
   >({
     j: { totalCount: 0, totalPages: 0 },
     ap: { totalCount: 0, totalPages: 0 },
     ar: { totalCount: 0, totalPages: 0 },
+    bc: { totalCount: 0, totalPages: 0 },
+    cu: { totalCount: 0, totalPages: 0 },
+    v: { totalCount: 0, totalPages: 0 },
   });
+  const setActiveTab = (tab: string) => {
+    sessionStorage.setItem("accounts.activeTab", tab);
+    setActiveTabState(tab);
+  };
+  // Back to page 1 of every list when a filter changes.
+  const resetListPages = () =>
+    setListPaging((current) =>
+      (Object.keys(current) as ListKey[]).every((key) => current[key].page === 1)
+        ? current
+        : (Object.fromEntries((Object.keys(current) as ListKey[]).map((key) => [key, { ...current[key], page: 1 }])) as typeof current),
+    );
+  // Search reaches the server once typing pauses, not on every key.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      resetListPages();
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [search]);
   const [apPayment, setApPayment] = useState({
     paymentDate: new Date().toISOString().slice(0, 10),
     paymentMode: "Bank Transfer",
@@ -461,7 +526,9 @@ export default function Accounts() {
     paymentDate: new Date().toISOString().slice(0, 10),
     paymentMethod: "Bank Transfer",
     bankCharges: "0",
+    chargesAccountId: "",
     tdsAmount: "0",
+    tdsAccountId: "",
     reference: "",
     notes: "",
     settlementAccountId: "",
@@ -474,7 +541,9 @@ export default function Accounts() {
     paymentDate: new Date().toISOString().slice(0, 10),
     paymentMethod: "Bank Transfer",
     bankCharges: "0",
+    chargesAccountId: "",
     tdsAmount: "0",
+    tdsAccountId: "",
     reference: "",
     notes: "",
     settlementAccountId: "",
@@ -501,7 +570,10 @@ export default function Accounts() {
   } | null>(null);
   const [activeHistoryIdx, setActiveHistoryIdx] = useState(0);
   const [openingParty, setOpeningParty] = useState<OpeningBalanceParty | null>(null);
-  const [ledgerPaymentParty, setLedgerPaymentParty] = useState<LedgerPaymentParty | null>(null);
+  const [coaBulkKind, setCoaBulkKind] = useState<"customer" | "vendor" | null>(null);
+  const [ledgerPaymentParty, setLedgerPaymentParty] = useState<
+    (LedgerPaymentParty & { preselectIds?: number[]; preselectAll?: boolean; source?: "ledger" | "payables" | "receivables" | "coa" }) | null
+  >(null);
   const [copiedRef, setCopiedRef] = useState(false);
   const accountTabGroups = [
     {
@@ -522,8 +594,9 @@ export default function Accounts() {
         ["bankcash", "Bank & Cash", "accounts.bank_cash.view", Wallet] as const,
         ["ar", "Receivables", "accounts.accounts_receivable.view", ArrowDownLeft] as const,
         ["ap", "Payables", "accounts.accounts_payable.view", ArrowUpRight] as const,
-        ["customers", "Customer Ledger", "accounts.customer_ledger.view", Users] as const,
-        ["vendors", "Vendor Ledger", "accounts.vendor_ledger.view", Building2] as const,
+        // The Party Ledger replaces the Customer and Vendor Ledger tabs (hidden
+        // for one release before their code is removed).
+        ["party", "Party Ledger", "accounts.party_ledger.view", Users] as const,
       ],
     },
     {
@@ -548,10 +621,16 @@ export default function Accounts() {
       ],
     },
   ];
+  // Until roles get accounts.party_ledger (scripts: party-ledger:grant),
+  // viewing both old ledgers also opens the Party Ledger.
+  const canPartyLedger = (action: "view" | "update" | "export") =>
+    can(`accounts.party_ledger.${action}`) ||
+    (can(`accounts.customer_ledger.${action === "export" ? "view" : action}`) && can(`accounts.vendor_ledger.${action === "export" ? "view" : action}`));
+  const canTab = (permission: string) => (permission === "accounts.party_ledger.view" ? canPartyLedger("view") : can(permission));
   const visibleAccountGroups = accountTabGroups
     .map((section) => ({
       ...section,
-      tabs: section.tabs.filter(([, , permission]) => can(permission)),
+      tabs: section.tabs.filter(([, , permission]) => canTab(permission)),
     }))
     .filter((section) => section.tabs.length);
   const visibleAccountTabs = visibleAccountGroups.flatMap((section) => section.tabs);
@@ -574,7 +653,9 @@ export default function Accounts() {
       amount: "",
       memo: "",
       ...seed,
-      openingBalance: seed.openingBalance ?? seed.currentBalance ?? "",
+      // The form takes a positive amount and a Dr/Cr side.
+      openingBalance: seed.openingBalance !== undefined || seed.currentBalance !== undefined ? Math.abs(numberValue(seed.openingBalance ?? seed.currentBalance)) : "",
+      openingBalanceSide: numberValue(seed.openingBalance ?? seed.currentBalance) < 0 ? "Cr" : seed.id ? "Dr" : ["Liability", "Equity", "Revenue"].includes(String(seed.accountType)) ? "Cr" : "Dr",
     });
   };
   const setManualField = (key: string, value: any) =>
@@ -706,7 +787,8 @@ export default function Accounts() {
             accountName: manual.accountName?.trim(),
             accountType: manual.accountType,
             description: manual.description || "",
-            openingBalance: numberValue(manual.openingBalance ?? manual.currentBalance),
+            openingBalance: Math.abs(numberValue(manual.openingBalance ?? manual.currentBalance)),
+            openingBalanceSide: manual.openingBalanceSide === "Cr" ? "Cr" : "Dr",
             isActive: manual.isActive !== false,
           }),
         });
@@ -778,7 +860,7 @@ export default function Accounts() {
     const params = new URLSearchParams();
     if (fromDate) params.set("dateFrom", fromDate);
     if (toDate) params.set("dateTo", toDate);
-    if (search.trim()) params.set("search", search.trim());
+    if (debouncedSearch) params.set("search", debouncedSearch);
     const query = params.toString();
     return query ? `&${query}` : "";
   };
@@ -787,13 +869,62 @@ export default function Accounts() {
     if (!query) return path;
     return `${path}${path.includes("?") ? query : `?${query.slice(1)}`}`;
   };
-  const load = async () => {
-    setLoading(true);
+  // Posted documents are deleted by reversal with approval (Delete Approve).
+  const [deletionRefresh, setDeletionRefresh] = useState(0);
+  // Bumped after an opening balance or ledger payment so the Party Ledger reloads.
+  const [partyRefresh, setPartyRefresh] = useState(0);
+  const { requestDelete, deleteDialog } = useDeleteDocument(() => {
+    setDeletionRefresh((value) => value + 1);
+    setHistoryModal(null);
+    setActiveHistoryIdx(0);
+    void load();
+  });
+  // Each tab loads only its own list; the option lists (accounts, parties,
+  // groups) feed forms on every tab. Results are cached in the app query
+  // client: switching tabs, or leaving Accounts and coming back, shows the
+  // cached data at once and refreshes it in the background when older than
+  // FRESH_MS. A write (any non-GET through api) marks the cache stale.
+  const latestPath = useRef<Record<string, string>>({});
+  const loadSeq = useRef(0);
+  const pageQuery = (key: ListKey) => `page=${listPaging[key].page}&pageSize=${listPaging[key].size}`;
+  const applyLoaded = (k: string, v: any) => {
+    if (k === "s") setSummary(v);
+    if (k === "c") setCoa(v as any[]);
+    if (k === "paymentCoa") setCoa(v as any[]);
+    if (k === "bankOptions") {
+      const options = v as any;
+      if (options.accounts.length) setCoa(options.accounts);
+      setCrmClients(options.clients);
+      setBankGroups(options.groups || []);
+    }
+    if (k === "clients") setCrmClients(v as any[]);
+    if (k === "vendorsOpt") setCrmVendors(v as any[]);
+    if (k === "j" || k === "ap" || k === "ar" || k === "bc" || k === "cu" || k === "v") {
+      const response = v as any;
+      const items = response.items || [];
+      if (k === "j") setJournals(items);
+      if (k === "ap") setAp(items);
+      if (k === "ar") setAr(items);
+      if (k === "bc") setBankCash(items);
+      if (k === "cu") setCustomers(items);
+      if (k === "v") setVendors(items);
+      setListMeta((current) => ({
+        ...current,
+        [k]: {
+          totalCount: Number(response.totalCount ?? response.total ?? 0),
+          totalPages: Number(response.totalPages ?? 0),
+        },
+      }));
+    }
+  };
+  const load = async ({ force = true }: { force?: boolean } = {}) => {
+    const seq = ++loadSeq.current;
     setError("");
     const fullCoa = can("accounts.chart_of_accounts.view");
     const bankOptions = can("accounts.bank_cash.view") && !fullCoa;
+    const tab = activeTab;
     const calls = [
-      ...(can("accounts.finance_dashboard.view")
+      ...(tab === "dashboard" && can("accounts.finance_dashboard.view")
         ? [["s", "/dashboard-summary"]]
         : []),
       ...(fullCoa || (!bankOptions && can("accounts.journal_entries.view") && !can("accounts.accounts_receivable.edit") && !can("accounts.accounts_payable.edit"))
@@ -804,97 +935,74 @@ export default function Accounts() {
           can("accounts.accounts_payable.edit"))
         ? [["paymentCoa", `/payment-accounts?context=${can("accounts.accounts_receivable.edit") ? "ar" : "ap"}`]]
         : []),
-      // DISABLED: Masters module is not required for this phase
-      // ...(can("accounts.masters.view") ? [["m", "/masters"]] : []),
       ...(can("accounts.accounts_receivable.view") && !bankOptions ? [["clients", "/party-options?type=client&context=ar"]] : []),
       ...(can("accounts.bank_cash.view")
         ? [["bankOptions", `/bank-cash-transactions/options${fullCoa ? "?clientsOnly=1" : ""}`]] : []),
       ...(can("accounts.accounts_payable.view") ? [["vendorsOpt", "/party-options?type=vendor&context=ap"]] : []),
-      ...(can("accounts.bank_cash.view") ? [["bc", withListingDates("/bank-cash-transactions")]] : []),
-      ...(can("accounts.journal_entries.view")
-        ? [
-          [
-            "j",
-            withListingDates(`/journal-entries?skip=${(listPaging.j.page - 1) * listPaging.j.size}&limit=${listPaging.j.size}`),
-          ],
-        ]
+      ...(tab === "bankcash" && can("accounts.bank_cash.view")
+        ? [["bc", withListingDates(`/bank-cash-transactions?excludeOpening=true&${pageQuery("bc")}`)]]
         : []),
-      ...(can("accounts.accounts_payable.view")
-        ? [
-          [
-            "ap",
-            withListingDates(`/ap?skip=${(listPaging.ap.page - 1) * listPaging.ap.size}&limit=${listPaging.ap.size}`),
-          ],
-        ]
+      ...(tab === "journals" && can("accounts.journal_entries.view")
+        ? [["j", withListingDates(`/journal-entries?skip=${(listPaging.j.page - 1) * listPaging.j.size}&limit=${listPaging.j.size}`)]]
         : []),
-      ...(can("accounts.accounts_receivable.view")
-        ? [
-          [
-            "ar",
-            withListingDates(`/ar?skip=${(listPaging.ar.page - 1) * listPaging.ar.size}&limit=${listPaging.ar.size}`),
-          ],
-        ]
+      ...(tab === "ap" && can("accounts.accounts_payable.view")
+        ? [["ap", withListingDates(`/ap?skip=${(listPaging.ap.page - 1) * listPaging.ap.size}&limit=${listPaging.ap.size}`)]]
         : []),
-      ...(can("accounts.customer_ledger.view")
-        ? [["cu", withListingDates("/customer-ledger")]]
+      ...(tab === "ar" && can("accounts.accounts_receivable.view")
+        ? [["ar", withListingDates(`/ar?skip=${(listPaging.ar.page - 1) * listPaging.ar.size}&limit=${listPaging.ar.size}`)]]
         : []),
-      ...(can("accounts.vendor_ledger.view") ? [["v", withListingDates("/vendor-ledger")]] : []),
+      ...(tab === "customers" && can("accounts.customer_ledger.view")
+        ? [["cu", withListingDates(`/customer-ledger?${pageQuery("cu")}`)]]
+        : []),
+      ...(tab === "vendors" && can("accounts.vendor_ledger.view")
+        ? [["v", withListingDates(`/vendor-ledger?${pageQuery("v")}`)]]
+        : []),
     ] as string[][];
-    const out = await Promise.all(
-      calls.map(async ([k, p]) => [
-        k,
-        await api(p).catch((e) => ({ __error: e.message })),
-      ]),
-    );
-    for (const [k, v] of out) {
-      if ((v as any).__error) {
-        setError((v as any).__error);
-        continue;
-      }
-      if (k === "s") setSummary(v);
-      if (k === "c") setCoa(v as any[]);
-      if (k === "paymentCoa") setCoa(v as any[]);
-      if (k === "bankOptions") {
-        const options = v as any;
-        if (options.accounts.length) setCoa(options.accounts);
-        setCrmClients(options.clients);
-        setBankGroups(options.groups || []);
-      }
-      // DISABLED: Masters module is not required for this phase
-      // if (k === "m") setMasters(v);
-      if (k === "bc") setBankCash(v as any[]);
-      if (k === "clients") setCrmClients(v as any[]);
-      if (k === "vendorsOpt") setCrmVendors(v as any[]);
-      if (k === "j" || k === "ap" || k === "ar") {
-        const response = v as any;
-        if (k === "j") setJournals(response.items || []);
-        if (k === "ap") setAp(response.items || []);
-        if (k === "ar") setAr(response.items || []);
-        setListMeta((current) => ({
-          ...current,
-          [k]: {
-            totalCount: Number(response.totalCount ?? response.total ?? 0),
-            totalPages: Number(response.totalPages ?? 0),
-          },
-        }));
-      }
-      if (k === "cu") setCustomers(v as any[]);
-      if (k === "v") setVendors(v as any[]);
+    // Show what is cached straight away; spin only for data never loaded.
+    let missing = false;
+    for (const [k, p] of calls) {
+      latestPath.current[k] = p;
+      const cached = appQueryClient.getQueryData(["accounts", p]);
+      if (cached !== undefined) applyLoaded(k, cached);
+      else missing = true;
     }
-    setLoading(false);
+    if (missing) setLoading(true);
+    await Promise.all(
+      calls.map(async ([k, p]) => {
+        const state = appQueryClient.getQueryState(["accounts", p]);
+        const fresh = state?.data !== undefined && !state.isInvalidated && Date.now() - state.dataUpdatedAt < FRESH_MS;
+        if (!force && fresh) return;
+        try {
+          const v = await api(p);
+          appQueryClient.setQueryData(["accounts", p], v);
+          // A newer request for this list (other page / filter) wins.
+          if (latestPath.current[k] === p) applyLoaded(k, v);
+        } catch (e: any) {
+          if (latestPath.current[k] === p) setError(e.message);
+        }
+      }),
+    );
+    if (seq === loadSeq.current) setLoading(false);
   };
   useEffect(() => {
-    void load();
+    void load({ force: false });
   }, [
+    activeTab,
     listPaging.j.page,
     listPaging.j.size,
     listPaging.ap.page,
     listPaging.ap.size,
     listPaging.ar.page,
     listPaging.ar.size,
+    listPaging.bc.page,
+    listPaging.bc.size,
+    listPaging.cu.page,
+    listPaging.cu.size,
+    listPaging.v.page,
+    listPaging.v.size,
     fromDate,
     toDate,
-    search,
+    debouncedSearch,
   ]);
   useEffect(() => {
     if (
@@ -945,28 +1053,16 @@ export default function Accounts() {
 
   const setListingFromDate = (value: string) => {
     setFromDate(value);
-    setListPaging((current) => ({
-      j: { ...current.j, page: 1 },
-      ap: { ...current.ap, page: 1 },
-      ar: { ...current.ar, page: 1 },
-    }));
+    resetListPages();
   };
   const setListingToDate = (value: string) => {
     setToDate(value);
-    setListPaging((current) => ({
-      j: { ...current.j, page: 1 },
-      ap: { ...current.ap, page: 1 },
-      ar: { ...current.ar, page: 1 },
-    }));
+    resetListPages();
   };
   const clearListingDates = () => {
     setFromDate("");
     setToDate("");
-    setListPaging((current) => ({
-      j: { ...current.j, page: 1 },
-      ap: { ...current.ap, page: 1 },
-      ar: { ...current.ar, page: 1 },
-    }));
+    resetListPages();
   };
   const match = (x: any) => JSON.stringify(x).toLowerCase().includes(search.toLowerCase()),
     f = (xs: any[]) => xs.filter(match);
@@ -984,6 +1080,74 @@ export default function Accounts() {
       numberValue(row?.paidAmount) -
       numberValue(row?.adjustedAmount),
     );
+  // Bulk selection in Pending Bills / Pending Invoices: one party at a time,
+  // paid together as a single bulk transaction.
+  const [bulkSelection, setBulkSelection] = useState<{
+    kind: "customer" | "vendor";
+    partyId: number;
+    partyName: string;
+    ids: number[];
+  } | null>(null);
+  const bulkEligible = (row: any, kind: "customer" | "vendor") =>
+    row.approvalStatus === "Approved" &&
+    Boolean(kind === "vendor" ? row.vendorId : row.clientId) &&
+    (kind === "vendor" ? payableOutstanding(row) : outstanding(row)) > 0.009;
+  const toggleBulkRow = (row: any, kind: "customer" | "vendor", checked: boolean) => {
+    const partyId = Number(kind === "vendor" ? row.vendorId : row.clientId);
+    const partyName = String((kind === "vendor" ? row.vendorDisplay || row.vendorName : row.customerDisplay || row.clientName) || "");
+    setBulkSelection((current) => {
+      if (!checked) {
+        if (!current) return null;
+        const ids = current.ids.filter((id) => id !== Number(row.id));
+        return ids.length ? { ...current, ids } : null;
+      }
+      if (current && (current.kind !== kind || current.partyId !== partyId)) {
+        toast({
+          title: `One ${kind === "vendor" ? "vendor" : "customer"} at a time`,
+          description: `${current.partyName} is already selected. Pay those first or clear the selection.`,
+          variant: "destructive",
+        });
+        return current;
+      }
+      return { kind, partyId, partyName, ids: [...new Set([...(current?.ids || []), Number(row.id)])] };
+    });
+  };
+  const bulkSelectColumn = (kind: "customer" | "vendor"): [string, string, (value: any, row: any) => React.ReactNode] => [
+    "Select",
+    "select",
+    (_value: any, row: any) =>
+      bulkEligible(row, kind) ? (
+        <input
+          type="checkbox"
+          className="h-4 w-4 accent-primary"
+          aria-label={`Select ${row.billNumber || row.invoiceNumber} for bulk ${kind === "vendor" ? "payment" : "receipt"}`}
+          checked={Boolean(bulkSelection?.kind === kind && bulkSelection.ids.includes(Number(row.id)))}
+          onChange={(event) => toggleBulkRow(row, kind, event.target.checked)}
+        />
+      ) : null,
+  ];
+  const openBulkSelection = (kind: "customer" | "vendor") => {
+    if (!bulkSelection || bulkSelection.kind !== kind) return;
+    setLedgerPaymentParty({
+      kind,
+      id: bulkSelection.partyId,
+      name: bulkSelection.partyName,
+      settled: 0,
+      closing: 0,
+      preselectIds: bulkSelection.ids,
+      source: kind === "vendor" ? "payables" : "receivables",
+    });
+  };
+  const bulkPayButton = (kind: "customer" | "vendor") =>
+    bulkSelection?.kind === kind ? (
+      <>
+        <Button variant="outline" onClick={() => setBulkSelection(null)}>Clear selection</Button>
+        <Button onClick={() => openBulkSelection(kind)}>
+          <CreditCard className="mr-1.5 h-4 w-4" />
+          {kind === "vendor" ? "Pay" : "Receive"} selected ({bulkSelection.ids.length}) – {bulkSelection.partyName}
+        </Button>
+      </>
+    ) : null;
   const saveSettlement = async () => {
     if (!settlement) return;
     const amount = numberValue(settlementAmount);
@@ -1084,7 +1248,8 @@ export default function Accounts() {
   const openApPayment = (row: any) => {
     setPaymentAp(row);
     setPaymentApAmount(String(payableOutstanding(row)));
-    const defaultFrom = String(coa.find((a) => a.accountCode !== "2100" && a.isActive !== false)?.id || "");
+    // No preselected bank/cash account: the user chooses it.
+    const defaultFrom = "";
     const payableAccount = coa.find((a) => a.accountCode === "2100" && a.isActive !== false);
     setApPaymentForm({
       paymentDate: new Date().toISOString().slice(0, 10),
@@ -1098,7 +1263,9 @@ export default function Accounts() {
       period: "",
       transactionFees: "",
       bankCharges: "0",
+      chargesAccountId: "",
       tdsAmount: "0",
+      tdsAccountId: "",
     });
     setError("");
   };
@@ -1108,6 +1275,8 @@ export default function Accounts() {
       setError("Payment Date, From Account and To Account are required");
       return;
     }
+    const apAccountError = chargeAccountError("TDS Account", numberValue(apPaymentForm.tdsAmount), apPaymentForm.tdsAccountId) || chargeAccountError("Bank Charges Account", numberValue(apPaymentForm.bankCharges), apPaymentForm.chargesAccountId);
+    if (apAccountError) { setError(apAccountError); return; }
     const amount = numberValue(paymentApAmount);
     if (!(amount > 0) || amount > payableOutstanding(paymentAp) + 0.009) {
       setError("Enter a payment amount greater than zero and not more than the balance.");
@@ -1135,6 +1304,8 @@ export default function Accounts() {
             notes: apPaymentForm.notes,
             bankCharges: numberValue(apPaymentForm.bankCharges),
             tdsAmount: numberValue(apPaymentForm.tdsAmount),
+            chargesAccountId: Number(apPaymentForm.chargesAccountId) || null,
+            tdsAccountId: Number(apPaymentForm.tdsAccountId) || null,
           }),
         });
       } else {
@@ -1154,6 +1325,8 @@ export default function Accounts() {
             transactionFees: apPaymentForm.transactionFees,
             bankCharges: apPaymentForm.bankCharges,
             tdsAmount: numberValue(apPaymentForm.tdsAmount),
+            chargesAccountId: Number(apPaymentForm.chargesAccountId) || null,
+            tdsAccountId: Number(apPaymentForm.tdsAccountId) || null,
           }),
         });
       }
@@ -1169,7 +1342,7 @@ export default function Accounts() {
   const openPayment = (row: any) => {
     setPaymentAr(row);
     setPaymentAmount(String(outstanding(row)));
-    setArPayment((value) => ({ ...value, paymentDate: new Date().toISOString().slice(0, 10), fromAccountId: String(coa.find((account) => account.accountCode === "1100" && account.isActive !== false)?.id || ""), settlementAccountId: "", receiptId: crypto.randomUUID(), reference: String(row.invoiceNumber || row.reference || row.billNumber || ""), notes: "", period: "", transactionFees: "", bankCharges: "0" }));
+    setArPayment((value) => ({ ...value, paymentDate: new Date().toISOString().slice(0, 10), fromAccountId: String(coa.find((account) => account.accountCode === "1100" && account.isActive !== false)?.id || ""), settlementAccountId: "", receiptId: crypto.randomUUID(), reference: String(row.invoiceNumber || row.reference || row.billNumber || ""), notes: "", period: "", transactionFees: "", bankCharges: "0", chargesAccountId: "", tdsAmount: "0", tdsAccountId: "" }));
   };
   const reviewAr = async (row: any, action: "approve" | "reject") => {
     const scrollY = window.scrollY;
@@ -1209,6 +1382,8 @@ export default function Accounts() {
   const receivePayment = async () => {
     if (!paymentAr) return;
     if (!arPayment.paymentDate || !arPayment.fromAccountId || !arPayment.settlementAccountId) { setError("Payment Date, From Account and To Account are required"); return; }
+    const arAccountError = chargeAccountError("TDS Account", numberValue(arPayment.tdsAmount), arPayment.tdsAccountId) || chargeAccountError("Bank Charges Account", numberValue(arPayment.bankCharges), arPayment.chargesAccountId);
+    if (arAccountError) { setError(arAccountError); return; }
     const amount = numberValue(paymentAmount);
     if (!(amount > 0) || amount > outstanding(paymentAr) + 0.009) {
       setError(
@@ -1229,6 +1404,8 @@ export default function Accounts() {
             fromAccountId: Number(arPayment.fromAccountId), toAccountId: Number(arPayment.settlementAccountId),
             bankCharges: numberValue(arPayment.bankCharges),
             tdsAmount: numberValue(arPayment.tdsAmount),
+            chargesAccountId: Number(arPayment.chargesAccountId) || null,
+            tdsAccountId: Number(arPayment.tdsAccountId) || null,
           }),
         });
       } else {
@@ -1239,6 +1416,8 @@ export default function Accounts() {
             paymentDate: arPayment.paymentDate,
             bankCharges: arPayment.bankCharges,
             tdsAmount: numberValue(arPayment.tdsAmount),
+            chargesAccountId: Number(arPayment.chargesAccountId) || null,
+            tdsAccountId: Number(arPayment.tdsAccountId) || null,
             settlementAccountId: Number(arPayment.settlementAccountId),
             fromAccountId: Number(arPayment.fromAccountId), toAccountId: Number(arPayment.settlementAccountId),
             paymentMethod: arPayment.paymentMethod, reference: arPayment.reference, notes: arPayment.notes,
@@ -1402,9 +1581,9 @@ export default function Accounts() {
       endpoint: "/bank-cash-transactions/import",
       exportEndpoint: "/bank-cash-transactions/export",
       exportQuery: "",
-      headers: ["Type *", "Account Name", "Counter Account", "Amount *", "Payment Date *", "Reference", "Notes", "Credit Name", "Debit Name", "Payment Method", "Period", "Bank Charges", "Transaction Fees", "Group *"],
-      keys: ["mode", "bankCashAccount", "counterAccount", "amount", "transactionDate", "reference", "remarks", "creditName", "debitName", "paymentMethod", "period", "bankCharges", "transactionFees", "groupName"],
-      dropdowns: { 0: ["Credit", "Debit", "Transfer"], 1: "accounts", 2: "accounts", 7: "clients", 8: "clients", 9: paymentMethods, 13: "groups" },
+      headers: ["Type *", "Account Name", "Counter Account", "Amount *", "Payment Date *", "Reference", "Notes", "Credit Name", "Debit Name", "Payment Method", "Period", "Bank Charges", "Bank Charges Account", "Transaction Fees", "Group *"],
+      keys: ["mode", "bankCashAccount", "counterAccount", "amount", "transactionDate", "reference", "remarks", "creditName", "debitName", "paymentMethod", "period", "bankCharges", "bankChargesAccount", "transactionFees", "groupName"],
+      dropdowns: { 0: ["Credit", "Debit", "Transfer"], 1: "accounts", 2: "accounts", 7: "clients", 8: "clients", 9: paymentMethods, 12: "accounts", 14: "groups" },
     },
     apBill: {
       title: "Pending Bills",
@@ -1466,9 +1645,9 @@ export default function Accounts() {
       endpoint: "/coa/import",
       exportEndpoint: "/coa/export",
       exportQuery: "",
-      headers: ["Account Code *", "Account Name *", "Account Type *", "Opening Balance *", "Description"],
-      keys: ["accountCode", "accountName", "accountType", "openingBalance", "description"],
-      dropdowns: { 2: ["Asset", "Liability", "Equity", "Revenue", "Expense"] },
+      headers: ["Account Code *", "Account Name *", "Account Type *", "Opening Balance *", "Description", "Opening Dr/Cr"],
+      keys: ["accountCode", "accountName", "accountType", "openingBalance", "description", "openingBalanceSide"],
+      dropdowns: { 2: ["Asset", "Liability", "Equity", "Revenue", "Expense"], 5: ["Dr", "Cr"] },
     },
   } as const;
   const localImportOptions = () => ({
@@ -1718,6 +1897,8 @@ export default function Accounts() {
           const matchedType = validTypes.find((t) => t.toLowerCase() === rawType.toLowerCase()) || rawType;
           const rawOpening = Number(String(row[3] ?? "0").replace(/[^0-9.-]/g, "")) || 0;
           const rawDesc = String(row[4] ?? "").trim();
+          // Optional Dr/Cr column; without it a negative amount is a Cr opening.
+          const rawSide = String(row[5] ?? "").trim();
 
           return {
             rowNumber: index + 2,
@@ -1725,6 +1906,7 @@ export default function Accounts() {
             accountName: rawName,
             accountType: matchedType,
             openingBalance: rawOpening,
+            ...(rawSide ? { openingBalanceSide: rawSide } : {}),
             description: rawDesc,
           };
         });
@@ -1783,9 +1965,11 @@ export default function Accounts() {
           "Account Code": String(a.accountCode || ""),
           "Account Name": String(a.accountName || ""),
           "Account Type": String(a.accountType || ""),
-          "Opening Balance": numberValue(a.openingBalance || 0),
-          "Current Balance": numberValue(a.currentBalance || 0),
+          "Opening Balance": Math.abs(numberValue(a.openingBalance || 0)),
           "Description": String(a.description || ""),
+          "Opening Dr/Cr": drCrLabel(a.openingBalance),
+          "Current Balance": Math.abs(numberValue(a.currentBalance || 0)),
+          "Balance Dr/Cr": drCrLabel(a.currentBalance),
           "Status": a.isActive !== false ? "Active" : "Inactive",
         }));
         const worksheet = XLSX.utils.json_to_sheet(exportRows);
@@ -2127,11 +2311,6 @@ export default function Accounts() {
                   value={search}
                   onChange={(e) => {
                     setSearch(e.target.value);
-                    setListPaging((current) => ({
-                      j: { ...current.j, page: 1 },
-                      ap: { ...current.ap, page: 1 },
-                      ar: { ...current.ar, page: 1 },
-                    }));
                   }}
                   className="h-9 pl-9 pr-8 text-xs bg-slate-50/60 dark:bg-slate-900/60 rounded-lg border-slate-200 dark:border-slate-700 focus-visible:ring-1 focus-visible:ring-primary focus-visible:border-primary focus-visible:bg-background transition-all"
                 />
@@ -2140,11 +2319,6 @@ export default function Accounts() {
                     type="button"
                     onClick={() => {
                       setSearch("");
-                      setListPaging((current) => ({
-                        j: { ...current.j, page: 1 },
-                        ap: { ...current.ap, page: 1 },
-                        ar: { ...current.ar, page: 1 },
-                      }));
                     }}
                     className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer p-0.5 rounded-full hover:bg-muted"
                     aria-label="Clear search"
@@ -2190,6 +2364,8 @@ export default function Accounts() {
               />
             </TabsContent>
             <TabsContent value="customers" className="space-y-3">
+              <BulkPaymentsList partyType="customer" request={api} refreshKey={deletionRefresh}
+                canDelete={can("accounts.accounts_receivable.delete")} onDelete={(id) => requestDelete("bulk_payment", id)} />
               {loading ? (
                 <Card className="rounded-md border bg-white p-12 text-center">
                   <div className="flex flex-col items-center justify-center gap-3 py-6">
@@ -2361,7 +2537,12 @@ export default function Accounts() {
                                       </div>
                                     )}
                                   </td>
-                                  <td className="px-4 py-2.5 whitespace-nowrap align-middle">{record.status || "-"}</td>
+                                  <td className="px-4 py-2.5 whitespace-nowrap align-middle">
+                                    {record.status || "-"}
+                                    {/^advance (receipt|payment)$/i.test(String(record.sourceType || "")) && (record.bulkPaymentId
+                                      ? can("accounts.accounts_receivable.delete") && <DeleteButton label="Delete bulk" onClick={() => requestDelete("bulk_payment", record.bulkPaymentId)} />
+                                      : can("accounts.customer_ledger.delete") && <DeleteButton onClick={() => requestDelete("ledger_advance", record.sourceId)} />)}
+                                  </td>
                                 </tr>
                               ))}
                             </tbody>
@@ -2371,10 +2552,13 @@ export default function Accounts() {
                     </Card>
                   );
                 })}
+                <LedgerPager listKey="cu" />
                 </>
               )}
             </TabsContent>
             <TabsContent value="vendors" className="space-y-3">
+              <BulkPaymentsList partyType="vendor" request={api} refreshKey={deletionRefresh}
+                canDelete={can("accounts.accounts_payable.delete")} onDelete={(id) => requestDelete("bulk_payment", id)} />
               {loading ? (
                 <Card className="rounded-md border bg-white p-12 text-center">
                   <div className="flex flex-col items-center justify-center gap-3 py-6">
@@ -2546,7 +2730,12 @@ export default function Accounts() {
                                       </div>
                                     )}
                                   </td>
-                                  <td className="px-4 py-2.5 whitespace-nowrap align-middle">{record.status || "-"}</td>
+                                  <td className="px-4 py-2.5 whitespace-nowrap align-middle">
+                                    {record.status || "-"}
+                                    {/^advance (receipt|payment)$/i.test(String(record.sourceType || "")) && (record.bulkPaymentId
+                                      ? can("accounts.accounts_payable.delete") && <DeleteButton label="Delete bulk" onClick={() => requestDelete("bulk_payment", record.bulkPaymentId)} />
+                                      : can("accounts.vendor_ledger.delete") && <DeleteButton onClick={() => requestDelete("ledger_advance", record.sourceId)} />)}
+                                  </td>
                                 </tr>
                               ))}
                             </tbody>
@@ -2556,6 +2745,7 @@ export default function Accounts() {
                     </Card>
                   );
                 })}
+                <LedgerPager listKey="v" />
                 </>
               )}
             </TabsContent>
@@ -2633,7 +2823,7 @@ export default function Accounts() {
                         <div className="flex items-center gap-3">
                           <span className="text-xs text-muted-foreground font-medium">Category Balance:</span>
                           <span className="text-sm font-bold text-foreground font-mono">
-                            {inr(categoryTotal)}
+                            {inr(Math.abs(categoryTotal))} {drCrLabel(categoryTotal)}
                           </span>
                         </div>
                       </div>
@@ -2648,8 +2838,8 @@ export default function Accounts() {
                             categoryAccounts.map((account: any) => {
                               const isAccExpanded = Boolean(expandedAccounts[account.id]);
                               const historyLines = account.lines || [];
-                              const isCreditNormalAccount = ["Revenue", "Liability", "Equity"].includes(String(account.accountType));
-                              const displayedBalance = isCreditNormalAccount ? Math.abs(numberValue(account.currentBalance)) : numberValue(account.currentBalance);
+                              const displayedBalance = Math.abs(numberValue(account.currentBalance));
+                              const balanceSide = drCrLabel(account.currentBalance);
                               return (
                                 <div key={account.id} className="bg-background">
                                   <div className="flex flex-wrap items-center justify-between px-4 py-3 hover:bg-muted/20 gap-2">
@@ -2679,12 +2869,24 @@ export default function Accounts() {
                                         <span className="font-mono text-sm font-bold text-foreground">
                                           {inr(displayedBalance)}
                                         </span>
-                                        {isCreditNormalAccount && numberValue(account.currentBalance) > 0 && (
-                                          <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold uppercase text-emerald-700">
-                                            Credit
+                                        {balanceSide && (
+                                          <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${balanceSide === "Cr" ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "border-sky-200 bg-sky-50 text-sky-700"}`}>
+                                            {balanceSide}
                                           </span>
                                         )}
                                       </div>
+                                      {account.accountCode === "1100" && can("accounts.accounts_receivable.edit") && (
+                                        <Button size="sm" className="h-7 text-xs" onClick={() => setCoaBulkKind("customer")}>
+                                          <CreditCard className="mr-1 h-3.5 w-3.5" />
+                                          Bulk Receive
+                                        </Button>
+                                      )}
+                                      {account.accountCode === "2100" && can("accounts.accounts_payable.edit") && (
+                                        <Button size="sm" className="h-7 text-xs" onClick={() => setCoaBulkKind("vendor")}>
+                                          <CreditCard className="mr-1 h-3.5 w-3.5" />
+                                          Bulk Pay
+                                        </Button>
+                                      )}
                                       {can("accounts.chart_of_accounts.edit") ? (
                                         <Button
                                           size="sm"
@@ -2752,70 +2954,13 @@ export default function Accounts() {
                                           </button>
                                         </div>
                                       )}
-                                      {!historyLines.length ? (
-                                        <div className="rounded-md border bg-background p-3 text-center text-xs text-muted-foreground">
-                                          No entry history recorded for this account.
-                                        </div>
-                                      ) : (
-                                        <div className="max-h-96 overflow-y-auto overflow-x-auto rounded-md border bg-background accounts-scroll">
-                                          <table className="w-full text-xs">
-                                            <thead className="sticky top-0 z-20 bg-slate-100 dark:bg-muted font-semibold text-muted-foreground shadow-sm">
-                                              <tr>
-                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[120px] break-words align-top border-b">Date of Payment</th>
-                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[100px] break-words align-top border-b">Source</th>
-                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[150px] break-words align-top border-b">Customer/Vendor</th>
-                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[120px] break-words align-top border-b">Customer/Vendor ID</th>
-                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[140px] break-words align-top border-b">Reference ID</th>
-                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[140px] break-words align-top border-b">Account Name</th>
-                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[120px] break-words align-top border-b">Payment Method</th>
-                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[140px] break-words align-top border-b">Group</th>
-                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[150px] break-words align-top border-b">Notes</th>
-                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-left max-w-[150px] break-words align-top border-b">Description</th>
-                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-right max-w-[120px] align-top border-b">Debit Amount</th>
-                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-right max-w-[120px] align-top border-b">Credit Amount</th>
-                                                <th className="sticky top-0 z-20 bg-slate-100 dark:bg-muted px-3 py-2 text-right max-w-[120px] align-top border-b">Running Balance (₹)</th>
-                                              </tr>
-                                            </thead>
-                                            <tbody className="divide-y">
-                                              {historyLines.map((line: any, idx: number) => (
-                                                <tr key={line.id || idx} className="hover:bg-muted/10">
-                                                  <td className="px-3 py-1.5 font-mono text-muted-foreground max-w-[120px] break-words align-top">
-                                                    {String(line.paymentDate || line.entryDate || "").slice(0, 10) || "—"}
-                                                  </td>
-                                                  <td className="px-3 py-1.5 font-medium max-w-[100px] break-words align-top">
-                                                    {line.source || line.sourceType || "Manual"}
-                                                  </td>
-                                                  <td className="px-3 py-1.5 max-w-[150px] break-words align-top">
-                                                    {line.partyName || "N/A"}
-                                                  </td>
-                                                  <td className="px-3 py-1.5 font-mono text-muted-foreground max-w-[120px] break-words align-top">
-                                                    {line.partyId || "N/A"}
-                                                  </td>
-                                                  <td className="px-3 py-1.5 font-mono max-w-[140px] break-words align-top">
-                                                    {line.referenceId || line.reference || line.sourceId || "—"}
-                                                  </td>
-                                                  <td className="px-3 py-1.5 max-w-[140px] break-words align-top">{line.accountName || account.accountName}</td>
-                                                  <td className="px-3 py-1.5 max-w-[120px] break-words align-top">{line.paymentMethod || "—"}</td>
-                                                  <td className="px-3 py-1.5 max-w-[140px] break-words align-top">{line.groupName || "—"}</td>
-                                                  <td className="px-3 py-1.5 max-w-[150px] break-words align-top">{line.notes || "—"}</td>
-                                                  <td className="px-3 py-1.5 text-muted-foreground max-w-[150px] break-words align-top">
-                                                    {line.description || "—"}
-                                                  </td>
-                                                  <td className="px-3 py-1.5 text-right font-mono text-emerald-600 font-semibold max-w-[120px] align-top">
-                                                    {line.debit ? inr(line.debit) : "—"}
-                                                  </td>
-                                                  <td className="px-3 py-1.5 text-right font-mono text-blue-600 font-semibold max-w-[120px] align-top">
-                                                    {line.credit ? inr(line.credit) : "—"}
-                                                  </td>
-                                                  <td className="px-3 py-1.5 text-right font-mono font-bold max-w-[120px] align-top">
-                                                    {inr(line.runningBalance)}
-                                                  </td>
-                                                </tr>
-                                              ))}
-                                            </tbody>
-                                          </table>
-                                        </div>
-                                      )}
+                                      <AccountHistoryPanel
+                                        account={account}
+                                        renderLineActions={(line: any) => {
+                                          const target = deleteTargetForJournal(line);
+                                          return target && can(target.permission) ? <DeleteButton label={target.label} onClick={() => requestDelete(target.type, target.id)} /> : null;
+                                        }}
+                                      />
                                     </div>
                                   )}
                                 </div>
@@ -2947,7 +3092,7 @@ export default function Accounts() {
                                   </span>
                                   <span className="truncate">{client.displayName || client.name}</span>
                                   <span className="ml-auto text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors shrink-0">
-                                    {client.type === "vendor" ? "Vendor" : client.type === "client" ? "Customer" : client.type || "Customer"}
+                                    {client.dualRole ? "Customer & Vendor" : client.type === "vendor" ? "Vendor" : client.type === "client" ? "Customer" : client.type || "Customer"}
                                   </span>
                                 </div>
                               </SelectItem>
@@ -2976,7 +3121,7 @@ export default function Accounts() {
                                   </span>
                                   <span className="truncate">{client.displayName || client.name}</span>
                                   <span className="ml-auto text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors shrink-0">
-                                    {client.type === "vendor" ? "Vendor" : client.type === "client" ? "Customer" : client.type || "Customer"}
+                                    {client.dualRole ? "Customer & Vendor" : client.type === "vendor" ? "Vendor" : client.type === "client" ? "Customer" : client.type || "Customer"}
                                   </span>
                                 </div>
                               </SelectItem>
@@ -3028,7 +3173,7 @@ export default function Accounts() {
                                   </span>
                                   <span className="truncate">{client.displayName || client.name}</span>
                                   <span className="ml-auto text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors shrink-0">
-                                    {client.type === "vendor" ? "Vendor" : client.type === "client" ? "Customer" : client.type || "Customer"}
+                                    {client.dualRole ? "Customer & Vendor" : client.type === "vendor" ? "Vendor" : client.type === "client" ? "Customer" : client.type || "Customer"}
                                   </span>
                                 </div>
                               </SelectItem>
@@ -3080,7 +3225,7 @@ export default function Accounts() {
                                   </span>
                                   <span className="truncate">{client.displayName || client.name}</span>
                                   <span className="ml-auto text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors shrink-0">
-                                    {client.type === "vendor" ? "Vendor" : client.type === "client" ? "Customer" : client.type || "Customer"}
+                                    {client.dualRole ? "Customer & Vendor" : client.type === "vendor" ? "Vendor" : client.type === "client" ? "Customer" : client.type || "Customer"}
                                   </span>
                                 </div>
                               </SelectItem>
@@ -3170,11 +3315,12 @@ export default function Accounts() {
                   <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}>Reference ID / Invoice Number<Input className="h-10 w-full" value={bankForm.reference} onChange={(e) => setBankForm({ ...bankForm, reference: e.target.value })} /></label>
                   <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}>Period (optional)<Input className="h-10 w-full" value={bankForm.period} onChange={(e) => setBankForm({ ...bankForm, period: e.target.value })} /></label>
                   <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}>Bank Charges (optional)<Input type="number" min="0" step="0.01" className="h-10 w-full" value={bankForm.bankCharges} onChange={(e) => setBankForm({ ...bankForm, bankCharges: e.target.value })} /></label>
+                  <div className={`w-full ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}><ChargeAccountSelect label="Bank Charges Account" coa={coa} amount={numberValue(bankForm.bankCharges)} value={bankForm.bankChargesAccountId} exclude={[bankForm.bankCashAccountId, bankForm.transferToAccountId]} onChange={(id) => setBankForm({ ...bankForm, bankChargesAccountId: id })} /></div>
                   <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}>Transaction Fees (optional)<Input type="number" min="0" step="0.01" className="h-10 w-full" value={bankForm.transactionFees} onChange={(e) => setBankForm({ ...bankForm, transactionFees: e.target.value })} /><span className="text-xs text-muted-foreground block">Informational; does not change the posted amount.</span></label>
                   <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-8" : "md:col-span-9"}`}>Notes<Input className="h-10 w-full" value={bankForm.remarks} onChange={(e) => setBankForm({ ...bankForm, remarks: e.target.value })} /></label>
                   <Button
                     className={`h-10 self-end m-0 ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}
-                    disabled={Boolean(actionLoadingId) || submitting || !can("accounts.bank_cash.create") || !bankForm.bankCashAccountId || !bankForm.amount || !bankForm.transactionDate || (bankForm.mode === "Credit" && !bankForm.creditContactId) || (bankForm.mode === "Debit" && !bankForm.debitContactId) || (bankForm.mode === "Transfer" && !bankForm.transferToAccountId) || (bankForm.mode !== "Transfer" && !bankForm.counterAccountId) || !bankForm.groupId || bankTransferSameAccount}
+                    disabled={Boolean(actionLoadingId) || submitting || !can("accounts.bank_cash.create") || !bankForm.bankCashAccountId || !bankForm.amount || !bankForm.transactionDate || (bankForm.mode === "Credit" && !bankForm.creditContactId) || (bankForm.mode === "Debit" && !bankForm.debitContactId) || (bankForm.mode === "Transfer" && !bankForm.transferToAccountId) || (bankForm.mode !== "Transfer" && !bankForm.counterAccountId) || !bankForm.groupId || bankTransferSameAccount || Boolean(chargeAccountError("Bank Charges Account", numberValue(bankForm.bankCharges), bankForm.bankChargesAccountId))}
                     onClick={() => void submitBankCash()}
                   >
                     {actionLoadingId === "bank-cash-form-submit" && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
@@ -3192,7 +3338,7 @@ export default function Accounts() {
                 {can("accounts.bank_cash.import") && <ExcelIconButton action="import" onClick={() => openAccountImport("bankCash")} />}
                 {can("accounts.bank_cash.export") && <ExcelIconButton action="export" loading={actionLoadingId === "export-bankCash"} onClick={() => void exportAccountXlsx("bankCash")} />}
               </div>
-              <Table tableId="bank-cash" rows={f(bankCash.filter((row) => row.transactionTypeName !== "Opening Balance"))} cols={[
+              <Table tableId="bank-cash" serverKey="bc" rows={bankCash} cols={[
                 ["Payment Date", "transactionDate"], ["Party / Name", "clientName", (_: any, row: any) => row.mode === "Transfer"
                   ? (row.creditContactName || row.debitContactName
                     ? <div>{row.creditContactName && <div>Credit: {row.creditContactName}</div>}{row.debitContactName && <div>Debit: {row.debitContactName}</div>}</div>
@@ -3212,6 +3358,15 @@ export default function Accounts() {
                       <Tags className="mr-1.5 h-3.5 w-3.5" />Classify
                     </Button>
                   ) : null;
+                  if (row.approvalStatus === "Approved") {
+                    const canDeleteRow = can("accounts.bank_cash.delete");
+                    return classifyButton || canDeleteRow ? (
+                      <div className="flex gap-2">
+                        {classifyButton}
+                        {canDeleteRow && <DeleteButton onClick={() => requestDelete("bank_cash", row.id)} />}
+                      </div>
+                    ) : "—";
+                  }
                   if (row.approvalStatus !== "Pending Approval" || !can("accounts.bank_cash.approve")) {
                     return classifyButton || "—";
                   }
@@ -3263,24 +3418,26 @@ export default function Accounts() {
             <Card className="rounded-md border bg-white shadow-sm"><CardHeader><CardTitle className="text-base">Accounts Data Sources</CardTitle></CardHeader><CardContent className="grid gap-2 md:grid-cols-2">{Object.entries(masters.sourceRegistry || {}).map(([key, value]: any) => <div key={key} className="rounded border p-3"><p className="font-medium capitalize">{key.replace(/([A-Z])/g, " $1")}</p><p className="text-xs text-muted-foreground">{(value || []).join(", ")}</p></div>)}</CardContent></Card>
           </TabsContent> */}
             <TabsContent value="tally" className="space-y-3">
+              <TallyExport request={api} can={can} />
               <Card className="rounded-md border bg-white shadow-sm">
                 <CardHeader>
-                  <CardTitle className="text-base">TallyPrime Export</CardTitle>
+                  <CardTitle className="text-base">Tally Vouchers (TallyPrime import)</CardTitle>
+                  <p className="text-xs text-muted-foreground">Ledger masters and posted vouchers in TallyPrime's import format.</p>
                 </CardHeader>
                 <CardContent className="flex flex-wrap gap-3">
                   {can("accounts.tally.export") ? (
                     <>
                       <Button variant="outline" disabled={Boolean(actionLoadingId) || submitting} onClick={() => void exportTallyFile("xml")}>
                         {actionLoadingId === "tally-xml" && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                        Export Chart of Accounts + Posted Vouchers XML
+                        Tally Vouchers XML
                       </Button>
                       <Button variant="outline" disabled={Boolean(actionLoadingId) || submitting} onClick={() => void exportTallyXlsx()}>
                         {actionLoadingId === "tally-xlsx" && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                        Export Chart of Accounts + Posted Vouchers XLSX
+                        Tally Vouchers XLSX
                       </Button>
                       <Button variant="outline" disabled={Boolean(actionLoadingId) || submitting} onClick={() => void exportTallyFile("csv")}>
                         {actionLoadingId === "tally-csv" && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                        Export Chart of Accounts + Posted Vouchers CSV
+                        Tally Vouchers CSV
                       </Button>
                     </>
                   ) : (
@@ -3301,6 +3458,7 @@ export default function Accounts() {
                     {can("accounts.accounts_payable.export") && <ExcelIconButton action="export" loading={actionLoadingId === "export-apBill"} onClick={() => void exportAccountXlsx("apBill")} />}
                     {can("accounts.accounts_payable.create") && <Button onClick={() => openPartyEntry("apBill")}><Plus className="mr-1.5 h-4 w-4" />Add Bill</Button>}
                     {can("accounts.accounts_payable.create") && <Button onClick={() => openPartyEntry("apDebitNote")}><Plus className="mr-1.5 h-4 w-4" />Add Debit Note</Button>}
+                    {can("accounts.accounts_payable.edit") && bulkPayButton("vendor")}
                   </div>
                   <Table
                     tableId="ap-bills"
@@ -3309,6 +3467,7 @@ export default function Accounts() {
                       ap.filter((entry) => entry.entryType !== "Debit Note"),
                     )}
                     cols={[
+                      ...(can("accounts.accounts_payable.edit") ? [bulkSelectColumn("vendor")] : []),
                       ["Vendor", "vendorName"],
                       ["Bill #", "billNumber"],
                       ["Bill Date", "billDate"],
@@ -3388,6 +3547,9 @@ export default function Accounts() {
                                     <CreditCard className="h-4 w-4" />
                                   </Button>
                                 )}
+                              {row.approvalStatus === "Approved" && row.sourceType === "Manual" && can("accounts.accounts_payable.delete") && (
+                                <DeleteButton onClick={() => requestDelete("ap_entry", row.id)} />
+                              )}
                               {row.approvalStatus === "Pending Approval" && (() => {
                                 const isApproving = actionLoadingId === `ap-approve-${row.id}`;
                                 const isRejecting = actionLoadingId === `ap-reject-${row.id}`;
@@ -3460,12 +3622,14 @@ export default function Accounts() {
                     {can("accounts.accounts_receivable.export") && <ExcelIconButton action="export" loading={actionLoadingId === "export-arInvoice"} onClick={() => void exportAccountXlsx("arInvoice")} />}
                     {can("accounts.accounts_receivable.create") && <Button onClick={() => openPartyEntry("arInvoice")}><Plus className="mr-1.5 h-4 w-4" />Add Invoice</Button>}
                     {can("accounts.accounts_receivable.create") && <Button onClick={() => openPartyEntry("arCreditNote")}><Plus className="mr-1.5 h-4 w-4" />Add Credit Note</Button>}
+                    {can("accounts.accounts_receivable.edit") && bulkPayButton("customer")}
                   </div>
                   <Table
                     tableId="ar-invoices"
                     serverKey="ar"
                     rows={f(ar.filter((row) => row.entryType !== "Credit Note"))}
                     cols={[
+                      ...(can("accounts.accounts_receivable.edit") ? [bulkSelectColumn("customer")] : []),
                       ["Invoice", "invoiceNumber"],
                       ["Customer", "clientName"],
                       ["Invoice Date", "invoiceDate"],
@@ -3523,6 +3687,9 @@ export default function Accounts() {
                                   <CreditCard className="h-4 w-4" />
                                 </Button>
                               )}
+                            {row.approvalStatus === "Approved" && row.sourceType === "Manual" && can("accounts.accounts_receivable.delete") && (
+                              <DeleteButton onClick={() => requestDelete("ar_entry", row.id)} />
+                            )}
                             {row.approvalStatus === "Pending Approval" && (() => {
                               const isApproving = actionLoadingId === `ar-approve-${row.id}`;
                               const isRejecting = actionLoadingId === `ar-reject-${row.id}`;
@@ -3621,8 +3788,38 @@ export default function Accounts() {
                   ["Debit", "totalDebit", inr],
                   ["Credit", "totalCredit", inr],
                   ["Notes", "notes", (_value: any, row: any) => row.metadata?.notes || "—"],
+                  ["Status", "reversedByEntryId", (_value: any, row: any) =>
+                    row.reversedByEntryId ? <span className="rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700">Reversed</span>
+                      : row.reversalOfEntryId ? <span className="rounded bg-orange-50 px-1.5 py-0.5 text-[10px] font-semibold text-orange-700">Reversal</span>
+                        : "Posted"],
+                  ["Actions", "id", (_value: any, row: any) => {
+                    const target = deleteTargetForJournal(row);
+                    return target && can(target.permission) ? <DeleteButton label={target.label} onClick={() => requestDelete(target.type, target.id)} /> : "—";
+                  }],
                 ]}
               />
+            </TabsContent>
+            <TabsContent value="party" className="space-y-3">
+              <PartyLedgerTab
+                request={api}
+                can={can}
+                canExport={canPartyLedger("export")}
+                canEditOpening={canPartyLedger("update")}
+                refreshKey={`${deletionRefresh}:${partyRefresh}`}
+                onDelete={(id) => requestDelete("bulk_payment", id)}
+                onOpening={(party) => setOpeningParty(party)}
+                onPayment={(party) => setLedgerPaymentParty({ ...party, source: "ledger" })}
+              />
+              <div className="grid gap-3 xl:grid-cols-2">
+                {can("accounts.accounts_receivable.view") && (
+                  <BulkPaymentsList partyType="customer" request={api} refreshKey={`${deletionRefresh}:${partyRefresh}`}
+                    canDelete={can("accounts.accounts_receivable.delete")} onDelete={(id) => requestDelete("bulk_payment", id)} />
+                )}
+                {can("accounts.accounts_payable.view") && (
+                  <BulkPaymentsList partyType="vendor" request={api} refreshKey={`${deletionRefresh}:${partyRefresh}`}
+                    canDelete={can("accounts.accounts_payable.delete")} onDelete={(id) => requestDelete("bulk_payment", id)} />
+                )}
+              </div>
             </TabsContent>
             <TabsContent value="groups" className="space-y-3">
               <GroupsTab request={api} can={can} />
@@ -3702,14 +3899,24 @@ export default function Accounts() {
                         </div>
                         <div className="space-y-1.5">
                           <Label>Opening Balance *</Label>
-                          <Input
-                            type="number"
-                            step="0.01"
-                            value={manual.openingBalance ?? manual.currentBalance ?? ""}
-                            onChange={(e) =>
-                              setManualField("openingBalance", e.target.value)
-                            }
-                          />
+                          <div className="flex gap-2">
+                            <Input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={manual.openingBalance ?? manual.currentBalance ?? ""}
+                              onChange={(e) =>
+                                setManualField("openingBalance", e.target.value.replace("-", ""))
+                              }
+                            />
+                            <Select value={manual.openingBalanceSide || "Dr"} onValueChange={(value) => setManualField("openingBalanceSide", value)}>
+                              <SelectTrigger className="w-20" aria-label="Opening balance side"><SelectValue /></SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="Dr">Dr</SelectItem>
+                                <SelectItem value="Cr">Cr</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
                         </div>
                         <div className="space-y-1.5 sm:col-span-2">
                           <Label>Description</Label>
@@ -4512,6 +4719,8 @@ export default function Accounts() {
                           }
                         />
                       </label>
+                      <ChargeAccountSelect label="Bank Charges Account" coa={coa} amount={numberValue(arPayment.bankCharges)} value={arPayment.chargesAccountId} exclude={[arPayment.settlementAccountId, arPayment.fromAccountId]} onChange={(id) => setArPayment((value) => ({ ...value, chargesAccountId: id }))} />
+                      <ChargeAccountSelect label="TDS Account" coa={coa} amount={numberValue(arPayment.tdsAmount)} value={arPayment.tdsAccountId} exclude={[arPayment.settlementAccountId, arPayment.fromAccountId]} onChange={(id) => setArPayment((value) => ({ ...value, tdsAccountId: id }))} />
                       <label className="space-y-1.5 text-sm sm:col-span-2">
                         <Label>Reference ID / Invoice Number</Label>
                         <Input
@@ -4752,6 +4961,8 @@ export default function Accounts() {
                           }
                         />
                       </label>
+                      <ChargeAccountSelect label="Bank Charges Account" coa={coa} amount={numberValue(apPaymentForm.bankCharges)} value={apPaymentForm.chargesAccountId} exclude={[apPaymentForm.fromAccountId, apPaymentForm.toAccountId]} onChange={(id) => setApPaymentForm((value) => ({ ...value, chargesAccountId: id }))} />
+                      <ChargeAccountSelect label="TDS Account" coa={coa} amount={numberValue(apPaymentForm.tdsAmount)} value={apPaymentForm.tdsAccountId} exclude={[apPaymentForm.fromAccountId, apPaymentForm.toAccountId]} onChange={(id) => setApPaymentForm((value) => ({ ...value, tdsAccountId: id }))} />
                       <label className="space-y-1.5 text-sm sm:col-span-2">
                         <Label>Reference ID / Bill Number</Label>
                         <Input
@@ -4808,7 +5019,29 @@ export default function Accounts() {
               party={openingParty}
               request={api}
               onClose={() => setOpeningParty(null)}
-              onSaved={load}
+              onSaved={async () => {
+                setPartyRefresh((value) => value + 1);
+                await load();
+              }}
+            />
+          )}
+          {coaBulkKind && (
+            <BulkPartyPicker
+              kind={coaBulkKind}
+              request={api}
+              onClose={() => setCoaBulkKind(null)}
+              onPick={(party) => {
+                setCoaBulkKind(null);
+                setLedgerPaymentParty({
+                  kind: coaBulkKind,
+                  id: party.id,
+                  name: party.name,
+                  settled: 0,
+                  closing: 0,
+                  preselectAll: true,
+                  source: "coa",
+                });
+              }}
             />
           )}
           {ledgerPaymentParty && (
@@ -4816,10 +5049,15 @@ export default function Accounts() {
               party={ledgerPaymentParty}
               coa={coa}
               request={api}
-              salesRequest={salesApi}
-              flexRequest={flexApi}
+              preselectIds={ledgerPaymentParty.preselectIds}
+              preselectAll={ledgerPaymentParty.preselectAll}
+              source={ledgerPaymentParty.source}
               onClose={() => setLedgerPaymentParty(null)}
-              onPosted={load}
+              onPosted={async () => {
+                setBulkSelection(null);
+                setPartyRefresh((value) => value + 1);
+                await load();
+              }}
             />
           )}
           {Boolean(historyModal) && (
@@ -5126,6 +5364,15 @@ export default function Accounts() {
                       )
                     )})
                   </div>
+                  <div className="flex items-center gap-2">
+                    {(() => {
+                      const payment = historyModal?.payments?.[activeHistoryIdx] || historyModal?.payments?.[0];
+                      const side = /disburse|payable|payment event/i.test(historyModal?.title || "") && !/receivable/i.test(historyModal?.title || "") ? "ap" : "ar";
+                      const target = deleteTargetForPayment(payment, side);
+                      return target && can(target.permission) ? (
+                        <DeleteButton label={target.label} onClick={() => requestDelete(target.type, target.id)} />
+                      ) : null;
+                    })()}
                   <Button
                     type="button"
                     variant="default"
@@ -5137,11 +5384,13 @@ export default function Accounts() {
                   >
                     Close
                   </Button>
+                  </div>
                 </div>
               </DialogContent>
             </Dialog>
           )}
         </div>
+        {deleteDialog}
       </Shell>
     </AccountsTableContext.Provider>
   );

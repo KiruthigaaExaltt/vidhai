@@ -53,7 +53,7 @@ export async function seedLocalDetails() {
         String(e.invoiceNumber).startsWith("MF-") && e.status === "Approved",
     )
     .slice(0, 10);
-  const uploadDir = resolveUploadPath("accounts", "1", "bank-cash");
+  const uploadDir = resolveUploadPath("accounts", "bank-cash");
   const root = path.resolve(import.meta.dirname, "../..");
   assert.ok(
     uploadDir.startsWith(root + path.sep),

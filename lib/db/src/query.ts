@@ -114,6 +114,9 @@ export function modelFor(table: MongoTable) {
     toJSON: { getters: true },
   });
   const frequentlyQueried = new Set([
+    // Nearly every Accounts / Sales / Procurement read filters by organization.
+    "organizationId",
+    "entryDate",
     "status",
     "createdAt",
     "recordedAt",

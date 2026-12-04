@@ -24,6 +24,8 @@ export function isPurchaseInvoiceMatched(matchStatus: unknown) {
 // PO/GRN, or when posting was approved regardless of the match: every invoice
 // created since the match gate was lifted, or an older one marked complete.
 export function isPurchaseInvoicePostable(invoice: any) {
+  // A deleted (reversed) invoice must never be re-posted by reconciliation.
+  if (invoice?.status === "Cancelled") return false;
   return (
     isPurchaseInvoiceMatched(invoice?.matchStatus) ||
     invoice?.postingApproved === true

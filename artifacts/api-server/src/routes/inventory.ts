@@ -292,6 +292,9 @@ router.get("/movements", requireAuth, async (req, res) => {
       createdByName: row.createdByName ?? null,
       movementDate: row.mov.movementDate ?? null,
       createdAt: row.mov.createdAt,
+      // Deleted (reversed) entries stay listed with their reversal.
+      reversed: Boolean(row.mov.reversedById),
+      reversal: Boolean(row.mov.reversalOfId),
     })),
     ...adjustmentRows.map((row: any) => {
       const quantity = Number(row.adjustment.quantityDelta);
@@ -313,6 +316,8 @@ router.get("/movements", requireAuth, async (req, res) => {
         createdByName: row.createdByName ?? null,
         movementDate: row.adjustment.movementDate ?? null,
         createdAt: row.adjustment.createdAt,
+        reversed: Boolean(row.adjustment.reversedById),
+        reversal: Boolean(row.adjustment.reversalOfId),
       };
     }),
   ].sort(

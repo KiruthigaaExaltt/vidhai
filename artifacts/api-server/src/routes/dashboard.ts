@@ -18,6 +18,7 @@ import {
   purchaseOrdersTable,
   accountsPayableTable,
 } from "@workspace/db";
+import { contactRole } from "../lib/contactRoles";
 import { eq, and, desc, gte } from "@workspace/db";
 
 const router = Router();
@@ -55,7 +56,7 @@ router.get("/business-metrics", async (req, res) => {
     db.select().from(quotationsTable),
     db.select().from(salesOrdersTable),
     db.select().from(salesWorkOrdersTable),
-    db.select().from(contactsTable).where(eq(contactsTable.type, "vendor")),
+    db.select().from(contactsTable).where(contactRole("vendor")),
     db.select().from(purchaseOrdersTable).where(eq(purchaseOrdersTable.organizationId, org)),
     db.select().from(accountsPayableTable).where(eq(accountsPayableTable.organizationId, org)),
   ]);

@@ -66,6 +66,8 @@ const PAST: Record<string, string> = {
   upload: "uploaded",
   restore: "restored",
   assign: "assigned",
+  delete_request: "requested deletion of",
+  delete_approve: "approved deletion of",
   unlock: "unlocked",
   lock: "locked",
   login: "signed in",
@@ -344,7 +346,10 @@ export function auditTrail(req: Request, res: Response, next: NextFunction) {
       const user = (req as any).authUser;
       if (!user) return;
       const changes = ctx.changes;
-      const actionType = auditActionType(req, changes);
+      // A handler may name its action and describe it itself (for example
+      // document deletion requests and the reversals they post).
+      const actionType = String(res.locals?.auditAction || "") || auditActionType(req, changes);
+      const customDescription = String(res.locals?.auditDescription || "");
       // A write request that changed nothing (previews, lookups sent as POST)
       // is not an activity; exports, downloads and lock/unlock always are.
       if (
@@ -361,7 +366,9 @@ export function auditTrail(req: Request, res: Response, next: NextFunction) {
           moduleKey,
           moduleName,
           actionType,
-          description: describeAudit(actor, actionType, moduleName, changes, req),
+          description: customDescription
+            ? `${actorText(actor)} ${customDescription}`
+            : describeAudit(actor, actionType, moduleName, changes, req),
           changes,
           truncated: ctx.truncated,
           req,

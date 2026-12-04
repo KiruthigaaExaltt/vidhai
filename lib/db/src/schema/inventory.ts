@@ -51,6 +51,10 @@ export const inventoryAdjustmentsTable = mongoTable("inventory_adjustments", {
   ),
   // User-chosen business date (YYYY-MM-DD); null for system-generated entries.
   movementDate: text("movement_date"),
+  // Deletion by reversal: the original keeps its row and points at the
+  // opposite entry that undid it (and vice versa).
+  reversalOfId: integer("reversal_of_id"),
+  reversedById: integer("reversed_by_id"),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
@@ -88,6 +92,8 @@ export const inventoryMovementsTable = mongoTable("inventory_movements", {
     () => usersTable.id,
   ),
   movementDate: text("movement_date"),
+  reversalOfId: integer("reversal_of_id"),
+  reversedById: integer("reversed_by_id"),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
     .defaultNow(),

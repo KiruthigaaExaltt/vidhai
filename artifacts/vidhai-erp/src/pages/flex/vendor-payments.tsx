@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/select";
 import { Plus, Search, Paperclip, X } from "lucide-react";
 import { toast } from "sonner";
+import { AttachmentActions, AttachmentField, type AttachmentUpload } from "@/components/AttachmentField";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -125,7 +126,7 @@ export default function VendorPayments() {
   const [bankAccount, setBankAccount] = useState("");
   const [transactionRef, setTransactionRef] = useState("");
   const [notes, setNotes] = useState("");
-  const [attachmentName, setAttachmentName] = useState("");
+  const [attachment, setAttachment] = useState<AttachmentUpload>(undefined);
   const [modeFilter, setModeFilter] = useState("");
 
   const createMutation = useMutation({
@@ -155,7 +156,7 @@ export default function VendorPayments() {
     setAmount("");
     setTransactionRef("");
     setNotes("");
-    setAttachmentName("");
+    setAttachment(undefined);
   };
 
   const filtered = useMemo(() => {
@@ -215,7 +216,7 @@ export default function VendorPayments() {
       notes,
       transactionReference: transactionRef,
       bankAccount,
-      attachmentName,
+      attachment,
     });
   };
 
@@ -430,6 +431,8 @@ export default function VendorPayments() {
           </CardContent>
         </Card>
 
+        <RecordedPayments />
+
         {/* Record Vendor Payment Dialog */}
         <Dialog open={isAddOpen} onOpenChange={setIsAddOpen}>
           <DialogContent className="max-h-[calc(100svh-1rem)] max-w-md overflow-x-hidden overflow-y-auto rounded-xl border border-border bg-background p-4 shadow-2xl sm:max-h-[92vh] sm:rounded-2xl sm:p-6">
@@ -616,45 +619,7 @@ export default function VendorPayments() {
                   <Label className="text-xs font-medium text-muted-foreground mb-1.5 block">
                     {FLEX_TEXT.invoiceAttachment}
                   </Label>
-                  <div
-                    onClick={() =>
-                      document.getElementById("vendor-payment-file")?.click()
-                    }
-                    className="border border-border rounded-xl p-3 bg-background flex items-center justify-between text-xs cursor-pointer hover:bg-muted/40 transition-colors"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="px-3 py-1 bg-muted text-foreground font-semibold rounded-lg border border-border">
-                        {FLEX_TEXT.chooseFile}
-                      </span>
-                      <span className="text-muted-foreground">
-                        {attachmentName ? attachmentName : "No file chosen"}
-                      </span>
-                    </div>
-                    {attachmentName && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setAttachmentName("");
-                        }}
-                        className="text-muted-foreground hover:text-foreground text-xs font-bold px-2 py-0.5 rounded-md"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                    <Input
-                      type="file"
-                      className="hidden"
-                      id="vendor-payment-file"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) {
-                          setAttachmentName(file.name);
-                          toast.success(`${FLEX_TEXT.attached}${file.name}`);
-                        }
-                      }}
-                    />
-                  </div>
+                  <AttachmentField inputId="vendor-payment-file" upload={attachment} onChange={setAttachment} />
                 </div>
               </div>
 
@@ -680,5 +645,76 @@ export default function VendorPayments() {
         </Dialog>
       </div>
     </Shell>
+  );
+}
+
+// Payments already recorded, newest first, with their attachment.
+function RecordedPayments() {
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+  const { data, isLoading } = useQuery({
+    queryKey: ["get", "/api/flex/vendor-payments", page, pageSize],
+    queryFn: async () => {
+      const query = new URLSearchParams({ skip: String((page - 1) * pageSize), limit: String(pageSize) });
+      const res = await fetch(`${BASE}/api/flex/vendor-payments?${query}`, { credentials: "include" });
+      if (!res.ok) throw await responseError(res, "Unable to load vendor payments");
+      return res.json() as Promise<{ data: any[]; totalCount: number; totalPages: number }>;
+    },
+  });
+  const rows = data?.data || [];
+  return (
+    <Card className="border-border shadow-sm">
+      <CardContent className="p-0">
+        <div className="border-b px-4 py-3 text-sm font-semibold">Recorded payments</div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-muted/40 text-muted-foreground">
+              <tr>
+                <th className="px-4 py-2.5">Payment</th>
+                <th className="px-4 py-2.5">Date</th>
+                <th className="px-4 py-2.5">Vendor</th>
+                <th className="px-4 py-2.5">Bill</th>
+                <th className="px-4 py-2.5 text-right">Amount</th>
+                <th className="px-4 py-2.5">Status</th>
+                <th className="px-4 py-2.5">Attachment</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {isLoading ? (
+                <tr><td colSpan={7} className="px-4 py-8 text-center text-muted-foreground">Loading…</td></tr>
+              ) : !rows.length ? (
+                <tr><td colSpan={7} className="px-4 py-8 text-center text-muted-foreground">No payments recorded yet.</td></tr>
+              ) : (
+                rows.map((payment) => (
+                  <tr key={payment.id}>
+                    <td className="px-4 py-2.5 font-medium">{payment.paymentNumber}</td>
+                    <td className="px-4 py-2.5">{String(payment.paymentDate || "").slice(0, 10)}</td>
+                    <td className="px-4 py-2.5">{payment.vendor}</td>
+                    <td className="px-4 py-2.5">{payment.invoiceReference}</td>
+                    <td className="px-4 py-2.5 text-right">{Number(payment.amount || 0).toLocaleString("en-IN")}</td>
+                    <td className="px-4 py-2.5">{payment.status}</td>
+                    <td className="px-4 py-2.5">
+                      {payment.attachmentUrl || payment.attachmentName ? (
+                        <AttachmentActions attachment={{ name: payment.attachmentName, url: payment.attachmentUrl, mimeType: payment.attachmentMimeType }} />
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+        <DataPagination
+          currentPage={page}
+          pageSize={pageSize}
+          totalCount={Number(data?.totalCount || 0)}
+          totalPages={Number(data?.totalPages || 0)}
+          onPageChange={setPage}
+          onPageSizeChange={(size) => { setPageSize(size); setPage(1); }}
+        />
+      </CardContent>
+    </Card>
   );
 }

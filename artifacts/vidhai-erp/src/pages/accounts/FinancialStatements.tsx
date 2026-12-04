@@ -1,172 +1,278 @@
-import { useEffect, useMemo, useState } from "react";
+// Financial Statements: Profit & Loss (period), Balance Sheet (as of To) and
+// Trial Balance (opening, period Dr/Cr, closing) from posted entries only.
+// Amounts are grouped under Tally statement heads; grouped Bank & Cash
+// amounts use their group's head. Every head has a supporting schedule that
+// exports to Excel / PDF with the lines behind each amount.
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import {
-  Download,
-  FileSpreadsheet,
-  Loader2,
-  TrendingUp,
-  TrendingDown,
-  Scale,
-  Building2,
-  Wallet,
-  CreditCard,
-  CheckCircle2,
-  AlertCircle,
-  Calendar,
-  ArrowRight,
-  ShieldCheck,
-  FileText,
-} from "lucide-react";
+import { AlertCircle, Calendar, CheckCircle2, ChevronDown, ChevronRight, FileSpreadsheet, FileText, Loader2, Scale, TrendingDown, TrendingUp } from "lucide-react";
 import { toast } from "sonner";
+import { exportReportExcel, exportReportPdf, type ReportDocument, type ReportRow, type ReportSection } from "@/lib/reportExport";
 
-type Account = {
-  id: number;
+type Line = { date: string; reference: string; description: string; sourceType: string; debit: number; credit: number };
+type ScheduleRow = {
+  accountId: number;
   accountCode: string;
   accountName: string;
-  accountType: "Asset" | "Liability" | "Equity" | "Revenue" | "Expense";
-  currentBalance: unknown;
-  periodBalance: unknown;
-  periodDebit: unknown;
-  periodCredit: unknown;
+  accountType: string;
+  groupName: string;
+  opening: number;
+  debit: number;
+  credit: number;
+  closing: number;
+  amount: number;
+  lines?: Line[];
+};
+type Head = { head: string; side: "Asset" | "Liability" | "Income" | "Expense"; trading: boolean; amount: number; rows: ScheduleRow[] };
+type TrialRow = {
+  accountId: number;
+  accountCode: string;
+  accountName: string;
+  accountType: string;
+  statementHead: string;
+  openingDebit: number;
+  openingCredit: number;
+  debit: number;
+  credit: number;
+  closingDebit: number;
+  closingCredit: number;
+};
+type Statements = {
+  dateFrom: string | null;
+  dateTo: string | null;
+  trialBalance: {
+    rows: TrialRow[];
+    totals: Omit<TrialRow, "accountId" | "accountCode" | "accountName" | "accountType" | "statementHead">;
+    difference: { opening: number; period: number; closing: number };
+  };
+  profitLoss: {
+    heads: Head[];
+    tradingIncome: number;
+    tradingExpense: number;
+    grossProfit: number;
+    indirectIncome: number;
+    indirectExpense: number;
+    totalIncome: number;
+    totalExpense: number;
+    netProfit: number;
+  };
+  balanceSheet: {
+    heads: Head[];
+    profitAndLoss: { broughtForward: number; currentPeriod: number; total: number };
+    openingDifference: { side: "Asset" | "Liability"; amount: number } | null;
+    totalAssets: number;
+    totalLiabilities: number;
+    difference: number;
+  };
 };
 
-const amount = (value: unknown) => {
+const num = (value: unknown) => {
   const parsed = Number((value as any)?.$numberDecimal ?? value ?? 0);
   return Number.isFinite(parsed) ? Math.round(parsed * 100) / 100 : 0;
 };
-
 const money = (value: unknown) =>
-  new Intl.NumberFormat("en-IN", {
-    style: "currency",
-    currency: "INR",
-    maximumFractionDigits: 2,
-  }).format(amount(value));
+  new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 }).format(num(value));
+const blank = (value: number) => (num(value) ? money(value) : "");
+const drCr = (value: number) => (num(value) ? `${money(Math.abs(value))} ${value < 0 ? "Cr" : "Dr"}` : "");
 
-const displayBalance = (account: Account) =>
-  ["Liability", "Equity", "Revenue"].includes(account.accountType)
-    ? -amount(account.periodBalance)
-    : amount(account.periodBalance);
+const REPORTS = { "profit-loss": "Profit & Loss", "balance-sheet": "Balance Sheet", "trial-balance": "Trial Balance" } as const;
+type ReportKey = keyof typeof REPORTS;
 
-const byCode = (left: Account, right: Account) =>
-  left.accountCode.localeCompare(right.accountCode, undefined, { numeric: true });
-
-function AccountRows({ rows }: { rows: Account[] }) {
-  if (!rows.length) {
-    return (
-      <div className="py-8 px-4 text-center text-xs text-muted-foreground flex flex-col items-center justify-center">
-        <FileText className="h-6 w-6 text-slate-300 dark:text-slate-600 mb-1.5" />
-        <span>No accounts recorded for this category in the selected period.</span>
-      </div>
-    );
-  }
+// One head with its accounts, expandable.
+function HeadBlock({ head, negativeTone }: { head: Head; negativeTone?: boolean }) {
+  const [open, setOpen] = useState(false);
   return (
-    <div className="divide-y divide-slate-100 dark:divide-slate-800/70">
-      {rows.map((account) => {
-        const bal = displayBalance(account);
-        const isNegative = bal < 0;
-        return (
-          <div
-            key={account.id}
-            className="grid grid-cols-[80px_1fr_auto] sm:grid-cols-[90px_1fr_auto] gap-3 px-4 sm:px-5 py-3 text-sm items-center hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
-          >
-            <span className="inline-flex items-center justify-center font-mono text-xs font-bold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200/60 dark:border-slate-700/60">
-              {account.accountCode}
-            </span>
-            <span
-              className="font-medium text-slate-800 dark:text-slate-200 truncate"
-              title={account.accountName}
-            >
-              {account.accountName}
-            </span>
-            <span
-              className={`font-mono font-bold text-right tabular-nums text-sm ${
-                isNegative
-                  ? "text-rose-600 dark:text-rose-400"
-                  : "text-slate-900 dark:text-slate-100"
-              }`}
-            >
-              {money(bal)}
-            </span>
-          </div>
-        );
-      })}
+    <div className="border-b border-slate-100 dark:border-slate-800 last:border-b-0">
+      <button type="button" className="flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm hover:bg-slate-50 dark:hover:bg-slate-800/40" onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown className="h-4 w-4 text-slate-400" /> : <ChevronRight className="h-4 w-4 text-slate-400" />}
+        <span className="flex-1 font-semibold">{head.head}</span>
+        <span className="text-xs text-muted-foreground">{head.rows.length} account{head.rows.length === 1 ? "" : "s"}</span>
+        <span className={`w-36 text-right font-mono font-semibold tabular-nums ${negativeTone && head.amount < 0 ? "text-rose-600" : ""}`}>{money(head.amount)}</span>
+      </button>
+      {open && (
+        <div className="bg-slate-50/60 pb-2 dark:bg-slate-900/40">
+          {head.rows.map((row) => (
+            <div key={`${row.accountId}-${row.groupName}`} className="grid grid-cols-[70px_1fr_auto] items-center gap-3 px-10 py-1.5 text-xs">
+              <span className="font-mono text-slate-500">{row.accountCode}</span>
+              <span className="truncate" title={row.accountName}>
+                {row.accountName}
+                {row.groupName && <span className="ml-2 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-700">Group: {row.groupName}</span>}
+              </span>
+              <span className={`w-32 text-right font-mono tabular-nums ${row.amount < 0 ? "text-rose-600" : ""}`}>{money(row.amount)}</span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
-function StatementSection({
-  title,
-  subtitle,
-  icon: Icon,
-  accent,
-  count,
-  total,
-  totalLabel,
-  children,
-}: {
-  title: string;
-  subtitle?: string;
-  icon?: any;
-  accent?: string;
-  count?: number;
-  total: number;
-  totalLabel?: string;
-  children: React.ReactNode;
-}) {
+function Side({ title, heads, total, extra, icon: Icon }: { title: string; heads: Head[]; total: number; extra?: React.ReactNode; icon: any }) {
   return (
-    <Card className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm overflow-hidden flex flex-col justify-between">
-      <div>
-        {/* Top Accent Ribbon */}
-        <div
-          className={`h-1.5 w-full bg-gradient-to-r ${
-            accent || "from-emerald-500 via-teal-500 to-cyan-500"
-          }`}
-        />
-
-        {/* Section Header */}
-        <div className="p-4 sm:p-5 pb-3 flex items-center justify-between border-b border-slate-100 dark:border-slate-800/80 bg-slate-50/50 dark:bg-slate-900/50">
-          <div className="flex items-center gap-2.5">
-            {Icon && (
-              <div className="h-8 w-8 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0 ring-1 ring-slate-200/60 dark:ring-slate-700/60 shadow-2xs">
-                <Icon className="h-4 w-4" />
-              </div>
-            )}
-            <div>
-              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 tracking-tight">
-                {title}
-              </h3>
-              {subtitle && (
-                <p className="text-[11px] text-muted-foreground">{subtitle}</p>
-              )}
-            </div>
-          </div>
-
-          {typeof count === "number" && (
-            <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200/80 dark:border-slate-700">
-              {count} {count === 1 ? "account" : "accounts"}
-            </span>
-          )}
-        </div>
-
-        {/* Section Rows */}
-        <div className="p-0">{children}</div>
+    <Card className="flex flex-col overflow-hidden rounded-2xl border border-slate-200/90 shadow-sm dark:border-slate-800">
+      <div className="flex items-center gap-2 border-b bg-slate-50/70 px-4 py-3 dark:bg-slate-900/50">
+        <Icon className="h-4 w-4 text-slate-600" />
+        <h3 className="text-base font-bold">{title}</h3>
       </div>
-
-      {/* Subtotal Footer */}
-      <div className="p-3.5 px-5 bg-slate-50/90 dark:bg-slate-800/60 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between">
-        <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-          {totalLabel || `Total ${title}`}
-        </span>
-        <span className="text-base sm:text-lg font-black tracking-tight text-slate-900 dark:text-slate-100 font-mono">
-          {money(total)}
-        </span>
+      <div className="flex-1">
+        {heads.length ? heads.map((head) => <HeadBlock key={head.head} head={head} negativeTone />) : <p className="px-4 py-6 text-center text-xs text-muted-foreground">Nothing posted.</p>}
+        {extra}
+      </div>
+      <div className="flex items-center justify-between border-t bg-slate-50/90 px-4 py-3 dark:bg-slate-800/60">
+        <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Total {title}</span>
+        <span className="font-mono text-lg font-black tabular-nums">{money(total)}</span>
       </div>
     </Card>
   );
+}
+
+// Opening balances post no counter entry (Tally style); what they leave
+// unbalanced is shown on the side that balances the sheet.
+function OpeningDifference({ value }: { value: number }) {
+  return (
+    <div className="flex items-center justify-between border-t px-4 py-2.5 text-sm font-semibold text-amber-800" title="Opening balances that don't balance each other (no counter entry is posted for openings)">
+      <span>Difference in Opening Balances</span>
+      <span className="font-mono tabular-nums">{money(value)}</span>
+    </div>
+  );
+}
+
+function Summary({ label, value, tone }: { label: string; value: number; tone?: "good" | "bad" }) {
+  return (
+    <div className="flex items-center justify-between px-4 py-2.5 text-sm font-semibold">
+      <span>{label}</span>
+      <span className={`font-mono tabular-nums ${tone === "good" ? "text-emerald-700" : tone === "bad" ? "text-rose-600" : ""}`}>{money(value)}</span>
+    </div>
+  );
+}
+
+// ---- Exports ----------------------------------------------------------------
+const headColumns = [
+  { key: "head", label: "Statement Head", width: 1.6 },
+  { key: "code", label: "Code", width: 0.7 },
+  { key: "account", label: "Account", width: 2 },
+  { key: "type", label: "Type", width: 0.8 },
+  { key: "group", label: "Group", width: 1.3 },
+  { key: "opening", label: "Opening (Dr+/Cr-)", money: true },
+  { key: "debit", label: "Debit", money: true },
+  { key: "credit", label: "Credit", money: true },
+  { key: "amount", label: "Amount", money: true },
+];
+function headRows(heads: Head[], showOpening: boolean): ReportRow[] {
+  return heads.flatMap((head) => [
+    ...head.rows.map((row) => ({
+      head: head.head,
+      code: row.accountCode,
+      account: row.accountName,
+      type: row.accountType,
+      group: row.groupName,
+      opening: showOpening ? row.opening : "",
+      debit: row.debit,
+      credit: row.credit,
+      amount: row.amount,
+    })),
+    { _style: "subtotal" as const, head: `Total ${head.head}`, amount: head.amount },
+  ]);
+}
+
+function summaryDocument(report: ReportKey, data: Statements, period: string): ReportDocument {
+  if (report === "trial-balance") {
+    const t = data.trialBalance;
+    return {
+      title: "Trial Balance",
+      subtitle: period,
+      landscape: true,
+      sections: [{
+        name: "Trial Balance",
+        columns: [
+          { key: "accountCode", label: "Code", width: 0.7 },
+          { key: "accountName", label: "Account", width: 2 },
+          { key: "accountType", label: "Type", width: 0.8 },
+          { key: "statementHead", label: "Statement Head", width: 1.4 },
+          { key: "openingDebit", label: "Opening Dr", money: true },
+          { key: "openingCredit", label: "Opening Cr", money: true },
+          { key: "debit", label: "Debit", money: true },
+          { key: "credit", label: "Credit", money: true },
+          { key: "closingDebit", label: "Closing Dr", money: true },
+          { key: "closingCredit", label: "Closing Cr", money: true },
+        ],
+        rows: [...t.rows, { _style: "total", accountName: "Total", ...t.totals }, { accountName: "Difference (Dr - Cr)", openingDebit: t.difference.opening, debit: t.difference.period, closingDebit: t.difference.closing }],
+      }],
+    };
+  }
+  if (report === "profit-loss") {
+    const p = data.profitLoss;
+    const pick = (side: Head["side"], trading: boolean) => p.heads.filter((head) => head.side === side && head.trading === trading);
+    const columns = headColumns.filter((column) => column.key !== "opening");
+    return {
+      title: "Profit & Loss",
+      subtitle: period,
+      landscape: true,
+      sections: [
+        { name: "Trading", title: "Trading Account", columns, rows: [...headRows(pick("Income", true), false), ...headRows(pick("Expense", true), false), { _style: "total", head: p.grossProfit >= 0 ? "Gross Profit" : "Gross Loss", amount: p.grossProfit }] },
+        { name: "Profit and Loss", title: "Profit & Loss Account", columns, rows: [...headRows(pick("Income", false), false), ...headRows(pick("Expense", false), false), { _style: "total", head: p.netProfit >= 0 ? "Net Profit" : "Net Loss", amount: p.netProfit }] },
+      ],
+    };
+  }
+  const b = data.balanceSheet;
+  return {
+    title: "Balance Sheet",
+    subtitle: period,
+    landscape: true,
+    sections: [
+      {
+        name: "Liabilities",
+        columns: headColumns,
+        rows: [
+          ...headRows(b.heads.filter((head) => head.side === "Liability"), true),
+          { _style: "heading", head: "Profit & Loss A/c" },
+          { head: "Profit & Loss A/c", account: "Opening balance (brought forward)", amount: b.profitAndLoss.broughtForward },
+          { head: "Profit & Loss A/c", account: "Current period", amount: b.profitAndLoss.currentPeriod },
+          { _style: "subtotal", head: "Total Profit & Loss A/c", amount: b.profitAndLoss.total },
+          ...(b.openingDifference?.side === "Liability" ? [{ head: "Difference in Opening Balances", amount: b.openingDifference.amount }] : []),
+          { _style: "total", head: "Total Liabilities", amount: b.totalLiabilities },
+        ],
+      },
+      { name: "Assets", columns: headColumns, rows: [...headRows(b.heads.filter((head) => head.side === "Asset"), true), ...(b.openingDifference?.side === "Asset" ? [{ head: "Difference in Opening Balances", amount: b.openingDifference.amount }] : []), { _style: "total", head: "Total Assets", amount: b.totalAssets }] },
+      { name: "Check", columns: [{ key: "label", label: "Check", width: 2 }, { key: "amount", label: "Amount", money: true }], rows: [{ label: "Assets - Liabilities (should be 0)", amount: b.difference }] },
+    ],
+  };
+}
+
+// Supporting schedules: one section per head, every line behind its amounts.
+function scheduleDocument(report: ReportKey, data: Statements, period: string): ReportDocument {
+  const heads = report === "profit-loss" ? data.profitLoss.heads : data.balanceSheet.heads;
+  const showOpening = report === "balance-sheet";
+  const sections: ReportSection[] = heads.map((head) => ({
+    name: head.head,
+    title: `Schedule: ${head.head}`,
+    columns: [
+      { key: "code", label: "Code", width: 0.6 },
+      { key: "account", label: "Account", width: 1.6 },
+      { key: "group", label: "Group", width: 1.1 },
+      { key: "date", label: "Date", width: 0.8 },
+      { key: "reference", label: "Reference", width: 1.2 },
+      { key: "description", label: "Description", width: 2 },
+      { key: "sourceType", label: "Source", width: 1 },
+      { key: "debit", label: "Debit", money: true },
+      { key: "credit", label: "Credit", money: true },
+      { key: "balance", label: "Amount", money: true },
+    ],
+    rows: [
+      ...head.rows.flatMap((row): ReportRow[] => [
+        { _style: "heading", code: row.accountCode, account: row.accountName, group: row.groupName },
+        ...(showOpening && row.opening ? [{ code: row.accountCode, account: row.accountName, description: "Opening balance", debit: row.opening > 0 ? row.opening : "", credit: row.opening < 0 ? -row.opening : "" }] : []),
+        ...(row.lines || []).map((line) => ({ code: row.accountCode, account: row.accountName, group: row.groupName, ...line })),
+        { _style: "subtotal", account: `Total ${row.accountName}`, debit: row.debit + (showOpening && row.opening > 0 ? row.opening : 0), credit: row.credit + (showOpening && row.opening < 0 ? -row.opening : 0), balance: row.amount },
+      ]),
+      { _style: "total", account: `Total ${head.head}`, balance: head.amount },
+    ],
+  }));
+  return { title: `${REPORTS[report]} - Supporting Schedules`, subtitle: period, landscape: true, sections };
 }
 
 export function FinancialStatements({
@@ -178,30 +284,30 @@ export function FinancialStatements({
 }) {
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
-  const [report, setReport] = useState("profit-loss");
-  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [report, setReport] = useState<ReportKey>("profit-loss");
+  const [data, setData] = useState<Statements | null>(null);
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState("");
   const [error, setError] = useState("");
 
   const query = useMemo(() => {
     const params = new URLSearchParams();
     if (dateFrom) params.set("dateFrom", dateFrom);
     if (dateTo) params.set("dateTo", dateTo);
-    return params.toString() ? `?${params}` : "";
+    return params.toString();
   }, [dateFrom, dateTo]);
 
   const applyPreset = (preset: "this-month" | "this-fy" | "all") => {
     const now = new Date();
-    const currentYear = now.getFullYear();
+    const year = now.getFullYear();
     if (preset === "this-month") {
       const month = String(now.getMonth() + 1).padStart(2, "0");
-      const lastDay = new Date(currentYear, now.getMonth() + 1, 0).getDate();
-      setDateFrom(`${currentYear}-${month}-01`);
-      setDateTo(`${currentYear}-${month}-${String(lastDay).padStart(2, "0")}`);
+      setDateFrom(`${year}-${month}-01`);
+      setDateTo(`${year}-${month}-${String(new Date(year, now.getMonth() + 1, 0).getDate()).padStart(2, "0")}`);
     } else if (preset === "this-fy") {
-      const fyStart = now.getMonth() >= 3 ? currentYear : currentYear - 1;
-      setDateFrom(`${fyStart}-04-01`);
-      setDateTo(`${fyStart + 1}-03-31`);
+      const start = now.getMonth() >= 3 ? year : year - 1;
+      setDateFrom(`${start}-04-01`);
+      setDateTo(`${start + 1}-03-31`);
     } else {
       setDateFrom("");
       setDateTo("");
@@ -218,8 +324,8 @@ export function FinancialStatements({
     let active = true;
     setLoading(true);
     setError("");
-    request(`/financial-statements${query}`)
-      .then((data) => active && setAccounts(Array.isArray(data?.accounts) ? data.accounts : []))
+    request(`/financial-statements${query ? `?${query}` : ""}`)
+      .then((result) => active && setData(result?.trialBalance ? result : null))
       .catch((reason) => active && setError(reason?.message || "Unable to load financial statements."))
       .finally(() => active && setLoading(false));
     return () => {
@@ -227,173 +333,33 @@ export function FinancialStatements({
     };
   }, [can, dateFrom, dateTo, query, request]);
 
-  const calculated = useMemo(() => {
-    const typed = (type: Account["accountType"]) =>
-      accounts.filter((account) => account.accountType === type).sort(byCode);
-    const revenue = typed("Revenue");
-    const expenses = typed("Expense");
-    const assets = typed("Asset");
-    const liabilities = typed("Liability");
-    const equity = typed("Equity");
-    const sum = (rows: Account[]) =>
-      amount(rows.reduce((total, account) => total + displayBalance(account), 0));
-    const totalRevenue = sum(revenue);
-    const totalExpenses = sum(expenses);
-    const netIncome = amount(totalRevenue - totalExpenses);
-    const totalAssets = sum(assets);
-    const totalLiabilities = sum(liabilities);
-    const totalEquity = sum(equity);
-    const balanceDifference = amount(totalAssets - totalLiabilities - totalEquity);
-    const trial = [...accounts].sort(byCode).map((account) => {
-      const net = displayBalance(account);
-      return {
-        ...account,
-        trialDebit: amount(account.periodDebit) > 0 ? amount(account.periodDebit) : Math.max(0, net),
-        trialCredit:
-          amount(account.periodCredit) > 0 ? amount(account.periodCredit) : Math.max(0, -net),
-      };
-    });
-    const totalDebit = amount(trial.reduce((total, account) => total + account.trialDebit, 0));
-    const totalCredit = amount(trial.reduce((total, account) => total + account.trialCredit, 0));
-    return {
-      revenue,
-      expenses,
-      assets,
-      liabilities,
-      equity,
-      totalRevenue,
-      totalExpenses,
-      netIncome,
-      totalAssets,
-      totalLiabilities,
-      totalEquity,
-      balanceDifference,
-      trial,
-      totalDebit,
-      totalCredit,
-      trialDifference: amount(totalDebit - totalCredit),
-    };
-  }, [accounts]);
+  const period =
+    report === "balance-sheet"
+      ? `As of ${dateTo || new Date().toISOString().slice(0, 10)}${dateFrom ? ` (profit for ${dateFrom} to ${dateTo || "today"})` : ""}`
+      : dateFrom && dateTo
+        ? `Period: ${dateFrom} to ${dateTo}`
+        : dateFrom
+          ? `Period: from ${dateFrom}`
+          : dateTo
+            ? `Period: up to ${dateTo}`
+            : "Period: all posted entries";
 
-  const periodLabel =
-    dateFrom && dateTo
-      ? `${dateFrom} to ${dateTo}`
-      : dateFrom
-        ? `From ${dateFrom}`
-        : dateTo
-          ? `Up to ${dateTo}`
-          : `As of ${new Date().toLocaleDateString("en-IN")}`;
-
-  const exportRows = () => {
-    if (report === "profit-loss")
-      return [
-        ...calculated.revenue.map((x) => ({
-          Section: "Revenue",
-          Code: x.accountCode,
-          Account: x.accountName,
-          Amount: displayBalance(x),
-        })),
-        ...calculated.expenses.map((x) => ({
-          Section: "Expense",
-          Code: x.accountCode,
-          Account: x.accountName,
-          Amount: displayBalance(x),
-        })),
-        { Section: "Total Revenue", Code: "", Account: "", Amount: calculated.totalRevenue },
-        { Section: "Total Expense", Code: "", Account: "", Amount: calculated.totalExpenses },
-        {
-          Section: calculated.netIncome >= 0 ? "Net Profit" : "Net Loss",
-          Code: "",
-          Account: "",
-          Amount: Math.abs(calculated.netIncome),
-        },
-      ];
-    if (report === "balance-sheet")
-      return [
-        ...calculated.assets.map((x) => ({
-          Section: "Asset",
-          Code: x.accountCode,
-          Account: x.accountName,
-          Amount: displayBalance(x),
-        })),
-        ...calculated.liabilities.map((x) => ({
-          Section: "Liability",
-          Code: x.accountCode,
-          Account: x.accountName,
-          Amount: displayBalance(x),
-        })),
-        ...calculated.equity.map((x) => ({
-          Section: "Equity",
-          Code: x.accountCode,
-          Account: x.accountName,
-          Amount: displayBalance(x),
-        })),
-        { Section: "Total Assets", Code: "", Account: "", Amount: calculated.totalAssets },
-        {
-          Section: "Liabilities + Equity",
-          Code: "",
-          Account: "",
-          Amount: amount(calculated.totalLiabilities + calculated.totalEquity),
-        },
-        { Section: "Difference", Code: "", Account: "", Amount: calculated.balanceDifference },
-      ];
-    return calculated.trial.map((x) => ({
-      Code: x.accountCode,
-      Account: x.accountName,
-      Type: x.accountType,
-      Debit: x.trialDebit,
-      Credit: x.trialCredit,
-    }));
-  };
-
-  const reportName =
-    report === "profit-loss"
-      ? "Profit & Loss"
-      : report === "balance-sheet"
-        ? "Balance Sheet"
-        : "Trial Balance";
-
-  const exportExcel = async () => {
+  const runExport = async (kind: "excel" | "pdf", schedules: boolean) => {
+    const permission = kind === "excel" ? "export" : "download";
+    setExporting(`${kind}-${schedules}`);
     try {
-      await request(`/financial-statements/export${query}`);
-      const XLSX = await import("xlsx");
-      const workbook = XLSX.utils.book_new();
-      const worksheet = XLSX.utils.json_to_sheet([
-        { Section: reportName, Code: "", Account: periodLabel, Amount: "" },
-        ...exportRows(),
-      ]);
-      XLSX.utils.book_append_sheet(workbook, worksheet, reportName.slice(0, 31));
-      XLSX.writeFile(workbook, `${reportName.replace(/[^A-Za-z]+/g, "_")}.xlsx`);
+      // The export/download routes check the permission and return the data.
+      const params = new URLSearchParams(query);
+      if (schedules) params.set("detail", "1");
+      const fresh: Statements = await request(`/financial-statements/${permission}?${params}`);
+      const doc = schedules && report !== "trial-balance" ? scheduleDocument(report, fresh, period) : summaryDocument(report, fresh, period);
+      const file = `${doc.title}_${dateFrom || "start"}_${dateTo || "today"}`;
+      if (kind === "excel") await exportReportExcel(doc, file);
+      else await exportReportPdf(doc, file);
     } catch (reason: any) {
       toast.error(reason?.message || "Unable to export report.");
-    }
-  };
-
-  const downloadPdf = async () => {
-    try {
-      await request(`/financial-statements/download${query}`);
-      const popup = window.open("", "_blank");
-      if (!popup) throw Error("Allow pop-ups to download the PDF report.");
-      popup.opener = null;
-      const rows = exportRows();
-      const columns = Object.keys(rows[0] || {});
-      const escape = (value: unknown) =>
-        String(value ?? "").replace(
-          /[&<>\"]/g,
-          (char) =>
-            ({
-              "&": "&amp;",
-              "<": "&lt;",
-              ">": "&gt;",
-              '\"': "&quot;",
-            })[char] || char,
-        );
-      popup.document.write(
-        `<!doctype html><html><head><title>${escape(reportName)}</title><style>body{font:14px Arial;padding:28px;color:#172b26}h1{margin-bottom:4px}p{color:#607b73}table{border-collapse:collapse;width:100%;margin-top:24px}th,td{border:1px solid #cbd8d4;padding:8px;text-align:left}th{background:#edf4f2}@media print{button{display:none}}</style></head><body><h1>${escape(reportName)}</h1><p>${escape(periodLabel)}</p><table><thead><tr>${columns.map((c) => `<th>${escape(c)}</th>`).join("")}</tr></thead><tbody>${rows.map((row: any) => `<tr>${columns.map((c) => `<td>${escape(row[c])}</td>`).join("")}</tr>`).join("")}</tbody></table><script>window.onload=()=>window.print()</script></body></html>`,
-      );
-      popup.document.close();
-    } catch (reason: any) {
-      toast.error(reason?.message || "Unable to prepare PDF report.");
+    } finally {
+      setExporting("");
     }
   };
 
@@ -402,651 +368,174 @@ export function FinancialStatements({
       <Card>
         <CardContent className="p-8 text-center">
           <h3 className="font-semibold">Access Denied</h3>
-          <p className="mt-1 text-sm text-muted-foreground">
-            You do not have permission to view Financial Statements.
-          </p>
+          <p className="mt-1 text-sm text-muted-foreground">You do not have permission to view Financial Statements.</p>
         </CardContent>
       </Card>
     );
   }
 
+  const exportButton = (kind: "excel" | "pdf", schedules: boolean) => {
+    const allowed = can(kind === "excel" ? "accounts.financial_statements.export" : "accounts.financial_statements.download");
+    if (!allowed || (schedules && report === "trial-balance")) return null;
+    const busy = exporting === `${kind}-${schedules}`;
+    const Icon = kind === "excel" ? FileSpreadsheet : FileText;
+    return (
+      <Button key={`${kind}-${schedules}`} type="button" size="sm" variant="outline" className="h-8 rounded-lg text-xs font-semibold" disabled={loading || Boolean(exporting)} onClick={() => void runExport(kind, schedules)}>
+        {busy ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Icon className="mr-1.5 h-3.5 w-3.5" />}
+        {schedules ? `Schedules ${kind === "excel" ? "Excel" : "PDF"}` : kind === "excel" ? "Excel" : "PDF"}
+      </Button>
+    );
+  };
+
+  const p = data?.profitLoss;
+  const b = data?.balanceSheet;
+  const t = data?.trialBalance;
+  const pick = (heads: Head[] | undefined, side: Head["side"], trading?: boolean) =>
+    (heads || []).filter((head) => head.side === side && (trading === undefined || head.trading === trading));
+
   return (
     <div className="space-y-5">
-      {/* Top Filter & Action Toolbar */}
-      <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs space-y-3">
-        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-          {/* Quick Presets */}
+      <div className="space-y-3 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900 sm:p-5">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1 mr-1">
-              <Calendar className="h-3.5 w-3.5 text-slate-400" />
-              Presets:
+            <span className="mr-1 flex items-center gap-1 text-xs font-bold uppercase tracking-wider text-slate-500">
+              <Calendar className="h-3.5 w-3.5 text-slate-400" /> Presets:
             </span>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-8 rounded-lg text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              onClick={() => applyPreset("this-month")}
-            >
-              This Month
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-8 rounded-lg text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              onClick={() => applyPreset("this-fy")}
-            >
-              Current FY
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-8 rounded-lg text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              onClick={() => applyPreset("all")}
-            >
-              All Time
-            </Button>
+            <Button type="button" size="sm" variant="outline" className="h-8 rounded-lg text-xs font-semibold" onClick={() => applyPreset("this-month")}>This Month</Button>
+            <Button type="button" size="sm" variant="outline" className="h-8 rounded-lg text-xs font-semibold" onClick={() => applyPreset("this-fy")}>Current FY</Button>
+            <Button type="button" size="sm" variant="outline" className="h-8 rounded-lg text-xs font-semibold" onClick={() => applyPreset("all")}>All Time</Button>
           </div>
-
-          {/* Export Actions */}
-          <div className="flex items-center gap-2">
-            {can("accounts.financial_statements.export") && (
-              <Button
-                type="button"
-                variant="outline"
-                className="h-9 px-3.5 rounded-xl border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 font-semibold text-xs sm:text-sm shadow-2xs cursor-pointer"
-                onClick={() => void exportExcel()}
-                disabled={loading}
-              >
-                {loading ? (
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                ) : (
-                  <FileSpreadsheet className="mr-2 h-4 w-4 text-emerald-600" />
-                )}
-                Export XLSX
-              </Button>
-            )}
-            {can("accounts.financial_statements.download") && (
-              <Button
-                type="button"
-                variant="outline"
-                className="h-9 px-3.5 rounded-xl border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold text-xs sm:text-sm shadow-2xs cursor-pointer"
-                onClick={() => void downloadPdf()}
-                disabled={loading}
-              >
-                {loading ? (
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                ) : (
-                  <Download className="mr-2 h-4 w-4 text-slate-600" />
-                )}
-                Download PDF
-              </Button>
-            )}
+          <div className="flex flex-wrap items-center gap-2">
+            {exportButton("excel", false)}
+            {exportButton("pdf", false)}
+            {exportButton("excel", true)}
+            {exportButton("pdf", true)}
           </div>
         </div>
-
-        {/* Custom Date Filter Inputs */}
-        <div className="grid gap-3 sm:grid-cols-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+        <div className="grid gap-3 border-t border-slate-100 pt-3 dark:border-slate-800 sm:grid-cols-2">
           <div className="space-y-1">
-            <Label
-              htmlFor="statement-from"
-              className="text-xs font-semibold text-slate-600 dark:text-slate-400"
-            >
-              From Date
-            </Label>
-            <Input
-              id="statement-from"
-              type="date"
-              className="h-9 rounded-lg"
-              value={dateFrom}
-              max={dateTo || undefined}
-              onChange={(event) => setDateFrom(event.target.value)}
-            />
+            <Label htmlFor="statement-from" className="text-xs font-semibold text-slate-600">From Date</Label>
+            <Input id="statement-from" type="date" className="h-9 rounded-lg" value={dateFrom} max={dateTo || undefined} onChange={(event) => setDateFrom(event.target.value)} />
           </div>
           <div className="space-y-1">
-            <Label
-              htmlFor="statement-to"
-              className="text-xs font-semibold text-slate-600 dark:text-slate-400"
-            >
-              To Date
-            </Label>
-            <Input
-              id="statement-to"
-              type="date"
-              className="h-9 rounded-lg"
-              value={dateTo}
-              min={dateFrom || undefined}
-              onChange={(event) => setDateTo(event.target.value)}
-            />
+            <Label htmlFor="statement-to" className="text-xs font-semibold text-slate-600">To Date</Label>
+            <Input id="statement-to" type="date" className="h-9 rounded-lg" value={dateTo} min={dateFrom || undefined} onChange={(event) => setDateTo(event.target.value)} />
           </div>
         </div>
+        <p className="text-xs text-muted-foreground">
+          Posted entries only. The Balance Sheet is the position as of the To date; the period's profit is carried to the Profit &amp; Loss A/c. Grouped Bank &amp; Cash amounts appear under their group's statement head.
+        </p>
       </div>
 
       {error && (
-        <div className="flex items-center gap-2 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive font-medium">
-          <AlertCircle className="h-4 w-4 shrink-0" />
-          {error}
+        <div className="flex items-center gap-2 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm font-medium text-destructive">
+          <AlertCircle className="h-4 w-4 shrink-0" /> {error}
         </div>
       )}
 
-      {loading ? (
-        <div className="flex min-h-64 items-center justify-center rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 text-muted-foreground">
-          <Loader2 className="mr-2 h-5 w-5 animate-spin text-primary" />
-          Calculating financial statements...
+      {loading || !data ? (
+        <div className="flex min-h-64 items-center justify-center rounded-2xl border bg-white text-muted-foreground dark:bg-slate-900">
+          {loading ? <><Loader2 className="mr-2 h-5 w-5 animate-spin text-primary" /> Calculating financial statements...</> : "No data."}
         </div>
       ) : (
-        <Tabs value={report} onValueChange={setReport} className="space-y-5">
-          {/* Segmented Tab List */}
-          <TabsList className="grid h-12 w-full grid-cols-3 rounded-2xl bg-slate-100/90 dark:bg-slate-800/80 p-1.5 border border-slate-200/70 dark:border-slate-700/60 shadow-xs">
-            <TabsTrigger
-              value="profit-loss"
-              className="rounded-xl font-bold text-xs sm:text-sm data-[state=active]:bg-white data-[state=active]:text-slate-900 data-[state=active]:shadow-sm cursor-pointer"
-            >
-              <TrendingUp className="mr-2 h-4 w-4 text-emerald-500" />
-              Profit & Loss
-            </TabsTrigger>
-            <TabsTrigger
-              value="balance-sheet"
-              className="rounded-xl font-bold text-xs sm:text-sm data-[state=active]:bg-white data-[state=active]:text-slate-900 data-[state=active]:shadow-sm cursor-pointer"
-            >
-              <Building2 className="mr-2 h-4 w-4 text-blue-500" />
-              Balance Sheet
-            </TabsTrigger>
-            <TabsTrigger
-              value="trial-balance"
-              className="rounded-xl font-bold text-xs sm:text-sm data-[state=active]:bg-white data-[state=active]:text-slate-900 data-[state=active]:shadow-sm cursor-pointer"
-            >
-              <Scale className="mr-2 h-4 w-4 text-purple-500" />
-              Trial Balance
-            </TabsTrigger>
+        <Tabs value={report} onValueChange={(value) => setReport(value as ReportKey)} className="space-y-5">
+          <TabsList className="grid h-11 w-full grid-cols-3 rounded-2xl bg-slate-100/90 p-1.5 dark:bg-slate-800/80">
+            {(Object.keys(REPORTS) as ReportKey[]).map((key) => (
+              <TabsTrigger key={key} value={key} className="rounded-xl text-xs font-semibold sm:text-sm">{REPORTS[key]}</TabsTrigger>
+            ))}
           </TabsList>
+          <p className="text-xs font-medium text-muted-foreground">{period}</p>
 
-          {/* Statement Period Badge */}
-          <div className="text-center">
-            <h2 className="text-lg sm:text-xl font-black text-slate-900 dark:text-slate-100 tracking-tight">
-              {reportName} Statement
-            </h2>
-            <p className="text-xs font-semibold text-slate-500 dark:text-slate-400 mt-0.5">
-              Period: {periodLabel}
-            </p>
-          </div>
-
-          {/* ======================================================== */}
-          {/* 1. PROFIT & LOSS VIEW */}
-          {/* ======================================================== */}
-          <TabsContent value="profit-loss" className="space-y-5 mt-0">
-            {/* Executive KPI Metric Cards */}
-            <div className="grid gap-4 sm:grid-cols-3">
-              {/* Revenue Metric */}
-              <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs flex items-center justify-between">
-                <div>
-                  <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
-                    Total Revenue
-                  </span>
-                  <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 font-mono mt-0.5">
-                    {money(calculated.totalRevenue)}
-                  </div>
-                  <span className="text-[11px] font-medium text-slate-500">
-                    {calculated.revenue.length} income line(s)
-                  </span>
-                </div>
-                <div className="h-11 w-11 rounded-2xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 ring-4 ring-emerald-500/5">
-                  <TrendingUp className="h-5 w-5" />
-                </div>
-              </div>
-
-              {/* Expenses Metric */}
-              <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs flex items-center justify-between">
-                <div>
-                  <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
-                    Total Expenses
-                  </span>
-                  <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 font-mono mt-0.5">
-                    {money(calculated.totalExpenses)}
-                  </div>
-                  <span className="text-[11px] font-medium text-slate-500">
-                    {calculated.expenses.length} expense category(s)
-                  </span>
-                </div>
-                <div className="h-11 w-11 rounded-2xl bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0 ring-4 ring-rose-500/5">
-                  <TrendingDown className="h-5 w-5" />
-                </div>
-              </div>
-
-              {/* Net Result Metric */}
-              <div
-                className={`rounded-2xl border p-4 sm:p-5 shadow-xs flex items-center justify-between ${
-                  calculated.netIncome >= 0
-                    ? "border-emerald-500/30 bg-emerald-50/30 dark:bg-emerald-950/20"
-                    : "border-rose-500/30 bg-rose-50/30 dark:bg-rose-950/20"
-                }`}
-              >
-                <div>
-                  <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
-                    {calculated.netIncome >= 0 ? "Net Profit" : "Net Loss"}
-                  </span>
-                  <div
-                    className={`text-xl sm:text-2xl font-black font-mono mt-0.5 ${
-                      calculated.netIncome >= 0
-                        ? "text-emerald-600 dark:text-emerald-400"
-                        : "text-rose-600 dark:text-rose-400"
-                    }`}
-                  >
-                    {money(Math.abs(calculated.netIncome))}
-                  </div>
-                  <span
-                    className={`text-[11px] font-bold ${
-                      calculated.netIncome >= 0 ? "text-emerald-700" : "text-rose-700"
-                    }`}
-                  >
-                    {calculated.netIncome >= 0 ? "Profitable Period" : "Operating Deficit"}
-                  </span>
-                </div>
-                <div
-                  className={`h-11 w-11 rounded-2xl flex items-center justify-center shrink-0 ring-4 ${
-                    calculated.netIncome >= 0
-                      ? "bg-emerald-600 text-white shadow-md shadow-emerald-600/20 ring-emerald-500/10"
-                      : "bg-rose-600 text-white shadow-md shadow-rose-600/20 ring-rose-500/10"
-                  }`}
-                >
-                  {calculated.netIncome >= 0 ? (
-                    <TrendingUp className="h-5 w-5" />
-                  ) : (
-                    <TrendingDown className="h-5 w-5" />
-                  )}
-                </div>
-              </div>
+          <TabsContent value="profit-loss" className="mt-0 space-y-4">
+            <div className="grid gap-4 lg:grid-cols-2">
+              <Side title="Income" icon={TrendingUp} heads={pick(p!.heads, "Income")} total={p!.totalIncome} />
+              <Side title="Expenses" icon={TrendingDown} heads={pick(p!.heads, "Expense")} total={p!.totalExpense} />
             </div>
+            <Card className="divide-y rounded-2xl">
+              <Summary label="Trading income (Sales + Direct Incomes)" value={p!.tradingIncome} />
+              <Summary label="Trading expenses (Purchases + Direct Expenses)" value={p!.tradingExpense} />
+              <Summary label={p!.grossProfit >= 0 ? "Gross Profit" : "Gross Loss"} value={p!.grossProfit} tone={p!.grossProfit >= 0 ? "good" : "bad"} />
+              <Summary label="Indirect Incomes" value={p!.indirectIncome} />
+              <Summary label="Indirect Expenses" value={p!.indirectExpense} />
+              <Summary label={p!.netProfit >= 0 ? "Net Profit" : "Net Loss"} value={p!.netProfit} tone={p!.netProfit >= 0 ? "good" : "bad"} />
+            </Card>
+          </TabsContent>
 
-            {/* Revenue & Expenses 2-Column Ledger Cards */}
-            <div className="grid gap-5 lg:grid-cols-2">
-              <StatementSection
-                title="Revenue"
-                subtitle="Income from sales & services"
-                icon={TrendingUp}
-                accent="from-emerald-400 via-teal-500 to-cyan-500"
-                count={calculated.revenue.length}
-                total={calculated.totalRevenue}
-                totalLabel="Total Revenue"
-              >
-                <AccountRows rows={calculated.revenue} />
-              </StatementSection>
-
-              <StatementSection
-                title="Expenses"
-                subtitle="Operating, administrative & financial charges"
-                icon={TrendingDown}
-                accent="from-rose-500 via-pink-500 to-amber-500"
-                count={calculated.expenses.length}
-                total={calculated.totalExpenses}
-                totalLabel="Total Expenses"
-              >
-                <AccountRows rows={calculated.expenses} />
-              </StatementSection>
-            </div>
-
-            {/* High-Impact Luxury Net Result Banner */}
-            <div
-              className={`relative overflow-hidden rounded-2xl p-5 sm:p-6 border-2 shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 transition-all ${
-                calculated.netIncome >= 0
-                  ? "bg-gradient-to-r from-emerald-50/90 via-teal-50/50 to-emerald-50/90 dark:from-emerald-950/40 dark:via-teal-950/20 dark:to-emerald-950/30 border-emerald-500/30"
-                  : "bg-gradient-to-r from-rose-50/90 via-amber-50/40 to-rose-50/90 dark:from-rose-950/40 dark:via-amber-950/20 dark:to-rose-950/30 border-rose-500/30"
-              }`}
-            >
-              <div className="flex items-center gap-4">
-                <div
-                  className={`h-12 w-12 rounded-2xl flex items-center justify-center shadow-md ring-4 shrink-0 ${
-                    calculated.netIncome >= 0
-                      ? "bg-emerald-600 text-white shadow-emerald-500/20 ring-emerald-500/10"
-                      : "bg-rose-600 text-white shadow-rose-500/20 ring-rose-500/10"
-                  }`}
-                >
-                  {calculated.netIncome >= 0 ? (
-                    <TrendingUp className="h-6 w-6" />
-                  ) : (
-                    <TrendingDown className="h-6 w-6" />
-                  )}
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-lg sm:text-xl font-black tracking-tight text-slate-900 dark:text-slate-100">
-                      {calculated.netIncome >= 0 ? "Net Profit" : "Net Loss"}
-                    </h3>
-                    <span
-                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold border ${
-                        calculated.netIncome >= 0
-                          ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/20"
-                          : "bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/20"
-                      }`}
-                    >
-                      {calculated.netIncome >= 0 ? "Profitable Period" : "Operating Deficit"}
-                    </span>
+          <TabsContent value="balance-sheet" className="mt-0 space-y-4">
+            <div className="grid gap-4 lg:grid-cols-2">
+              <Side
+                title="Liabilities"
+                icon={Scale}
+                heads={pick(b!.heads, "Liability")}
+                total={b!.totalLiabilities}
+                extra={
+                  <div className="border-t px-4 py-2.5 text-sm">
+                    <div className="flex items-center justify-between font-semibold">
+                      <span>Profit &amp; Loss A/c</span>
+                      <span className={`font-mono tabular-nums ${b!.profitAndLoss.total < 0 ? "text-rose-600" : ""}`}>{money(b!.profitAndLoss.total)}</span>
+                    </div>
+                    <div className="mt-1 space-y-0.5 pl-6 text-xs text-muted-foreground">
+                      <div className="flex justify-between"><span>Opening balance</span><span className="font-mono">{money(b!.profitAndLoss.broughtForward)}</span></div>
+                      <div className="flex justify-between"><span>Current period</span><span className="font-mono">{money(b!.profitAndLoss.currentPeriod)}</span></div>
+                    </div>
+                    {b!.openingDifference?.side === "Liability" && <OpeningDifference value={b!.openingDifference.amount} />}
                   </div>
-                  <p className="text-xs text-muted-foreground mt-0.5">
-                    Calculated as Total Revenue ({money(calculated.totalRevenue)}) minus Total
-                    Expenses ({money(calculated.totalExpenses)})
-                  </p>
-                </div>
-              </div>
-
-              <div className="text-left sm:text-right shrink-0">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">
-                  {calculated.netIncome >= 0 ? "Total Net Profit" : "Total Net Loss"}
-                </span>
-                <div
-                  className={`text-2xl sm:text-3xl font-black tracking-tight font-mono mt-0.5 ${
-                    calculated.netIncome >= 0
-                      ? "text-emerald-600 dark:text-emerald-400"
-                      : "text-rose-600 dark:text-rose-400"
-                  }`}
-                >
-                  {money(Math.abs(calculated.netIncome))}
-                </div>
-              </div>
+                }
+              />
+              <Side title="Assets" icon={Scale} heads={pick(b!.heads, "Asset")} total={b!.totalAssets}
+                extra={b!.openingDifference?.side === "Asset" ? <OpeningDifference value={b!.openingDifference.amount} /> : undefined} />
+            </div>
+            <div className={`flex items-center gap-2 rounded-xl border p-3 text-sm font-medium ${b!.difference ? "border-rose-300 bg-rose-50 text-rose-700" : "border-emerald-300 bg-emerald-50 text-emerald-700"}`}>
+              {b!.difference ? <AlertCircle className="h-4 w-4" /> : <CheckCircle2 className="h-4 w-4" />}
+              {b!.difference ? `Assets and liabilities differ by ${money(b!.difference)}. Check the Trial Balance difference.` : "Balance Sheet tallies."}
             </div>
           </TabsContent>
 
-          {/* ======================================================== */}
-          {/* 2. BALANCE SHEET VIEW */}
-          {/* ======================================================== */}
-          <TabsContent value="balance-sheet" className="space-y-5 mt-0">
-            {/* KPI Cards */}
-            <div className="grid gap-4 sm:grid-cols-3">
-              <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs flex items-center justify-between">
-                <div>
-                  <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
-                    Total Assets
-                  </span>
-                  <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 font-mono mt-0.5">
-                    {money(calculated.totalAssets)}
-                  </div>
-                  <span className="text-[11px] font-medium text-slate-500">
-                    {calculated.assets.length} asset accounts
-                  </span>
-                </div>
-                <div className="h-11 w-11 rounded-2xl bg-blue-500/10 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
-                  <Wallet className="h-5 w-5" />
-                </div>
-              </div>
-
-              <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs flex items-center justify-between">
-                <div>
-                  <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
-                    Total Liabilities
-                  </span>
-                  <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 font-mono mt-0.5">
-                    {money(calculated.totalLiabilities)}
-                  </div>
-                  <span className="text-[11px] font-medium text-slate-500">
-                    {calculated.liabilities.length} liability accounts
-                  </span>
-                </div>
-                <div className="h-11 w-11 rounded-2xl bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
-                  <CreditCard className="h-5 w-5" />
-                </div>
-              </div>
-
-              <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs flex items-center justify-between">
-                <div>
-                  <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
-                    Total Equity
-                  </span>
-                  <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 font-mono mt-0.5">
-                    {money(calculated.totalEquity)}
-                  </div>
-                  <span className="text-[11px] font-medium text-slate-500">
-                    {calculated.equity.length} equity accounts
-                  </span>
-                </div>
-                <div className="h-11 w-11 rounded-2xl bg-purple-500/10 text-purple-600 dark:text-purple-400 flex items-center justify-center shrink-0">
-                  <Building2 className="h-5 w-5" />
-                </div>
-              </div>
-            </div>
-
-            {/* Sections */}
-            <div className="grid gap-5 lg:grid-cols-2">
-              <StatementSection
-                title="Assets"
-                subtitle="Current, liquid & non-current resources"
-                icon={Wallet}
-                accent="from-blue-500 via-cyan-500 to-teal-500"
-                count={calculated.assets.length}
-                total={calculated.totalAssets}
-                totalLabel="Total Assets"
-              >
-                <AccountRows rows={calculated.assets} />
-              </StatementSection>
-
-              <div className="space-y-5">
-                <StatementSection
-                  title="Liabilities"
-                  subtitle="Debts, payables & financial obligations"
-                  icon={CreditCard}
-                  accent="from-amber-500 via-orange-500 to-rose-500"
-                  count={calculated.liabilities.length}
-                  total={calculated.totalLiabilities}
-                  totalLabel="Total Liabilities"
-                >
-                  <AccountRows rows={calculated.liabilities} />
-                </StatementSection>
-
-                <StatementSection
-                  title="Equity"
-                  subtitle="Owner's equity, capital & reserves"
-                  icon={Building2}
-                  accent="from-purple-500 via-indigo-500 to-blue-500"
-                  count={calculated.equity.length}
-                  total={calculated.totalEquity}
-                  totalLabel="Total Equity"
-                >
-                  <AccountRows rows={calculated.equity} />
-                </StatementSection>
-              </div>
-            </div>
-
-            {/* Balance Sheet Verification Cards */}
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 flex items-center justify-between shadow-xs">
-                <div className="flex items-center gap-3">
-                  <div className="h-10 w-10 rounded-xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
-                    <Scale className="h-5 w-5" />
-                  </div>
-                  <div>
-                    <p className="text-xs text-muted-foreground font-semibold">
-                      Liabilities + Equity
-                    </p>
-                    <p className="text-lg sm:text-xl font-black font-mono text-slate-900 dark:text-slate-100">
-                      {money(calculated.totalLiabilities + calculated.totalEquity)}
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <div
-                className={`rounded-2xl border p-4 sm:p-5 flex items-center justify-between shadow-xs ${
-                  Math.abs(calculated.balanceDifference) <= 0.01
-                    ? "border-emerald-500/30 bg-emerald-50/40 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-200"
-                    : "border-rose-500/30 bg-rose-50/40 dark:bg-rose-950/20 text-rose-800 dark:text-rose-200"
-                }`}
-              >
-                <div className="flex items-center gap-3">
-                  <div
-                    className={`h-10 w-10 rounded-xl flex items-center justify-center ${
-                      Math.abs(calculated.balanceDifference) <= 0.01
-                        ? "bg-emerald-500/10 text-emerald-600"
-                        : "bg-rose-500/10 text-rose-600"
-                    }`}
-                  >
-                    {Math.abs(calculated.balanceDifference) <= 0.01 ? (
-                      <CheckCircle2 className="h-5 w-5" />
-                    ) : (
-                      <AlertCircle className="h-5 w-5" />
-                    )}
-                  </div>
-                  <div>
-                    <p className="text-xs font-semibold">
-                      {Math.abs(calculated.balanceDifference) <= 0.01
-                        ? "Balance Sheet Status"
-                        : "Balance Difference"}
-                    </p>
-                    <p className="text-lg sm:text-xl font-black font-mono">
-                      {Math.abs(calculated.balanceDifference) <= 0.01
-                        ? "Balanced & Reconciled (₹0.00)"
-                        : money(calculated.balanceDifference)}
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </TabsContent>
-
-          {/* ======================================================== */}
-          {/* 3. TRIAL BALANCE VIEW */}
-          {/* ======================================================== */}
-          <TabsContent value="trial-balance" className="space-y-5 mt-0">
-            {/* KPI Cards */}
-            <div className="grid gap-4 sm:grid-cols-3">
-              <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs flex items-center justify-between">
-                <div>
-                  <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
-                    Total Debits
-                  </span>
-                  <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 font-mono mt-0.5">
-                    {money(calculated.totalDebit)}
-                  </div>
-                </div>
-                <div className="h-10 w-10 rounded-xl bg-blue-500/10 text-blue-600 flex items-center justify-center">
-                  <Scale className="h-5 w-5" />
-                </div>
-              </div>
-
-              <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs flex items-center justify-between">
-                <div>
-                  <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
-                    Total Credits
-                  </span>
-                  <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 font-mono mt-0.5">
-                    {money(calculated.totalCredit)}
-                  </div>
-                </div>
-                <div className="h-10 w-10 rounded-xl bg-purple-500/10 text-purple-600 flex items-center justify-center">
-                  <Scale className="h-5 w-5" />
-                </div>
-              </div>
-
-              <div
-                className={`rounded-2xl border p-4 sm:p-5 shadow-xs flex items-center justify-between ${
-                  Math.abs(calculated.trialDifference) <= 0.01
-                    ? "border-emerald-500/30 bg-emerald-50/40 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-200"
-                    : "border-rose-500/30 bg-rose-50/40 dark:bg-rose-950/20 text-rose-800 dark:text-rose-200"
-                }`}
-              >
-                <div>
-                  <span className="text-[11px] font-bold uppercase tracking-wider block">
-                    {Math.abs(calculated.trialDifference) <= 0.01
-                      ? "Trial Balance Status"
-                      : "Difference"}
-                  </span>
-                  <div className="text-lg sm:text-xl font-black font-mono mt-0.5">
-                    {Math.abs(calculated.trialDifference) <= 0.01
-                      ? "Fully Balanced"
-                      : money(calculated.trialDifference)}
-                  </div>
-                </div>
-                <div
-                  className={`h-10 w-10 rounded-xl flex items-center justify-center ${
-                    Math.abs(calculated.trialDifference) <= 0.01
-                      ? "bg-emerald-500/10 text-emerald-600"
-                      : "bg-rose-500/10 text-rose-600"
-                  }`}
-                >
-                  {Math.abs(calculated.trialDifference) <= 0.01 ? (
-                    <CheckCircle2 className="h-5 w-5" />
-                  ) : (
-                    <AlertCircle className="h-5 w-5" />
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Trial Balance Table */}
-            <div className="overflow-x-auto max-h-[calc(100vh-280px)] overflow-y-auto rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs accounts-scroll">
-              <table className="w-full text-sm whitespace-nowrap">
-                <thead className="sticky top-0 z-20 bg-slate-50 dark:bg-slate-800/90 font-bold border-b border-slate-200 dark:border-slate-700 backdrop-blur-xs">
-                  <tr>
-                    <th className="px-5 py-3.5 text-left font-bold text-xs uppercase tracking-wider text-slate-500">
-                      Code
-                    </th>
-                    <th className="px-5 py-3.5 text-left font-bold text-xs uppercase tracking-wider text-slate-500">
-                      Account Name
-                    </th>
-                    <th className="px-5 py-3.5 text-left font-bold text-xs uppercase tracking-wider text-slate-500">
-                      Type
-                    </th>
-                    <th className="px-5 py-3.5 text-right font-bold text-xs uppercase tracking-wider text-slate-500">
-                      Debit
-                    </th>
-                    <th className="px-5 py-3.5 text-right font-bold text-xs uppercase tracking-wider text-slate-500">
-                      Credit
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {calculated.trial.map((account) => (
-                    <tr
-                      key={account.id}
-                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
-                    >
-                      <td className="px-5 py-3 font-mono text-xs font-bold text-slate-600 dark:text-slate-300">
-                        {account.accountCode}
-                      </td>
-                      <td className="px-5 py-3 font-medium text-slate-800 dark:text-slate-200">
-                        {account.accountName}
-                      </td>
-                      <td className="px-5 py-3">
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                          {account.accountType}
-                        </span>
-                      </td>
-                      <td className="px-5 py-3 text-right tabular-nums font-mono font-semibold text-slate-900 dark:text-slate-100">
-                        {money(account.trialDebit)}
-                      </td>
-                      <td className="px-5 py-3 text-right tabular-nums font-mono font-semibold text-slate-900 dark:text-slate-100">
-                        {money(account.trialCredit)}
-                      </td>
+          <TabsContent value="trial-balance" className="mt-0 space-y-4">
+            <Card className="overflow-hidden rounded-2xl">
+              <div className="max-h-[65vh] overflow-auto">
+                <table className="w-full text-sm">
+                  <thead className="sticky top-0 z-10 bg-slate-100 text-xs uppercase text-slate-600 dark:bg-slate-800">
+                    <tr>
+                      <th className="px-3 py-2 text-left" rowSpan={2}>Code</th>
+                      <th className="px-3 py-2 text-left" rowSpan={2}>Account</th>
+                      <th className="px-3 py-2 text-left" rowSpan={2}>Statement Head</th>
+                      <th className="px-3 py-1 text-center" colSpan={2}>Opening</th>
+                      <th className="px-3 py-1 text-center" colSpan={2}>Transactions</th>
+                      <th className="px-3 py-1 text-center" colSpan={2}>Closing</th>
                     </tr>
-                  ))}
-                </tbody>
-                <tfoot className="border-t-2 border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/80 font-bold">
-                  <tr>
-                    <td className="px-5 py-3.5 font-bold uppercase text-xs text-slate-600 dark:text-slate-300" colSpan={3}>
-                      Total Summary
-                    </td>
-                    <td className="px-5 py-3.5 text-right font-mono text-slate-900 dark:text-slate-100 font-bold">
-                      {money(calculated.totalDebit)}
-                    </td>
-                    <td className="px-5 py-3.5 text-right font-mono text-slate-900 dark:text-slate-100 font-bold">
-                      {money(calculated.totalCredit)}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td
-                      className={`px-5 py-3 text-xs font-bold ${
-                        Math.abs(calculated.trialDifference) <= 0.01
-                          ? "text-emerald-700 dark:text-emerald-400"
-                          : "text-rose-600 dark:text-rose-400"
-                      }`}
-                      colSpan={5}
-                    >
-                      Difference: {money(calculated.trialDifference)}{" "}
-                      {Math.abs(calculated.trialDifference) <= 0.01 ? "✓ Reconciled" : "⚠️ Needs Review"}
-                    </td>
-                  </tr>
-                </tfoot>
-              </table>
+                    <tr>
+                      {["Dr", "Cr", "Dr", "Cr", "Dr", "Cr"].map((label, index) => <th key={index} className="px-3 py-1 text-right">{label}</th>)}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {t!.rows.map((row) => (
+                      <tr key={`${row.accountId}-${row.accountName}`} className="border-t hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="px-3 py-1.5 font-mono text-xs">{row.accountCode}</td>
+                        <td className="px-3 py-1.5">{row.accountName} <span className="text-xs text-muted-foreground">({row.accountType})</span></td>
+                        <td className="px-3 py-1.5 text-xs">{row.statementHead}</td>
+                        {(["openingDebit", "openingCredit", "debit", "credit", "closingDebit", "closingCredit"] as const).map((key) => (
+                          <td key={key} className="px-3 py-1.5 text-right font-mono tabular-nums">{blank(row[key])}</td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot className="sticky bottom-0 bg-slate-100 font-bold dark:bg-slate-800">
+                    <tr className="border-t-2">
+                      <td className="px-3 py-2" colSpan={3}>Total</td>
+                      {(["openingDebit", "openingCredit", "debit", "credit", "closingDebit", "closingCredit"] as const).map((key) => (
+                        <td key={key} className="px-3 py-2 text-right font-mono tabular-nums">{money(t!.totals[key])}</td>
+                      ))}
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </Card>
+            <div className={`flex flex-wrap items-center gap-3 rounded-xl border p-3 text-sm font-medium ${t!.difference.closing || t!.difference.period ? "border-rose-300 bg-rose-50 text-rose-700" : "border-emerald-300 bg-emerald-50 text-emerald-700"}`}>
+              {t!.difference.closing || t!.difference.period ? <AlertCircle className="h-4 w-4" /> : <CheckCircle2 className="h-4 w-4" />}
+              {[["Opening", t!.difference.opening], ["Transactions", t!.difference.period], ["Closing", t!.difference.closing]].map(([label, value]) => (
+                <Fragment key={label as string}><span>{label} difference: {drCr(value as number) || "nil"}</span></Fragment>
+              ))}
             </div>
           </TabsContent>
         </Tabs>

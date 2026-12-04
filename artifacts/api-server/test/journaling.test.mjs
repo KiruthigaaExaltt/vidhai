@@ -38,8 +38,8 @@ const bundled = await build({
           : args.path === "access"
             ? "export const getAuthUser = async r => r.acc.user; export const effectivePermissions = async () => ['*'];"
             : args.path === "uploadStorage"
-              ? "export const resolveUploadPath = () => { throw Error('No test file access'); };"
-              : "export const postMatchedPurchaseInvoice = async () => {};",
+              ? "export const resolveUploadPath = () => { throw Error('No test file access'); }; export const firstExistingPath = async (paths) => paths[0];"
+              : "export const postMatchedPurchaseInvoice = async () => {}; export const isPurchaseInvoicePostable = (i) => i?.status !== 'Cancelled' && (['2-Way Match', '3-Way Match', 'Matched'].includes(String(i?.matchStatus || '')) || i?.postingApproved === true);",
         loader: "js",
       }));
     },
@@ -521,6 +521,8 @@ test("9a. Payables payment with TDS and Bank Charges creates balanced journal", 
     toAccountId: apAccountId,
     tdsAmount: 500,
     bankCharges: 100,
+    tdsAccountId: tdsAccount,
+    chargesAccountId: chargesAccount,
     paymentId: "tds-ap-01",
   }, { id: 24 });
 
@@ -560,6 +562,8 @@ test("9b. Receivables receipt with TDS and Bank Charges creates balanced journal
     toAccountId: 100,
     tdsAmount: 500,
     bankCharges: 100,
+    tdsAccountId: tdsAccount,
+    chargesAccountId: chargesAccount,
     receiptId: "tds-ar-01",
   }, { id: 12 });
 

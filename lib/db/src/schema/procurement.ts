@@ -40,6 +40,9 @@ export const purchaseRequestsTable = mongoTable("purchase_requests", {
   requiredDate: text("required_date").default(""),
   project: text("project").default(""),
   attachmentName: text("attachment_name").default(""),
+  // Stored file (procurement/<document type>/ under UPLOAD_ROOT).
+  attachmentUrl: text("attachment_url").default(""),
+  attachmentMimeType: text("attachment_mime_type").default(""),
   approvalNotes: text("approval_notes").default(""),
   notes: text("notes").default(""),
   createdAt: timestamp("created_at", { withTimezone: true })
@@ -92,6 +95,9 @@ export const purchaseOrdersTable = mongoTable("purchase_orders", {
   department: text("department").default(""),
   notes: text("notes").default(""),
   attachmentName: text("attachment_name").default(""),
+  // Stored file (procurement/<document type>/ under UPLOAD_ROOT).
+  attachmentUrl: text("attachment_url").default(""),
+  attachmentMimeType: text("attachment_mime_type").default(""),
   termsConditions: text("terms_conditions").default(""),
   sentAt: timestamp("sent_at", { withTimezone: true }),
   status: text("status").notNull().default("Draft"), // Draft | Submitted | Approved | Issued | Product Dispatched | Completed | Rejected | Cancelled
@@ -156,6 +162,9 @@ export const goodsReceiptsTable = mongoTable("goods_receipts", {
   receivedDate: text("received_date").notNull().default(""),
   notes: text("notes").default(""),
   attachmentName: text("attachment_name").default(""),
+  // Stored file (procurement/<document type>/ under UPLOAD_ROOT).
+  attachmentUrl: text("attachment_url").default(""),
+  attachmentMimeType: text("attachment_mime_type").default(""),
   inspectedByUserId: integer("inspected_by_user_id").references(
     () => usersTable.id,
   ),
@@ -243,6 +252,9 @@ export const purchaseInvoicesTable = mongoTable("purchase_invoices", {
   documentName: text("document_name").default(""),
   notes: text("notes").default(""),
   attachmentName: text("attachment_name").default(""),
+  // Stored file (procurement/<document type>/ under UPLOAD_ROOT).
+  attachmentUrl: text("attachment_url").default(""),
+  attachmentMimeType: text("attachment_mime_type").default(""),
   createdByUserId: integer("created_by_user_id").references(
     () => usersTable.id,
   ),
@@ -279,6 +291,9 @@ export const vendorPaymentsTable = mongoTable("vendor_payments", {
   transactionReference: text("transaction_reference").default(""),
   notes: text("notes").default(""),
   attachmentName: text("attachment_name").default(""),
+  // Stored file (procurement/<document type>/ under UPLOAD_ROOT).
+  attachmentUrl: text("attachment_url").default(""),
+  attachmentMimeType: text("attachment_mime_type").default(""),
   documentPath: text("document_path").default(""),
   paymentDate: text("payment_date").notNull(),
   status: text("status").notNull().default("Pending Approval"),
@@ -295,6 +310,11 @@ export const vendorPaymentsTable = mongoTable("vendor_payments", {
   ),
   rejectedAt: timestamp("rejected_at", { withTimezone: true }),
   journalEntryId: integer("journal_entry_id"),
+  // Bill's share of a bulk payment (shared journal); TDS and bank charges
+  // are that share of the bulk totals.
+  bulkPaymentId: integer("bulk_payment_id"),
+  tdsAmount: numeric("tds_amount").default("0"),
+  bankCharges: numeric("bank_charges").default("0"),
   createdByUserId: integer("created_by_user_id").references(
     () => usersTable.id,
   ),
@@ -330,6 +350,9 @@ export const purchaseReturnsTable = mongoTable("purchase_returns", {
   lineItems: json("line_items").notNull().default([]),
   notes: text("notes").default(""),
   attachmentName: text("attachment_name").default(""),
+  // Stored file (procurement/<document type>/ under UPLOAD_ROOT).
+  attachmentUrl: text("attachment_url").default(""),
+  attachmentMimeType: text("attachment_mime_type").default(""),
   refundAmount: numeric("refund_amount", { precision: 12, scale: 2 })
     .notNull()
     .default("0"),

@@ -192,7 +192,7 @@ export function SalesDocumentForm({
         setClients(
           contacts.filter(
             (contact: any) =>
-              String(contact.type || "").toLowerCase() === "client",
+              String(contact.type || "").toLowerCase() === "client" || contact.dualRole === true,
           ),
         );
       })

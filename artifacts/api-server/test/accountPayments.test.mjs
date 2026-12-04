@@ -76,7 +76,7 @@ test("Transfer requires From and To accounts, accepts empty names or valid CRM n
 
 test("dynamic COA and client selection, method, date and metadata", () => {
   const newAccounts = [...accounts, { id: 12, accountCode: "1099", accountName: "Newly created account" }];
-  const row = prepareBankCash({ ...base, bankCashAccountId: 12, creditName: "Client A - C007", paymentMode: "upi", notes: "One note", invoiceNumber: "INV-1", period: "Sep 2026", bankCharges: "2.50", transactionFees: "1" }, newAccounts, clients);
+  const row = prepareBankCash({ ...base, bankCashAccountId: 12, creditName: "AK-MUSHROOMS - C007", paymentMode: "upi", notes: "One note", invoiceNumber: "INV-1", period: "Sep 2026", bankCharges: "2.50", bankChargesAccountId: 3, transactionFees: "1" }, newAccounts, clients);
   assert.equal(row.bankCashAccountId, 12);
   assert.equal(row.clientId, 7);
   assert.equal(row.creditContactId, 7);
@@ -92,7 +92,7 @@ test("dynamic COA and client selection, method, date and metadata", () => {
 test("invalid accounts, clients, methods, modes and real calendar dates are rejected", () => {
   for (const patch of [{ bankCashAccountId: 99 }, { bankCashAccountId: 4 }, { creditName: 99 }, { paymentMethod: "Crypto" }, { mode: "Other" }, { transactionDate: "2026-02-30" }, { counterAccountId: 99 }])
     assert.throws(() => prepareBankCash({ ...base, ...patch }, accounts, clients));
-  assert.throws(() => prepareBankCash({ ...base, creditName: "Client A" }, accounts, [...clients, { ...clients[0], id: 8 }]), /unambiguous/);
+  assert.throws(() => prepareBankCash({ ...base, creditName: "AK-MUSHROOMS" }, accounts, [...clients, { ...clients[0], id: 8 }]), /unambiguous/);
 });
 
 test("Credit and Debit entries must name a counter account; it cannot be the bank account itself", () => {
@@ -121,7 +121,7 @@ test("bank charges balance receipts, payments and transfers; fees stay informati
   for (const mode of ["Credit", "Debit", "Transfer"]) {
     const lines = mode === "Credit" ? [{ accountId: 1, debit: 100 }, { accountId: 2, credit: 100 }] : [{ accountId: 2, debit: 100 }, { accountId: 1, credit: 100 }];
     assert.deepEqual(addBankChargeLines(lines, { ...base, mode }, accounts), lines);
-    const charged = addBankChargeLines(lines, { ...base, mode, bankCharges: 5, transactionFees: 999 }, accounts);
+    const charged = addBankChargeLines(lines, { ...base, mode, bankCharges: 5, bankChargesAccountId: 3, transactionFees: 999 }, accounts);
     assert.equal(charged.reduce((sum, line) => sum + (line.debit || 0) - (line.credit || 0), 0), 0);
     assert.equal(charged.find((line) => line.accountId === 3).debit, 5);
     assert.equal(charged.reduce((sum, line) => sum + (line.debit || 0), 0), mode === "Credit" ? 100 : 105);
@@ -133,7 +133,7 @@ test("old seven-column Excel format still maps and validates", () => {
     ["Type *", "From Chart Of Account *", "Counter Account", "Amount *", "Date *", "Reference", "Remarks"],
     ["Credit", "Test Bank", "Other Bank", "100", "2026-09-07", "INV-OLD", "Legacy notes"],
   ]);
-  const row = prepareBankCash({ ...rows[0], creditName: "Client A" }, accounts, clients);
+  const row = prepareBankCash({ ...rows[0], creditName: "AK-MUSHROOMS" }, accounts, clients);
   assert.equal(row.reference, "INV-OLD");
   assert.equal(row.remarks, "Legacy notes");
   assert.equal(row.transactionFees, 0);
@@ -143,7 +143,7 @@ test("reordered new headers, Credit Name / Debit Name aliases and missing option
   for (const reference of ["Reference", "Reference ID", "Invoice Number", "Document Reference", "Reference ID / Invoice Number"]) {
     const rows = parseBankCashSheet([
       ["Notes", "Payment Date", "Account Name", reference, "Type", "Amount", "Payment Mode", "Credit Name", "Bank Charges", "Transaction Fees", "Period", "Counter Account"],
-      ["hello", "2026-09-07", "Test Bank", "INV", "Credit", "100", "Cash", "Client A", "", "", "Sep", "1002 - Other Bank"],
+      ["hello", "2026-09-07", "Test Bank", "INV", "Credit", "100", "Cash", "AK-MUSHROOMS", "", "", "Sep", "1002 - Other Bank"],
     ]);
     const row = prepareBankCash(rows[0], accounts, clients);
     assert.equal(row.reference, "INV");
@@ -156,7 +156,7 @@ test("reordered new headers, Credit Name / Debit Name aliases and missing option
 });
 
 test("Excel export round-trips metadata with one Notes column and business reference", () => {
-  const exported = bankCashExportRow({ ...base, accountDisplay: "1001 - Test Bank", counterAccountDisplay: "1002 - Other Bank", creditContactDisplay: "Client A - C007", paymentMethod: "Cheque", reference: "INV-X", remarks: "Only note", bankCharges: 2, transactionFees: 3, period: "Q3" });
+  const exported = bankCashExportRow({ ...base, accountDisplay: "1001 - Test Bank", counterAccountDisplay: "1002 - Other Bank", creditContactDisplay: "AK-MUSHROOMS - C007", paymentMethod: "Cheque", reference: "INV-X", remarks: "Only note", bankCharges: 2, bankChargesAccountDisplay: "5150 - Existing charge ledger", transactionFees: 3, period: "Q3" });
   assert.equal(Object.keys(exported).filter((key) => /notes|remarks/i.test(key)).length, 1);
   const [parsed] = parseBankCashSheet([Object.keys(exported), Object.values(exported)]);
   const row = prepareBankCash(parsed, accounts, clients);
@@ -178,16 +178,16 @@ test("newly created account 31002 - Test Bank Account is accepted by Excel impor
       ["Type *", "Account Name *", "Counter Account *", "Amount *", "Payment Date *"],
       ["Credit", accountInput, "1002 - Other Bank", "500", "2026-09-08"],
     ]);
-    const row = prepareBankCash({ ...rows[0], creditName: "Client A" }, newAccounts, clients);
+    const row = prepareBankCash({ ...rows[0], creditName: "AK-MUSHROOMS" }, newAccounts, clients);
     assert.equal(row.bankCashAccountId, 15);
   }
   // Confirm inactive / nonexistent accounts remain rejected
-  assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccount: "99999 - Unknown", creditName: "Client A", amount: "100", transactionDate: "2026-09-07" }, newAccounts, clients), /choose a valid active COA account/);
-  assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccount: "1004 - Inactive", creditName: "Client A", amount: "100", transactionDate: "2026-09-07" }, newAccounts, clients), /choose a valid active COA account/);
+  assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccount: "99999 - Unknown", creditName: "AK-MUSHROOMS", amount: "100", transactionDate: "2026-09-07" }, newAccounts, clients), /choose a valid active COA account/);
+  assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccount: "1004 - Inactive", creditName: "AK-MUSHROOMS", amount: "100", transactionDate: "2026-09-07" }, newAccounts, clients), /choose a valid active COA account/);
 });
 
-test("downloaded and exported Excel template generates exact 14-column headers in order", () => {
-  const exported = bankCashExportRow({ ...base, accountDisplay: "Test Bank", creditContactDisplay: "Client A", paymentMethod: "Cheque", reference: "REF-123", remarks: "Note 1", bankCharges: 10, transactionFees: 5, period: "Q1" });
+test("downloaded and exported Excel template generates exact 15-column headers in order", () => {
+  const exported = bankCashExportRow({ ...base, accountDisplay: "Test Bank", creditContactDisplay: "AK-MUSHROOMS", paymentMethod: "Cheque", reference: "REF-123", remarks: "Note 1", bankCharges: 10, transactionFees: 5, period: "Q1" });
   const expectedHeaders = [
     "Type *",
     "Account Name",
@@ -201,18 +201,19 @@ test("downloaded and exported Excel template generates exact 14-column headers i
     "Payment Method",
     "Period",
     "Bank Charges",
+    "Bank Charges Account",
     "Transaction Fees",
     "Group"
   ];
   assert.deepEqual(Object.keys(exported), expectedHeaders);
 });
 
-test("buildBankChargeJournalLines produces separate Dr 5150 Cr Bank lines, rejects opening balance, requires active 5150", () => {
+test("buildBankChargeJournalLines: Dr the chosen charges account, Cr bank; no default account", () => {
   assert.deepEqual(buildBankChargeJournalLines({ ...base, bankCharges: 0 }, accounts), []);
   assert.deepEqual(buildBankChargeJournalLines({ ...base, bankCharges: "" }, accounts), []);
 
   for (const mode of ["Credit", "Debit", "Transfer"]) {
-    const lines = buildBankChargeJournalLines({ ...base, mode, bankCashAccountId: 1, bankCharges: 50 }, accounts);
+    const lines = buildBankChargeJournalLines({ ...base, mode, bankCashAccountId: 1, bankCharges: 50, bankChargesAccountId: 3 }, accounts);
     assert.deepEqual(lines, [
       { accountId: 3, debit: 50, credit: 0 },
       { accountId: 1, debit: 0, credit: 50 },
@@ -222,6 +223,8 @@ test("buildBankChargeJournalLines produces separate Dr 5150 Cr Bank lines, rejec
 
   assert.throws(() => buildBankChargeJournalLines({ ...base, transactionTypeName: "Opening Balance", bankCharges: 10 }, accounts), /Bank Charges cannot be applied to an opening balance/);
 
-  const noChargeAccounts = accounts.filter(a => a.accountCode !== "5150");
-  assert.throws(() => buildBankChargeJournalLines({ ...base, bankCharges: 10 }, noChargeAccounts), /The existing bank-charge COA account is not configured or active/);
+  // No account chosen: refused rather than posted to 5150.
+  assert.throws(() => buildBankChargeJournalLines({ ...base, bankCharges: 10 }, accounts), /Bank Charges Account: choose the account/);
+  const inactive = accounts.map((a) => (a.id === 3 ? { ...a, isActive: false } : a));
+  assert.throws(() => buildBankChargeJournalLines({ ...base, bankCharges: 10, bankChargesAccountId: 3 }, inactive), /valid active/);
 });

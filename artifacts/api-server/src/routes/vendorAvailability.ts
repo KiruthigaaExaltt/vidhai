@@ -8,6 +8,7 @@ import {
   purchaseRequestsTable,
   vendorAvailabilityTable,
 } from "@workspace/db";
+import { contactRole } from "../lib/contactRoles";
 import { publishNotification } from "../lib/notificationService";
 
 const router = Router();
@@ -27,7 +28,7 @@ router.get("/vendor-availability", requireAuth, async (req, res) => {
       .select()
       .from(purchaseRequestsTable)
       .where(eq(purchaseRequestsTable.organizationId, org)),
-    db.select().from(contactsTable).where(eq(contactsTable.type, "vendor")),
+    db.select().from(contactsTable).where(contactRole("vendor")),
   ]);
   let rows = await db
     .select()
@@ -198,7 +199,7 @@ router.post(
         .where(
           and(
             eq(contactsTable.id, Number(availability.vendorId)),
-            eq(contactsTable.type, "vendor"),
+            contactRole("vendor"),
           ),
         )
         .limit(1);

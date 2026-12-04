@@ -8,8 +8,11 @@ import {
   LogOut,
   Menu,
   RefreshCw,
+  Trash2,
   UserCircle,
 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { deletionApi } from "@/components/DeleteDocumentDialog";
 import { useAuth } from "@/lib/auth";
 import { usePwa } from "@/pwa/PwaProvider";
 import { useNotifications } from "@/notifications/NotificationProvider";
@@ -29,8 +32,23 @@ export function TopHeader({
   onOpenNavigation: () => void;
 }) {
   const [, navigate] = useLocation();
-  const { user, logout: clearUser, can, isSuperAdmin } = useAuth();
+  const { user, logout: clearUser, can, isSuperAdmin, permissions } = useAuth();
   const canViewAuditLogs = isSuperAdmin || can("settings.audit_logs.view");
+  // Deletion requests: shown to anyone who can request or approve a delete
+  // of a posted document; the badge counts requests waiting for this user.
+  const canApproveDeletes = isSuperAdmin || permissions.some((key) => key.endsWith(".delete_approve"));
+  const [pendingDeletes, setPendingDeletes] = useState(0);
+  useEffect(() => {
+    if (!canApproveDeletes) return;
+    let active = true;
+    const refresh = () =>
+      deletionApi("?status=Pending%20Approval")
+        .then((rows: any[]) => active && setPendingDeletes(rows.filter((row) => row.canApprove).length))
+        .catch(() => undefined);
+    void refresh();
+    const timer = window.setInterval(refresh, 60000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [canApproveDeletes]);
   const logoutMutation = useLogout();
   const pwa = usePwa();
   const { unreadCount } = useNotifications();
@@ -58,11 +76,27 @@ export function TopHeader({
       >
         <Menu className="h-5 w-5" />
       </button>
+      {canApproveDeletes && (
+        <button
+          type="button"
+          onClick={() => navigate("/deletion-requests")}
+          className={`relative ml-auto lg:ml-0 inline-flex h-11 w-11 items-center justify-center rounded-md hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+          aria-label={pendingDeletes ? `${pendingDeletes} deletion requests awaiting approval` : "Deletion requests"}
+          title="Deletion requests"
+        >
+          <Trash2 className="h-5 w-5" />
+          {pendingDeletes > 0 && (
+            <span className="absolute right-0.5 top-0.5 min-w-5 rounded-full bg-destructive px-1 text-center text-[10px] font-bold leading-5 text-destructive-foreground">
+              {pendingDeletes > 99 ? "99+" : pendingDeletes}
+            </span>
+          )}
+        </button>
+      )}
       {canViewAuditLogs && (
         <button
           type="button"
           onClick={() => navigate("/audit-logs")}
-          className="ml-auto inline-flex h-11 w-11 items-center justify-center rounded-md hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:ml-0"
+          className={`${canApproveDeletes ? "" : "ml-auto"} inline-flex h-11 w-11 items-center justify-center rounded-md hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:ml-0`}
           aria-label="Audit logs"
           title="Audit logs"
         >
@@ -72,7 +106,7 @@ export function TopHeader({
       <button
         type="button"
         onClick={() => navigate("/notifications")}
-        className={`relative mr-1 ${canViewAuditLogs ? "" : "ml-auto"} inline-flex h-11 w-11 items-center justify-center rounded-md hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:ml-0`}
+        className={`relative mr-1 ${canViewAuditLogs || canApproveDeletes ? "" : "ml-auto"} inline-flex h-11 w-11 items-center justify-center rounded-md hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:ml-0`}
         aria-label={
           unreadCount ? `${unreadCount} unread notifications` : "Notifications"
         }

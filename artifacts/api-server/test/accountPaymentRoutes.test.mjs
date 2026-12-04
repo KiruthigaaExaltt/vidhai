@@ -25,8 +25,8 @@ const bundled = await build({
     builder.onResolve({ filter: /\/lib\/(access|procurementAutomation|uploadStorage)$/ }, (args) => ({ path: args.path.split("/").pop(), namespace: "test" }));
     builder.onLoad({ filter: /.*/, namespace: "test" }, (args) => ({ contents: args.path === "db" ? dbModule : args.path === "access"
       ? "export const getAuthUser = async r => r.acc.user; export const effectivePermissions = async () => ['*'];"
-      : args.path === "uploadStorage" ? "export const resolveUploadPath = () => { throw Error('No test file access'); };"
-      : "export const postMatchedPurchaseInvoice = async () => {};", loader: "js" }));
+      : args.path === "uploadStorage" ? "export const resolveUploadPath = () => { throw Error('No test file access'); }; export const firstExistingPath = async (paths) => paths[0];"
+      : "export const postMatchedPurchaseInvoice = async () => {}; export const isPurchaseInvoicePostable = (i) => i?.status !== 'Cancelled' && (['2-Way Match', '3-Way Match', 'Matched'].includes(String(i?.matchStatus || '')) || i?.postingApproved === true);", loader: "js" }));
   } }],
 });
 
@@ -80,10 +80,11 @@ function fixture(snapshot) {
   if (!snapshot) {
     rows("chartOfAccountsTable").push({ id: 100, organizationId: 1, accountCode: "1099", accountName: "Custom Bank", accountType: "Asset", isActive: true, currentBalance: 0, openingBalance: 0 });
     rows("contactsTable").push({ id: 7, type: "client", name: "Client A", contactCode: "C7" });
+    rows("accountGroupsTable").push({ id: 500, organizationId: 1, groupKind: "transaction", name: "General", isActive: true });
   }
   return { call, rows, reload: () => fixture(data), fail: (name) => { failTable = name; }, decorate: module.exports.decorateHistoryLines, post: module.exports.postJournal };
 }
-const input = { bankCashAccountId: 100, amount: "100", transactionDate: "2026-09-07", reference: "INV-1", creditName: "Client A", debitName: "Client A", clientId: 7, paymentMethod: "UPI", notes: "Payment note", period: "Sep", bankCharges: "5", transactionFees: "2" };
+const input = { bankCashAccountId: 100, counterAccount: "4100", groupId: 500, bankChargesAccount: "5150", amount: "100", transactionDate: "2026-09-07", reference: "INV-1", creditName: "Client A", debitName: "Client A", clientId: 7, paymentMethod: "UPI", notes: "Payment note", period: "Sep", bankCharges: "5", transactionFees: "2" };
 
 test("INV-1001 settles with 3000 + 2000 + 5000, three journals and reloaded receipt history", async () => {
   const f = fixture();
@@ -145,7 +146,7 @@ test("legacy records and payload aliases remain readable and usable", async () =
   assert.equal(rows.find((row) => row.id === 20).bankCharges, 0);
   assert.equal(rows.find((row) => row.id === 21).paymentMethod, "UPI / NetBanking");
   for (const [dateKey, refKey] of [["entryDate", "referenceId"], ["date", "invoiceNumber"], ["paymentDate", "documentReference"]]) {
-    const result = await f.call("post", "/bank-cash-transactions", { type: "debit", debitName: "Client A", fromChartOfAccount: "Custom Bank", amount: 1, [dateKey]: "2026-09-07", [refKey]: "DOC", paymentMode: "Cash", notes: "Alias" });
+    const result = await f.call("post", "/bank-cash-transactions", { type: "debit", debitName: "Client A", fromChartOfAccount: "Custom Bank", counterAccount: "4100", groupId: 500, amount: 1, [dateKey]: "2026-09-07", [refKey]: "DOC", paymentMode: "Cash", notes: "Alias" });
     assert.equal(result.statusCode, 201);
     assert.equal(result.body.reference, "DOC");
     assert.equal(result.body.transactionDate, "2026-09-07");
@@ -269,7 +270,7 @@ test("import validates every row before writing, allows partial payment referenc
 test("manual AR partial receipts have distinct identities; retry is idempotent and write failure rolls back", async () => {
   const f = fixture();
   f.rows("accountsReceivableTable").push({ id: 10, organizationId: 1, sourceType: "Manual", clientId: 7, clientName: "Client A", invoiceNumber: "INV-AR", amount: 300, receivedAmount: 0, adjustedAmount: 0 });
-  const body = { amount: 100, settlementAccountId: 100, paymentDate: "2026-09-07", paymentMethod: "Cheque", reference: "INV-AR", notes: "Manual note", bankCharges: 5, period: "Sep", transactionFees: 2, receiptId: "receipt-one" };
+  const body = { amount: 100, settlementAccountId: 100, paymentDate: "2026-09-07", paymentMethod: "Cheque", reference: "INV-AR", notes: "Manual note", bankCharges: 5, chargesAccountId: "5150", period: "Sep", transactionFees: 2, receiptId: "receipt-one" };
   const first = await f.call("post", "/ar/:id/payment", body, { id: 10 });
   assert.equal(first.statusCode, 201);
   const second = await f.call("post", "/ar/:id/payment", { ...body, receiptId: "receipt-two" }, { id: 10 });
@@ -371,8 +372,8 @@ test("shared Sales, Vendor and Crew journal identities retain their existing beh
 
 test("option scopes use the calling module without bypassing normal Ledger protection", async () => {
   const registration = await readFile(new URL("../src/routes/index.ts", import.meta.url), "utf8");
-  const scope = registration.slice(registration.indexOf("const accountsScope ="), registration.indexOf("const router: IRouter"));
-  const output = await build({ stdin: { contents: 'const segment = path => path.split("/").filter(Boolean)[0];\n' + scope + "\nexport { accountsScope };", loader: "ts" }, write: false, format: "cjs", platform: "node" });
+  const scope = registration.slice(registration.indexOf("const ledgerSubRoute ="), registration.indexOf("const router: IRouter"));
+  const output = await build({ stdin: { contents: 'const segment = (path, index = 0) => path.split("/").filter(Boolean)[index] ?? "";\n' + scope + "\nexport { accountsScope };", loader: "ts" }, write: false, format: "cjs", platform: "node" });
   const module = { exports: {} };
   new Function("module", "exports", output.outputFiles[0].text)(module, module.exports);
   const resolve = (path, context) => module.exports.accountsScope({ path, query: { context } });
@@ -406,6 +407,8 @@ test("Bank & Cash transaction auto-generates reference when empty", async () => 
     mode: "Credit",
     bankCashAccountId: 100,
     creditName: "Client A",
+    counterAccount: "4100",
+    groupId: 500,
     amount: "150",
     transactionDate: "2026-09-08",
     reference: ""
@@ -414,23 +417,28 @@ test("Bank & Cash transaction auto-generates reference when empty", async () => 
   assert.ok(res.body.reference.startsWith("BC-"));
 });
 
-test("Bank & Cash Credit and Debit accept optional names; supplied names accept vendors", async () => {
+test("Bank & Cash Credit and Debit require a CRM name; supplied names accept vendors", async () => {
   const f = fixture();
   const credit = await f.call("post", "/bank-cash-transactions", {
-    mode: "Credit", bankCashAccountId: 100, amount: "100", transactionDate: "2026-09-08",
+    mode: "Credit", bankCashAccountId: 100, counterAccount: "4100", groupId: 500, amount: "100", transactionDate: "2026-09-08",
   });
-  assert.equal(credit.statusCode, 201);
-  assert.equal(credit.body.creditContactId, null);
+  assert.equal(credit.statusCode, 400);
+  assert.match(credit.body.error, /Credit Name/);
+  const named = await f.call("post", "/bank-cash-transactions", {
+    mode: "Credit", bankCashAccountId: 100, counterAccount: "4100", groupId: 500, creditName: "Client A", amount: "100", transactionDate: "2026-09-08",
+  });
+  assert.equal(named.statusCode, 201);
+  assert.equal(named.body.creditContactId, 7);
 
   const debit = await f.call("post", "/bank-cash-transactions", {
-    mode: "Debit", bankCashAccountId: 100, amount: "100", transactionDate: "2026-09-08",
+    mode: "Debit", bankCashAccountId: 100, counterAccount: "5160", groupId: 500, debitName: "Client A", amount: "100", transactionDate: "2026-09-08",
   });
   assert.equal(debit.statusCode, 201);
-  assert.equal(debit.body.debitContactId, null);
+  assert.equal(debit.body.debitContactId, 7);
 
   f.rows("contactsTable").push({ id: 8, type: "vendor", name: "Vendor B", contactCode: "V8" });
   const vendorCredit = await f.call("post", "/bank-cash-transactions", {
-    mode: "Credit", bankCashAccountId: 100, creditContactId: 8, amount: "25", transactionDate: "2026-09-08",
+    mode: "Credit", bankCashAccountId: 100, counterAccount: "4100", groupId: 500, creditContactId: 8, amount: "25", transactionDate: "2026-09-08",
   });
   assert.equal(vendorCredit.statusCode, 201);
   assert.equal(vendorCredit.body.creditContactId, 8);
@@ -439,7 +447,7 @@ test("Bank & Cash Credit and Debit accept optional names; supplied names accept 
 
   f.rows("chartOfAccountsTable").push({ id: 999, organizationId: 1, accountCode: "1098", accountName: "Bank B", accountType: "Asset", isActive: true });
   const transfer = await f.call("post", "/bank-cash-transactions", {
-    mode: "Transfer", bankCashAccount: "Custom Bank", transferToAccount: "Bank B", amount: "200", transactionDate: "2026-09-08",
+    mode: "Transfer", bankCashAccount: "Custom Bank", transferToAccount: "Bank B", groupId: 500, amount: "200", transactionDate: "2026-09-08",
   });
   assert.equal(transfer.statusCode, 201);
 });
@@ -447,7 +455,7 @@ test("Bank & Cash Credit and Debit accept optional names; supplied names accept 
 test("sample Bank & Cash Credit receipt posts the bank asset on the debit side in Chart of Accounts", async () => {
   const f = fixture();
   const created = await f.call("post", "/bank-cash-transactions", {
-    mode: "Credit", bankCashAccountId: 100, amount: "125", transactionDate: "2026-09-08", reference: "SAMPLE-RECEIPT",
+    mode: "Credit", bankCashAccountId: 100, counterAccount: "4100", groupId: 500, creditName: "Client A", amount: "125", transactionDate: "2026-09-08", reference: "SAMPLE-RECEIPT",
   });
   assert.equal(created.statusCode, 201);
   const approved = await f.call("post", "/bank-cash-transactions/:id/approve", {}, { id: created.body.id });
@@ -494,7 +502,7 @@ for (const [label, creditContactId, debitContactId, legacyId] of [
     f.rows("contactsTable").push({ id: 1, type: "client", name: "Aakash" });
     f.rows("chartOfAccountsTable").push({ id: 999, organizationId: 1, accountCode: "1098", accountName: "Bank B", accountType: "Asset", isActive: true });
     const response = await f.call("post", "/bank-cash-transactions", JSON.parse(JSON.stringify({
-      mode: "Transfer", bankCashAccountId: 100, transferToAccountId: 999,
+      mode: "Transfer", bankCashAccountId: 100, transferToAccountId: 999, groupId: 500,
       creditContactId: creditContactId ?? undefined, debitContactId: debitContactId ?? undefined,
       clientId: legacyId ?? undefined, amount: 1200, transactionDate: "2026-09-08",
       reference: "TRANSFER-REGRESSION", paymentMethod: "Bank Transfer", notes: "CRM transfer",
@@ -563,7 +571,7 @@ test("real Mongo model serializes both Transfer contact IDs for insertion", asyn
     const f = fixture();
     f.rows("contactsTable").push({ id: 1, type: "client", name: "Aakash" });
     f.rows("chartOfAccountsTable").push({ id: 999, organizationId: 1, accountCode: "1098", accountName: "Bank B", accountType: "Asset", isActive: true });
-    const result = await f.call("post", "/bank-cash-transactions", { mode: "Transfer", bankCashAccountId: 100, transferToAccountId: 999, creditContactId: 1, debitContactId: 1, amount: 1200, transactionDate: "2026-09-08" });
+    const result = await f.call("post", "/bank-cash-transactions", { mode: "Transfer", bankCashAccountId: 100, transferToAccountId: 999, groupId: 500, creditContactId: 1, debitContactId: 1, amount: 1200, transactionDate: "2026-09-08" });
     assert.equal(result.statusCode, 201);
     await new Model(f.rows("bankCashTransactionsTable")[0]).save();
     assert.equal(inserted.creditContactId, 1);
@@ -581,6 +589,9 @@ test("LIVE-BC-CHARGES-FINAL-001 scenario: ₹1,000 credit with ₹50 bank charge
     bankCashAccountId: 38,
     amount: "1000",
     bankCharges: "50",
+    bankChargesAccount: "5150",
+    counterAccount: "4100",
+    groupId: 500,
     transactionDate: "2026-09-09",
     reference: "LIVE-BC-CHARGES-FINAL-001",
     creditName: "Client A",

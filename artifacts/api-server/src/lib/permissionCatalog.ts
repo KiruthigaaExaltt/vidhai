@@ -6,6 +6,7 @@ export const ACTIONS = [
   "notification",
   "approve",
   "reject",
+  "delete_approve",
   "export",
   "assign",
   "import",
@@ -155,6 +156,13 @@ export const permissionCatalog: PermissionCatalogRow[] = [
     module: "Accounts  Vendor Ledger",
     key: "accounts.vendor_ledger",
     actions: crud,
+  },
+  {
+    // One ledger per party (customer and vendor sides together). Replaces the
+    // separate Customer and Vendor Ledger screens. update = opening balances.
+    module: "Accounts — Party Ledger",
+    key: "accounts.party_ledger",
+    actions: ["view", "update", "export"],
   },
   {
     module: "Accounts  Chart of Accounts",
@@ -325,6 +333,30 @@ const notificationScopes = new Set([
 for (const row of permissionCatalog)
   if (notificationScopes.has(row.key) && !row.actions.includes("notification"))
     row.actions.push("notification");
+// Posted documents in these submodules are deleted by reversal, which needs a
+// second user's approval ("Delete Approve"); super admin bypasses it.
+export const deleteApprovalScopes = [
+  "sales.delivery_challans",
+  "sales.invoices",
+  "sales.payments",
+  "sales.returns",
+  "flex.goods_receipts",
+  "flex.purchase_invoices",
+  "flex.vendor_payments",
+  "flex.purchase_returns",
+  "accounts.customer_ledger",
+  "accounts.vendor_ledger",
+  "accounts.accounts_payable",
+  "accounts.accounts_receivable",
+  "accounts.journal_entries",
+  "accounts.bank_cash",
+  "inventory.stock",
+];
+for (const row of permissionCatalog)
+  if (deleteApprovalScopes.includes(row.key) && !row.actions.includes("delete_approve")) {
+    const at = row.actions.indexOf("reject") >= 0 ? row.actions.indexOf("reject") + 1 : row.actions.indexOf("approve") >= 0 ? row.actions.indexOf("approve") + 1 : row.actions.length;
+    row.actions.splice(at, 0, "delete_approve");
+  }
 const rows = new Map(permissionCatalog.map((row) => [row.key, row]));
 export const allPermissionKeys = permissionCatalog.flatMap((row) =>
   row.actions.map((action) => `${row.key}.${action}`),

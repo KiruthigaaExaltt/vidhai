@@ -68,6 +68,7 @@ import {
   ChevronDown,
 } from "lucide-react";
 import { toast } from "sonner";
+import { AttachmentActions, AttachmentField, type AttachmentUpload } from "@/components/AttachmentField";
 import { useLocation } from "wouter";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
@@ -140,6 +141,8 @@ export interface PurchaseRequestItem {
   approvalNotes?: string;
   project?: string;
   attachmentName?: string;
+  attachmentUrl?: string;
+  attachmentMimeType?: string;
   versionLogs?: VersionLog[];
 }
 
@@ -381,7 +384,8 @@ export default function PurchaseRequestsPage() {
   const [requestedBy, setRequestedBy] = useState("");
   const [project, setProject] = useState("");
   const [notes, setNotes] = useState("");
-  const [attachmentName, setAttachmentName] = useState<string>("");
+  const [attachment, setAttachment] = useState<AttachmentUpload>(undefined);
+  const [editAttachment, setEditAttachment] = useState<AttachmentUpload>(undefined);
 
   const createMutation = useMutation({
     mutationFn: createPurchaseRequest,
@@ -503,7 +507,7 @@ export default function PurchaseRequestsPage() {
     setDepartment("");
     setRequestedBy("");
     setProject("");
-    setAttachmentName("");
+    setAttachment(undefined);
   };
 
   // Open Add Vendor modal while cleanly hiding Create PR modal
@@ -751,6 +755,7 @@ export default function PurchaseRequestsPage() {
     setEditRequestedBy(String(pr.requestedByUserId || ""));
     setEditProject(pr.project || "");
     setEditNotes(pr.notes || "");
+    setEditAttachment(undefined);
   };
 
   const filtered = useMemo(() => {
@@ -833,7 +838,7 @@ export default function PurchaseRequestsPage() {
       requiredDate,
       status,
       notes,
-      attachmentName,
+      attachment,
     });
   };
 
@@ -1134,6 +1139,7 @@ export default function PurchaseRequestsPage() {
                                   );
                                   setEditProject(pr.project || "");
                                   setEditNotes(pr.notes || "");
+                                  setEditAttachment(undefined);
                                 }}
                                 className="text-muted-foreground hover:text-primary p-1 rounded-md transition-colors"
                                 title={FLEX_TEXT.editPurchaseRequest}
@@ -1898,24 +1904,7 @@ export default function PurchaseRequestsPage() {
                 <Label className="text-xs font-semibold text-muted-foreground">
                   {FLEX_TEXT.supportingAttachments}
                 </Label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    type="file"
-                    className="text-xs bg-background h-9 cursor-pointer"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) {
-                        setAttachmentName(file.name);
-                        toast.success(`${FLEX_TEXT.attached}${file.name}`);
-                      }
-                    }}
-                  />
-                  {attachmentName && (
-                    <span className="text-xs text-primary font-medium flex items-center gap-1">
-                      <Paperclip className="w-3.5 h-3.5" /> {attachmentName}
-                    </span>
-                  )}
-                </div>
+                <AttachmentField upload={attachment} onChange={setAttachment} />
               </div>
 
               {/* 7. NOTES */}
@@ -2611,10 +2600,10 @@ export default function PurchaseRequestsPage() {
                       </p>
                     </div>
                   )}
-                  {selectedPr.attachmentName && (
-                    <div className="col-span-2 flex items-center gap-1.5 text-primary font-medium">
-                      <Paperclip className="w-3.5 h-3.5" />{" "}
-                      {FLEX_TEXT.attachment} {selectedPr.attachmentName}
+                  {(selectedPr.attachmentName || selectedPr.attachmentUrl) && (
+                    <div className="col-span-2 flex flex-wrap items-center gap-1.5 text-primary font-medium">
+                      <Paperclip className="w-3.5 h-3.5" /> {FLEX_TEXT.attachment}
+                      <AttachmentActions attachment={{ name: selectedPr.attachmentName, url: selectedPr.attachmentUrl, mimeType: selectedPr.attachmentMimeType }} />
                     </div>
                   )}
                 </div>
@@ -3183,6 +3172,18 @@ export default function PurchaseRequestsPage() {
                   />
                 </div>
 
+                {/* ATTACHMENT */}
+                <div>
+                  <Label className="text-xs font-medium text-muted-foreground mb-1 block">
+                    {FLEX_TEXT.supportingAttachments}
+                  </Label>
+                  <AttachmentField
+                    stored={{ name: editingPr.attachmentName, url: editingPr.attachmentUrl, mimeType: editingPr.attachmentMimeType }}
+                    upload={editAttachment}
+                    onChange={setEditAttachment}
+                  />
+                </div>
+
                 {/* FOOTER BUTTONS */}
                 <div className="pt-3 border-t border-border flex items-center justify-end gap-2">
                   <Button
@@ -3227,6 +3228,7 @@ export default function PurchaseRequestsPage() {
                           : undefined,
                         notes: editNotes,
                         requiredDate: editRequiredDate,
+                        ...(editAttachment !== undefined ? { attachment: editAttachment } : {}),
                       });
                     }}
                   >

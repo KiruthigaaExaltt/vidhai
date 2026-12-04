@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useToast } from "@/hooks/use-toast";
+import { ChargeAccountSelect, chargeAccountError } from "./ChargeAccountSelect";
 
 // settled = received/paid plus credit/debit notes; closing = ledger closing balance.
 export type LedgerPaymentParty = { kind: "customer" | "vendor"; id: number; name: string; settled: number; closing: number };
@@ -23,7 +24,6 @@ type OpenItem = {
   adjustedAmount: number;
   outstanding: number;
 };
-type Allocation = { item: OpenItem; amount: number; tds: number; charges: number };
 
 const paymentMethods = ["Bank Transfer", "UPI", "Cheque", "Cash"];
 const round2 = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
@@ -48,48 +48,36 @@ function fifoAllocate(items: OpenItem[], amount: number) {
   return result;
 }
 
-// TDS and bank charges are entered once for the whole receipt/payment and
-// shared across documents in proportion to the amount allocated to each; the
-// last document absorbs any rounding difference.
-function splitProportionally(rows: { item: OpenItem; amount: number }[], tds: number, charges: number): Allocation[] {
-  const total = rows.reduce((sum, row) => sum + row.amount, 0);
-  let tdsLeft = round2(tds);
-  let chargesLeft = round2(charges);
-  return rows.map((row, index) => {
-    const last = index === rows.length - 1;
-    const rowTds = last ? tdsLeft : round2((tds * row.amount) / total);
-    const rowCharges = last ? chargesLeft : round2((charges * row.amount) / total);
-    tdsLeft = round2(tdsLeft - rowTds);
-    chargesLeft = round2(chargesLeft - rowCharges);
-    return { ...row, tds: rowTds, charges: rowCharges };
-  });
-}
-
 function statusAfter(item: OpenItem, allocated: number) {
   const balance = round2(item.outstanding - allocated);
   if (balance <= 0.009) return "Paid";
   return allocated > 0 || item.settledAmount > 0 || item.adjustedAmount > 0 ? "Partial" : "Pending";
 }
 
-// Receive a customer payment / make a vendor payment from the ledger and
-// allocate it across the party's open invoices or bills, either automatically
-// (oldest first) or manually. Each allocation is posted through the same
-// workflow the Receivables / Payables screens use for that document type, so
-// approvals, journals, balances and reports behave exactly as they do there.
+// Receive a customer payment / make a vendor payment and allocate it across
+// the party's open invoices or bills, automatically (oldest first) or
+// manually. The whole receipt/payment posts as ONE bulk transaction: a single
+// journal with one bank/cash line, each document's paid amount and status
+// updated, and any unallocated amount held as an advance. Nothing is posted
+// unless all of it is.
 export function LedgerPaymentDialog({
   party,
   coa,
   request,
-  salesRequest,
-  flexRequest,
+  preselectIds,
+  preselectAll = false,
+  source = "ledger",
   onClose,
   onPosted,
 }: {
   party: LedgerPaymentParty;
   coa: any[];
   request: Request;
-  salesRequest: Request;
-  flexRequest: Request;
+  // Open the dialog with these AR/AP rows selected in full (manual mode).
+  preselectIds?: number[];
+  // Open with every open document selected in full.
+  preselectAll?: boolean;
+  source?: "ledger" | "payables" | "receivables" | "coa";
   onClose: () => void;
   onPosted: () => Promise<void> | void;
 }) {
@@ -107,9 +95,8 @@ export function LedgerPaymentDialog({
   const [selected, setSelected] = useState<Record<number, boolean>>({});
   const [referenceEdited, setReferenceEdited] = useState(false);
   const [confirmAdvance, setConfirmAdvance] = useState(false);
-  // Stable retry identities for the AR/AP endpoints that support them.
-  const [retryIds] = useState<Record<number, string>>({});
-  const [advanceId] = useState(() => crypto.randomUUID());
+  // Stable identity so a retried submission is not posted twice.
+  const [requestId, setRequestId] = useState(() => crypto.randomUUID());
   const controlAccount = coa.find((account) => account.accountCode === controlCode && account.isActive !== false);
   const [form, setForm] = useState(() => ({
     paymentDate: today(),
@@ -117,7 +104,9 @@ export function LedgerPaymentDialog({
     controlAccountId: String(controlAccount?.id || ""),
     settlementAccountId: "",
     bankCharges: "0",
+    chargesAccountId: "",
     tdsAmount: "0",
+    tdsAccountId: "",
     reference: "",
     notes: "",
   }));
@@ -127,8 +116,17 @@ export function LedgerPaymentDialog({
     try {
       const rows: OpenItem[] = await request(`/${isCustomer ? "customer" : "vendor"}-ledger/${party.id}/open-items`);
       setItems(rows);
-      setManual({});
-      setSelected({});
+      const wanted = new Set((preselectIds || []).map(Number));
+      const chosen = preselectAll ? rows : rows.filter((row) => wanted.has(Number(row.id)));
+      if (chosen.length) {
+        setMethod("manual");
+        setSelected(Object.fromEntries(chosen.map((row) => [row.id, true])));
+        setManual(Object.fromEntries(chosen.map((row) => [row.id, String(row.outstanding)])));
+        setAmount(String(round2(chosen.reduce((sum, row) => sum + row.outstanding, 0))));
+      } else {
+        setManual({});
+        setSelected({});
+      }
     } catch (e: any) {
       setError(e.message);
     } finally {
@@ -145,11 +143,19 @@ export function LedgerPaymentDialog({
     () => ({ outstanding: round2(items.reduce((sum, item) => sum + item.outstanding, 0)) }),
     [items],
   );
-  const summary = {
-    settled: round2(num(party.settled)),
-    balance: round2(num(party.closing)),
-    total: round2(num(party.closing) + num(party.settled)),
-  };
+  // From the ledger the strip shows the party's whole position; from the
+  // Payables/Receivables/COA screens it shows the open documents.
+  const summary = source === "ledger"
+    ? {
+      settled: round2(num(party.settled)),
+      balance: round2(num(party.closing)),
+      total: round2(num(party.closing) + num(party.settled)),
+    }
+    : {
+      settled: round2(items.reduce((sum, item) => sum + item.settledAmount + item.adjustedAmount, 0)),
+      balance: totals.outstanding,
+      total: round2(items.reduce((sum, item) => sum + item.amount, 0)),
+    };
   const paid = round2(num(amount));
   const allocationById: Record<number, number> = useMemo(() => {
     if (method === "auto") return fifoAllocate(items, Math.min(paid, totals.outstanding));
@@ -179,6 +185,8 @@ export function LedgerPaymentDialog({
     const tds = num(form.tdsAmount);
     const charges = num(form.bankCharges);
     if (tds < 0 || charges < 0) return "TDS and bank charges cannot be negative.";
+    const accountError = chargeAccountError("TDS Account", tds, form.tdsAccountId) || chargeAccountError("Bank Charges Account", charges, form.chargesAccountId);
+    if (accountError) return accountError;
     // TDS/charges are shared across document settlements; the advance is the
     // plain amount held for the party.
     if (tds + charges > allocated + 0.009)
@@ -189,108 +197,50 @@ export function LedgerPaymentDialog({
   })();
   const canSubmit = !submitting && !loading && !validationError && form.paymentDate && form.controlAccountId && form.settlementAccountId;
 
-  const postAllocation = (row: Allocation, rowReference: string) => {
-    const { item } = row;
-    const common = { paymentDate: form.paymentDate, paymentMethod: form.paymentMethod, notes: form.notes };
-    retryIds[item.id] ||= crypto.randomUUID();
-    if (isCustomer) {
-      if (item.sourceType === "Sales Invoice" && item.sourceId)
-        return salesRequest("/payments", {
-          method: "POST",
-          body: JSON.stringify({
-            ...common, invoiceId: item.sourceId, amount: row.amount, reference: rowReference,
-            fromAccountId: Number(form.controlAccountId), toAccountId: Number(form.settlementAccountId),
-            settlementAccountId: Number(form.settlementAccountId), bankCharges: row.charges, tdsAmount: row.tds,
-          }),
-        });
-      return request(`/ar/${item.id}/payment`, {
-        method: "POST",
-        body: JSON.stringify({
-          ...common, amount: row.amount, reference: rowReference, receiptId: retryIds[item.id],
-          fromAccountId: Number(form.controlAccountId), toAccountId: Number(form.settlementAccountId),
-          settlementAccountId: Number(form.settlementAccountId), bankCharges: row.charges, tdsAmount: row.tds,
-        }),
-      });
-    }
-    if (item.sourceType === "Purchase Invoice" && item.sourceId)
-      return flexRequest("/vendor-payments", {
-        method: "POST",
-        body: JSON.stringify({
-          vendorName: item.vendorName, invoiceReference: item.documentNumber, payableId: item.id, amount: row.amount,
-          settlementAccountId: Number(form.settlementAccountId), fromAccountId: Number(form.settlementAccountId),
-          toAccountId: Number(form.controlAccountId), recordImmediately: true, paymentDate: form.paymentDate,
-          paymentMode: form.paymentMethod, paymentMethod: form.paymentMethod, transactionReference: rowReference,
-          notes: form.notes, bankCharges: row.charges, tdsAmount: row.tds,
-        }),
-      });
-    return request(`/ap/${item.id}/payment`, {
-      method: "POST",
-      body: JSON.stringify({
-        ...common, amount: row.amount, reference: rowReference, paymentId: retryIds[item.id],
-        fromAccountId: Number(form.settlementAccountId), toAccountId: Number(form.controlAccountId),
-        settlementAccountId: Number(form.settlementAccountId), bankCharges: row.charges, tdsAmount: row.tds,
-      }),
-    });
-  };
-
   const submit = async () => {
     if (!canSubmit) return;
-    const rows = splitProportionally(
-      allocatedRows.map((item) => ({ item, amount: allocationById[item.id] })),
-      num(form.tdsAmount),
-      num(form.bankCharges),
-    );
     setSubmitting(true);
     setError("");
-    const posted: string[] = [];
-    // The sales and vendor payment workflows reject a reference that was used
-    // on any earlier payment, so a second part-payment of the same invoice
-    // cannot reuse the bare invoice number. Tag this submission uniquely.
-    const batchTag = `LP-${Date.now().toString(36).toUpperCase()}`;
     try {
       const typed = referenceEdited ? form.reference.trim() : "";
-      for (const row of rows) {
-        const rowReference = typed
-          ? rows.length > 1 ? `${typed} / ${row.item.documentNumber}` : typed
-          : `${row.item.documentNumber} / ${batchTag}`;
-        try {
-          await postAllocation(row, rowReference);
-        } catch (e: any) {
-          throw new Error(`${row.item.documentNumber}: ${e.message}`);
-        }
-        posted.push(`${row.item.documentNumber} (${inr(row.amount)})`);
-      }
-      if (advance > 0) {
-        try {
-          await request(`/${isCustomer ? "customer" : "vendor"}-ledger/${party.id}/advance`, {
-            method: "POST",
-            body: JSON.stringify({
-              amount: advance, advanceId, paymentDate: form.paymentDate, paymentMethod: form.paymentMethod,
-              settlementAccountId: Number(form.settlementAccountId),
-              reference: typed ? `${typed} / Advance` : `Advance / ${batchTag}`, notes: form.notes,
-            }),
-          });
-        } catch (e: any) {
-          throw new Error(`Advance: ${e.message}`);
-        }
-        posted.push(`advance (${inr(advance)})`);
-      }
+      const result = await request("/bulk-payments", {
+        method: "POST",
+        body: JSON.stringify({
+          partyType: party.kind,
+          partyId: party.id,
+          requestId,
+          source,
+          paymentDate: form.paymentDate,
+          paymentMethod: form.paymentMethod,
+          controlAccountId: Number(form.controlAccountId),
+          settlementAccountId: Number(form.settlementAccountId),
+          tdsAmount: num(form.tdsAmount),
+          tdsAccountId: num(form.tdsAmount) > 0 ? Number(form.tdsAccountId) : null,
+          bankCharges: num(form.bankCharges),
+          chargesAccountId: num(form.bankCharges) > 0 ? Number(form.chargesAccountId) : null,
+          advanceAmount: advance,
+          reference: typed,
+          notes: form.notes,
+          allocations: allocatedRows.map((item) => ({
+            itemId: item.id,
+            amount: allocationById[item.id],
+            expectedOutstanding: item.outstanding,
+          })),
+        }),
+      });
       toast({
         title: isCustomer ? "Payment received" : "Payment recorded",
-        description: `${inr(paid)} recorded: ${posted.join(", ")}.`,
+        description: `${result.bulkNumber}: ${inr(paid)} posted as one transaction${allocatedRows.length ? ` for ${allocatedRows.map((item) => item.documentNumber).join(", ")}` : ""}${advance > 0 ? ` (advance ${inr(advance)})` : ""}.`,
       });
       await onPosted();
       onClose();
     } catch (e: any) {
-      setError(
-        posted.length
-          ? `Posted ${posted.join(", ")}. Stopped at ${e.message}. Balances have been refreshed; enter the remaining amount again.`
-          : e.message,
-      );
-      if (posted.length) {
-        await onPosted();
+      // Nothing was posted. A changed outstanding needs fresh figures; any
+      // other failure can be retried as is.
+      setError(`Nothing was posted. ${e.message}`);
+      if (/changed|no longer open|reload/i.test(String(e.message))) {
+        setRequestId(crypto.randomUUID());
         await loadItems();
-        setAmount("");
       }
     } finally {
       setSubmitting(false);
@@ -533,6 +483,22 @@ export function LedgerPaymentDialog({
                   <Label>TDS Amount</Label>
                   <Input type="number" min="0" step="0.01" value={form.tdsAmount} onChange={(event) => setForm((f) => ({ ...f, tdsAmount: event.target.value }))} />
                 </div>
+                <ChargeAccountSelect
+                  label="Bank Charges Account"
+                  coa={coa}
+                  amount={num(form.bankCharges)}
+                  value={form.chargesAccountId}
+                  exclude={[form.settlementAccountId, form.controlAccountId]}
+                  onChange={(value) => setForm((f) => ({ ...f, chargesAccountId: value }))}
+                />
+                <ChargeAccountSelect
+                  label="TDS Account"
+                  coa={coa}
+                  amount={num(form.tdsAmount)}
+                  value={form.tdsAccountId}
+                  exclude={[form.settlementAccountId, form.controlAccountId]}
+                  onChange={(value) => setForm((f) => ({ ...f, tdsAccountId: value }))}
+                />
                 <div className="space-y-1.5 text-sm sm:col-span-2">
                   <Label>Reference ID / {docLabel} Number</Label>
                   <Input

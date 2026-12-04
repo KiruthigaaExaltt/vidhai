@@ -131,6 +131,7 @@ const RolesPage = forwardRef<
     "notification",
     "approve",
     "reject",
+    "delete_approve",
     "export",
     "assign",
     "import",

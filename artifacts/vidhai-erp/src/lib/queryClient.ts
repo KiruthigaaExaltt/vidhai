@@ -21,3 +21,7 @@ export function createAppQueryClient(notify: (message: string, options?: { id: s
     }),
   });
 }
+// The app's one query client. Pages that load data imperatively (Accounts)
+// use it as a cache that outlives the page, so returning to a module shows
+// the last data at once while fresh data loads.
+export const appQueryClient = createAppQueryClient();

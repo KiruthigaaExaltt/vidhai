@@ -1,4 +1,6 @@
 import { responseError } from "@/lib/errorMessage";
+import { DeleteButton, useDeleteDocument } from "@/components/DeleteDocumentDialog";
+import { useAuth as useAuthForDelete } from "@/lib/auth";
 import { useState, useEffect, useRef } from "react";
 import { apiAssetUrl } from "@/lib/apiAssetUrl";
 import {
@@ -165,6 +167,19 @@ const skuGenerationSignature = (form: {
 
 export default function InventoryModule() {
   const queryClient = useQueryClient();
+  // Manual stock adjustments and transfers are deleted by reversal with
+  // approval; stock posted by other documents is deleted from them.
+  const { can: canDelete } = useAuthForDelete();
+  const { requestDelete, deleteDialog } = useDeleteDocument(() => {
+    void queryClient.invalidateQueries({ queryKey: ["inventory-movements-paged"] });
+    void queryClient.invalidateQueries({ queryKey: ["inventory-movements"] });
+    void queryClient.invalidateQueries();
+  });
+  const SYSTEM_STOCK_REASONS = ["inward", "purchase return", "sales dispatch", "inward reversal", "purchase return reversal", "sales dispatch reversal", "sales return reversal", "batch consumption", "production", "casing soil production inward", "manual purchased casing soil inward", "vehicle fuel issue", "production_consumption", "casing run consumption"];
+  const deletableMovement = (m: any) =>
+    canDelete("inventory.stock.delete") && !m.reversed && !m.reversal
+    && !SYSTEM_STOCK_REASONS.includes(String(m.reason || "").trim().toLowerCase())
+    && (String(m.id).startsWith("adjustment-") || (m.fromLocationName && m.toLocationName));
   const [section, setSection] = useState("dashboard");
   const [masterPaging, setMasterPaging] = useState<
     Record<string, { page: number; size: number }>
@@ -2284,13 +2299,14 @@ export default function InventoryModule() {
                             Qty
                           </th>
                           <th className="px-4 py-3 font-semibold">Reference</th>
+                          <th className="px-4 py-3 font-semibold text-right"></th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border">
                         {movLoading ? (
                           <tr>
                             <td
-                              colSpan={7}
+                              colSpan={8}
                               className="px-4 py-12 text-center text-muted-foreground"
                             >
                               Loading...
@@ -2299,7 +2315,7 @@ export default function InventoryModule() {
                         ) : (movements ?? []).length === 0 ? (
                           <tr>
                             <td
-                              colSpan={7}
+                              colSpan={8}
                               className="px-4 py-12 text-center text-muted-foreground"
                             >
                               No movements recorded yet.
@@ -2349,6 +2365,13 @@ export default function InventoryModule() {
                               </td>
                               <td className="px-4 text-muted-foreground text-xs">
                                 {m.reference || m.reason || "—"}
+                                {m.reversed && <span className="ml-2 rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700">Reversed</span>}
+                                {m.reversal && <span className="ml-2 rounded bg-orange-50 px-1.5 py-0.5 text-[10px] font-semibold text-orange-700">Reversal</span>}
+                              </td>
+                              <td className="px-4 text-right">
+                                {deletableMovement(m) && (
+                                  <DeleteButton onClick={() => requestDelete(String(m.id).startsWith("adjustment-") ? "inventory_adjustment" : "inventory_transfer", String(m.id).split("-").pop()!)} />
+                                )}
                               </td>
                             </tr>
                           ))
@@ -3945,6 +3968,7 @@ export default function InventoryModule() {
         formState={itemNameForm}
         categories={categories || []}
       />
+      {deleteDialog}
     </Shell>
   );
 }

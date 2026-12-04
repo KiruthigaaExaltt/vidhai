@@ -27,8 +27,8 @@ const bundled = await build({
     builder.onResolve({ filter: /\/lib\/(access|procurementAutomation|uploadStorage)$/ }, (args) => ({ path: args.path.split("/").pop(), namespace: "test" }));
     builder.onLoad({ filter: /.*/, namespace: "test" }, (args) => ({ contents: args.path === "db" ? dbModule : args.path === "access"
       ? "export const getAuthUser = async r => r.acc.user; export const effectivePermissions = async () => ['*'];"
-      : args.path === "uploadStorage" ? "export const resolveUploadPath = () => { throw Error('No test file access'); };"
-      : "export const postMatchedPurchaseInvoice = async () => {};", loader: "js" }));
+      : args.path === "uploadStorage" ? "export const resolveUploadPath = () => { throw Error('No test file access'); }; export const firstExistingPath = async (paths) => paths[0];"
+      : "export const postMatchedPurchaseInvoice = async () => {}; export const isPurchaseInvoicePostable = (i) => i?.status !== 'Cancelled' && (['2-Way Match', '3-Way Match', 'Matched'].includes(String(i?.matchStatus || '')) || i?.postingApproved === true);", loader: "js" }));
   } }],
 });
 
@@ -204,7 +204,7 @@ test("disbursement retry is idempotent and changed retry is rejected", async () 
 
 test("disbursement with bank charges and TDS creates properly balanced journal lines", async () => {
   const {f, body} = await payableFixture();
-  const result = await f.call("post", "/ap/:id/payment", { ...body, amount: 3000, bankCharges: 100, tdsAmount: 50 }, { id: 20 });
+  const result = await f.call("post", "/ap/:id/payment", { ...body, amount: 3000, bankCharges: 100, tdsAmount: 50, chargesAccountId: "5150", tdsAccountId: "5160" }, { id: 20 });
   assert.equal(result.statusCode, 201);
   const lines = f.rows("journalLinesTable").filter(row => row.journalEntryId === result.body.journalEntryId);
   assert.equal(lines.length, 4);
