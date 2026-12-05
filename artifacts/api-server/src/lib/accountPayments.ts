@@ -93,11 +93,10 @@ export function prepareBankCash(body: Record<string, any>, accounts: any[], clie
   const transferToAccountId = mode !== "Transfer" ? null : supplied(body.transferToAccountId) || supplied(body.transferToAccount)
     ? resolveField(body.transferToAccountId, body.transferToAccount, "Transfer destination", true)
     : resolveField(body.counterAccountId, body.counterAccount, "Transfer destination", true);
-  // Credit/Debit entries must name the account the money comes from or goes
-  // to; nothing is posted to a default Capital/Misc Expense account. Legacy
-  // "Opening Balance" entries are the exception: they post against Capital.
-  const counterRequired = norm(body.transactionTypeName) !== norm("Opening Balance");
-  const counterAccountId = mode === "Transfer" ? null : resolveField(body.counterAccountId, body.counterAccount, "Counter Account", counterRequired);
+  // The other side of a Credit/Debit entry comes from its group's linked
+  // account at approval; an explicit Counter Account (imports, older clients)
+  // is optional and overrides it.
+  const counterAccountId = mode === "Transfer" ? null : resolveField(body.counterAccountId, body.counterAccount, "Counter Account", false);
   if (counterAccountId !== null && counterAccountId === bankCashAccountId) throw new Error("Counter Account must be different from Account Name");
   if (transferToAccountId === bankCashAccountId) throw new Error("Transfer accounts must be different");
  
@@ -152,8 +151,9 @@ export function prepareBankCash(body: Record<string, any>, accounts: any[], clie
     ? (hasDebitName ? (body.debitContactId || body.debitContactName || body.debitName) : (mode === "Debit" && hasClientId ? body.clientId : body.clientName || body.client))
     : (supplied(body.debitContactId) ? body.debitContactId : "");
  
-  const creditContactId = resolveContact(creditVal, "Credit Name", mode === "Credit");
-  const debitContactId = resolveContact(debitVal, "Debit Name", mode === "Debit");
+  // Credit/Debit Name are optional: an entry need not involve a customer or vendor.
+  const creditContactId = resolveContact(creditVal, "Credit Name");
+  const debitContactId = resolveContact(debitVal, "Debit Name");
   const clientId = creditContactId || debitContactId || (hasClientId ? Number(body.clientId) : null);
  
   if (mode === "Credit" && details.bankCharges > amount) throw new Error("Bank Charges cannot exceed the receipt amount");

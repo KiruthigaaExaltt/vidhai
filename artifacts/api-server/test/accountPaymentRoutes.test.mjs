@@ -417,13 +417,18 @@ test("Bank & Cash transaction auto-generates reference when empty", async () => 
   assert.ok(res.body.reference.startsWith("BC-"));
 });
 
-test("Bank & Cash Credit and Debit require a CRM name; supplied names accept vendors", async () => {
+test("Bank & Cash Credit and Debit names are optional; supplied names accept vendors", async () => {
   const f = fixture();
   const credit = await f.call("post", "/bank-cash-transactions", {
     mode: "Credit", bankCashAccountId: 100, counterAccount: "4100", groupId: 500, amount: "100", transactionDate: "2026-09-08",
   });
-  assert.equal(credit.statusCode, 400);
-  assert.match(credit.body.error, /Credit Name/);
+  assert.equal(credit.statusCode, 201);
+  assert.equal(credit.body.creditContactId, null);
+  const unknown = await f.call("post", "/bank-cash-transactions", {
+    mode: "Credit", bankCashAccountId: 100, groupId: 500, creditName: "Nobody", amount: "100", transactionDate: "2026-09-08",
+  });
+  assert.equal(unknown.statusCode, 400);
+  assert.match(unknown.body.error, /Credit Name/);
   const named = await f.call("post", "/bank-cash-transactions", {
     mode: "Credit", bankCashAccountId: 100, counterAccount: "4100", groupId: 500, creditName: "Client A", amount: "100", transactionDate: "2026-09-08",
   });
@@ -706,4 +711,68 @@ test("reconcileBankCashCharges splits legacy combined bank charges journal into 
   const chargeLines = f.rows("journalLinesTable").filter((l) => l.journalEntryId === chargeJournal.id);
   assert.equal(chargeLines.find((l) => l.accountCode === "5150")?.debit, 50);
   assert.equal(chargeLines.find((l) => Number(l.accountId) === 38)?.credit, 50);
+});
+
+test("a grouped entry needs only its bank/cash account: the balancing line goes to the group clearing ledger", async () => {
+  const f = fixture();
+  f.rows("accountGroupsTable").push({ id: 501, organizationId: 1, groupKind: "transaction", name: "Rent", statementHead: "Indirect Expenses", isActive: true });
+  const ids = [];
+  // One bank account, entries of two groups.
+  for (const groupId of [500, 501]) {
+    const created = await f.call("post", "/bank-cash-transactions", {
+      mode: "Debit", bankCashAccountId: 100, groupId, amount: "300", transactionDate: "2026-09-08",
+    });
+    assert.equal(created.statusCode, 201);
+    assert.equal(created.body.counterAccountId, null);
+    const approved = await f.call("post", "/bank-cash-transactions/:id/approve", {}, { id: created.body.id });
+    assert.equal(approved.statusCode, 200);
+    ids.push(approved.body.counterAccountId);
+  }
+  const clearing = f.rows("chartOfAccountsTable").filter((account) => account.systemRole === "bank_cash_group_clearing");
+  assert.equal(clearing.length, 1, "one clearing ledger, created once");
+  assert.deepEqual(ids, [clearing[0].id, clearing[0].id]);
+  const lines = f.rows("journalLinesTable");
+  assert.equal(lines.filter((line) => line.accountId === clearing[0].id && Number(line.debit) === 300).length, 2);
+  assert.equal(lines.filter((line) => line.accountId === 100 && Number(line.credit) === 300).length, 2);
+
+  // Groups stay labels: no account field is stored on them.
+  const patched = await f.call("patch", "/groups/:id", { accountId: 100 }, { id: 501 });
+  assert.equal(patched.statusCode, 200);
+  assert.equal(patched.body.accountId, undefined);
+
+  // An entry with no group cannot be approved.
+  f.rows("bankCashTransactionsTable").push({ id: 77, organizationId: 1, mode: "Debit", bankCashAccountId: 100, amount: 10, transactionDate: "2026-09-08", reference: "BC-X", transactionTypeName: "Bank/Cash Transaction", approvalStatus: "Pending Approval", status: "Pending Approval", requiredApprovals: 1, approvalLevel: 0, approvedByUserIds: "[]" });
+  const noGroup = await f.call("post", "/bank-cash-transactions/:id/approve", {}, { id: 77 });
+  assert.equal(noGroup.statusCode, 400);
+  assert.match(noGroup.body.error, /group/);
+});
+
+test("an account with transactions can be renamed (not re-coded); names are unique ignoring case, spaces and punctuation", async () => {
+  const f = fixture();
+  await f.call("get", "/coa");
+  const cash = f.rows("chartOfAccountsTable").find((account) => account.accountCode === "1030");
+  f.rows("journalEntriesTable").push({ id: 1, organizationId: 1, sourceType: "Manual", reference: "J-1", metadata: {} });
+  f.rows("journalLinesTable").push({ id: 1, organizationId: 1, journalEntryId: 1, accountId: cash.id, accountCode: "1030", accountName: cash.accountName, debit: 500, credit: 0 });
+  const listed = (await f.call("get", "/coa")).body.find((account) => account.id === cash.id);
+  assert.equal(listed.hasTransactions, true);
+
+  const recoded = await f.call("patch", "/coa/:id", { accountCode: "1031", accountName: "Cash Annur", accountType: "Asset" }, { id: cash.id });
+  assert.equal(recoded.statusCode, 409);
+  assert.match(recoded.body.error, /Account Code/);
+
+  const renamed = await f.call("patch", "/coa/:id", { accountCode: "1030", accountName: "Cash  Annur ", accountType: "Asset", isBankCash: true }, { id: cash.id });
+  assert.equal(renamed.statusCode, 200);
+  assert.equal(renamed.body.accountName, "Cash Annur");
+  assert.equal(renamed.body.isBankCash, true);
+  assert.equal(f.rows("journalLinesTable")[0].accountName, "Cash Annur");
+
+  // Loading the COA again keeps the user's name on the system account.
+  await f.call("get", "/coa");
+  assert.equal(f.rows("chartOfAccountsTable").find((account) => account.id === cash.id).accountName, "Cash Annur");
+
+  const duplicate = await f.call("patch", "/coa/:id", { accountName: "cash-annur." }, { id: 100 });
+  assert.equal(duplicate.statusCode, 409);
+  assert.match(duplicate.body.error, /already exists/);
+  const created = await f.call("post", "/coa", { accountCode: "1040", accountName: "CASH ANNUR", accountType: "Asset" });
+  assert.equal(created.statusCode, 409);
 });

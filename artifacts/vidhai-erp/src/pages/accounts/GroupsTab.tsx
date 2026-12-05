@@ -361,7 +361,7 @@ function GroupMaster({
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm text-muted-foreground">
-          Groups label Bank &amp; Cash entries for reporting. Postings still go to the chosen Chart of Accounts accounts.
+          Groups label Bank &amp; Cash entries for reporting; one bank or cash account can carry entries of many groups. The statement head decides where each group appears in Financial Statements.
         </p>
         {can("accounts.groups.create") && (
           <Button onClick={() => openEditor("new")}><Plus className="mr-2 h-4 w-4" />New Group</Button>

@@ -30,7 +30,8 @@ import { isPurchaseInvoicePostable, postMatchedPurchaseInvoice } from "../lib/pr
 import { effectivePermissions, getAuthUser } from "../lib/access";
 import { normalizePermissionKey } from "../lib/permissionCatalog";
 import { firstExistingPath, resolveUploadPath } from "../lib/uploadStorage";
-import { groupMovement, isTransactionGroup, prepareGroupInput, resolveTransactionGroup, STATEMENT_HEADS } from "../lib/accountGroups";
+import { entryCounterAccountId, GROUP_CLEARING_NAME, GROUP_CLEARING_ROLE, groupMovement, isTransactionGroup, prepareGroupInput, resolveTransactionGroup, STATEMENT_HEADS } from "../lib/accountGroups";
+import { accountNameClash, lockedFieldChange, validateAccountRename } from "../lib/accountNames";
 import { buildBulkJournalLines, buildSetOff, bulkTexts, mirrorLines, nextSequence, payableStatuses, receivableStatus, resolveAllocations, type BulkKind } from "../lib/bulkPayments";
 import { buildFinancialStatements } from "../lib/financialStatements";
 import { buildDocumentReport, buildLineReport, parseTallyFilters, TALLY_REPORTS, tallyReportCsv, tallyReportXml, type TallyReport, type TallyReportKey } from "../lib/tallyReports";
@@ -205,6 +206,22 @@ async function consolidateDuplicateAccounts(org: number, rows: any[]) {
     rows = await db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, org));
   }
 }
+// Ids of accounts that have any posting or are named on an entry.
+async function usedAccountIds(org: number) {
+  const { bankCashTransactionsTable } = await accountTables();
+  const [lines, bankRows, payableRows, receivableRows] = await Promise.all([
+    db.select().from(journalLinesTable).where(eq(journalLinesTable.organizationId, org)),
+    db.select().from(bankCashTransactionsTable).where(eq(bankCashTransactionsTable.organizationId, org)),
+    db.select().from(accountsPayableTable).where(eq(accountsPayableTable.organizationId, org)),
+    db.select().from(accountsReceivableTable).where(eq(accountsReceivableTable.organizationId, org)),
+  ]);
+  const used = new Set<number>();
+  const add = (value: unknown) => { if (value !== null && value !== undefined && Number(value)) used.add(Number(value)); };
+  for (const line of lines as any[]) add(line.accountId);
+  for (const row of bankRows as any[]) { add(row.bankCashAccountId); add(row.transferToAccountId); add(row.counterAccountId); }
+  for (const row of [...(payableRows as any[]), ...(receivableRows as any[])]) add(row.coaAccountId);
+  return used;
+}
 async function accountHasTransactions(org: number, accountId: number) {
   const journalRefs = await db.select().from(journalLinesTable).where(and(eq(journalLinesTable.organizationId, org), eq(journalLinesTable.accountId, accountId)));
   if (journalRefs.length) return true;
@@ -226,9 +243,11 @@ function accountInput(body: any, existing: any[] = [], currentId?: number) {
   if (!accountTypes.includes(accountType as any)) throw new Error("Account type must be Asset, Liability, Equity, Revenue or Expense");
   const duplicateCode = existing.find((account: any) => Number(account.id) !== Number(currentId) && norm(account.accountCode) === norm(accountCode));
   if (duplicateCode) throw new Error(`Account code already exists: ${duplicateCode.accountCode}`);
-  const duplicateName = existing.find((account: any) => Number(account.id) !== Number(currentId) && norm(account.accountName) === norm(accountName));
+  // Case, spacing and punctuation are ignored: "Cash-Annur" clashes with "cash annur".
+  const duplicateName = accountNameClash(accountName, existing, currentId);
   if (duplicateName) throw new Error(`Account name already exists: ${duplicateName.accountName}`);
-  return { accountCode, accountName, accountType, normalizedAccountCode: norm(accountCode), normalizedAccountName: norm(accountName) };
+  const isBankCash = body.isBankCash === true || String(body.isBankCash).toLowerCase() === "true";
+  return { accountCode, accountName, accountType, normalizedAccountCode: norm(accountCode), normalizedAccountName: norm(accountName), isBankCash };
 }
 async function saveAccountDocument(org: number, userId: number, sourceType: string, sourceId: number, data: any, journalEntryId?: number) {
   if (!data?.content || typeof data.content !== "string") return null;
@@ -391,13 +410,19 @@ async function coa(org: number) {
   for (const [accountCode, accountName, accountType] of canonical) {
     const codeMatch = rows.find((x: any) => norm(x.accountCode) === norm(accountCode));
     const nameMatch = rows.find((x: any) => norm(x.accountName) === norm(accountName));
-    if (codeMatch && nameMatch && Number(codeMatch.id) !== Number(nameMatch.id)) {
+    // Merge a legacy duplicate only while the coded account still carries the
+    // built-in name; once the user has renamed it (e.g. "Cash in Hand" ->
+    // "Cash Annur") another account with the old name is a different ledger.
+    if (codeMatch && nameMatch && Number(codeMatch.id) !== Number(nameMatch.id) && norm(codeMatch.accountName) === norm(accountName)) {
       await repointAccountReferences(nameMatch, codeMatch);
       rows = await db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, org));
     }
-    const existing = rows.find((x: any) => norm(x.accountCode) === norm(accountCode)) || rows.find((x: any) => norm(x.accountName) === norm(accountName));
+    const byCode = rows.find((x: any) => norm(x.accountCode) === norm(accountCode));
+    const existing = byCode || rows.find((x: any) => norm(x.accountName) === norm(accountName));
     if (existing) {
-      const patch: any = { accountCode, accountName, accountType, normalizedAccountCode: norm(accountCode), normalizedAccountName: norm(accountName), tallyLedgerName: existing.tallyLedgerName || accountName, isActive: existing.isActive !== false };
+      // System accounts are found by code; a name the user gave is kept.
+      const keptName = byCode ? String(existing.accountName || accountName) : accountName;
+      const patch: any = { accountCode, accountName: keptName, accountType, normalizedAccountCode: norm(accountCode), normalizedAccountName: norm(keptName), tallyLedgerName: existing.tallyLedgerName || keptName, isActive: existing.isActive !== false };
       await db.update(chartOfAccountsTable).set(patch).where(eq(chartOfAccountsTable.id, existing.id));
       continue;
     }
@@ -2028,6 +2053,27 @@ async function transactionGroups(org: number) {
   const { accountGroupsTable } = await accountTables();
   return (await db.select().from(accountGroupsTable).where(eq(accountGroupsTable.organizationId, org))).filter(isTransactionGroup);
 }
+// The system ledger that takes the balancing line of grouped Bank & Cash
+// entries (the user picks only the bank/cash account and a group). Created on
+// first use; found by its role, so a rename keeps working.
+async function groupClearingAccount(org: number, create = true) {
+  const rows = await db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, org));
+  const found = (rows as any[]).find((row) => row.systemRole === GROUP_CLEARING_ROLE);
+  if (found || !create) return found || null;
+  const used = new Set((rows as any[]).map((row) => String(row.accountCode)));
+  let code = 2990;
+  while (used.has(String(code))) code += 1;
+  let name = GROUP_CLEARING_NAME;
+  for (let n = 2; (rows as any[]).some((row) => accountNameClash(name, [row])); n++) name = `${GROUP_CLEARING_NAME} ${n}`;
+  const [created] = await db.insert(chartOfAccountsTable).values({
+    organizationId: org, accountCode: String(code), accountName: name, accountType: "Liability",
+    normalizedAccountCode: norm(String(code)), normalizedAccountName: norm(name),
+    groupName: "Liability", tallyLedgerName: name, tallyGroupName: "Suspense A/c", systemRole: GROUP_CLEARING_ROLE,
+    description: "System ledger: balancing side of Bank & Cash entries. Financial Statements report it group-wise under each group's statement head.",
+    currentBalance: 0, openingBalance: 0, isBankCash: false, isActive: true,
+  } as any).returning();
+  return created;
+}
 async function bankCashRows(org: number, query: any = {}) {
   const { bankCashTransactionsTable } = await accountTables();
   const rows = (await db.select().from(bankCashTransactionsTable).where(eq(bankCashTransactionsTable.organizationId, org))).filter(dateRangeFilter(query, "transactionDate"));
@@ -2035,11 +2081,13 @@ async function bankCashRows(org: number, query: any = {}) {
   const [accounts, clients, groups] = await Promise.all([
     db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, org)), contactsFor(), transactionGroups(org),
   ]);
+  const clearingId = (accounts as any[]).find((account) => account.systemRole === GROUP_CLEARING_ROLE)?.id ?? null;
   const byId = (id: any) => accounts.find((account: any) => Number(account.id) === Number(id));
   const groupById = new Map(groups.map((group: any) => [Number(group.id), group]));
   return rows.map((row: any) => {
     const group = row.groupId ? groupById.get(Number(row.groupId)) : undefined;
-    const account = byId(row.bankCashAccountId), counter = byId(row.transferToAccountId || row.counterAccountId);
+    const counterId = row.transferToAccountId || entryCounterAccountId(row, clearingId);
+    const account = byId(row.bankCashAccountId), counter = byId(counterId);
     const creditContact = clients.find((contact: any) => Number(contact.id) === Number(row.creditContactId));
     const debitContact = clients.find((contact: any) => Number(contact.id) === Number(row.debitContactId));
     const client = clients.find((contact: any) => Number(contact.id) === Number(row.clientId)) || creditContact || debitContact;
@@ -2060,7 +2108,8 @@ router.get("/bank-cash-transactions/options", async (r: any, s): Promise<any> =>
   const clients = await contactsFor();
   s.json({
     accounts: accounts.map((account: any) => ({ id: account.id, accountCode: account.accountCode, accountName: account.accountName, accountType: account.accountType, isActive: account.isActive, isBankCash: account.isBankCash })),
-    clients: clients.map((client: any) => ({ id: client.id, name: client.name, type: client.type || "client", contactCode: client.contactCode || "", displayName: contactOptionLabel(client) })), paymentMethods,
+    // Every contact (any type), for the optional Credit/Debit Name.
+    clients: clients.filter((client: any) => client.isActive !== false).map((client: any) => ({ id: client.id, name: client.name, type: client.type || "client", dualRole: client.dualRole === true, contactCode: client.contactCode || "", displayName: contactOptionLabel(client) })), paymentMethods,
     groups: (await transactionGroups(r.acc.org))
       .filter((group: any) => group.isActive !== false)
       .map((group: any) => ({ id: group.id, name: group.name, statementHead: group.statementHead || "" }))
@@ -2114,6 +2163,7 @@ router.post("/bank-cash-transactions", async (r: any, s): Promise<any> => {
   if (!need(r, s, "accounts.bank_cash.create")) return;
   return createBankCash(r, s, "bank-cash");
 });
+const noGroupMessage = "Choose a group for this entry (use Classify) before approval.";
 async function approveBankCash(r: any, s: any) {
   if (!need(r, s, "accounts.bank_cash.approve")) return;
   const { bankCashTransactionsTable, accountDocumentsTable } = await accountTables();
@@ -2135,9 +2185,16 @@ async function approveBankCash(r: any, s: any) {
   }
   const accounts = await coa(r.acc.org);
   const byId = (id: any) => accounts.find((a: any) => Number(a.id) === Number(id));
-  const bank = byId(entry.bankCashAccountId), transferTo = byId(entry.transferToAccountId), counter = byId(entry.counterAccountId);
+  // Balancing side: the entry's explicit counter account (older entries), else
+  // the group clearing ledger; the group itself stays a label.
+  const clearing = entry.groupId && !entry.counterAccountId && String(entry.mode).toLowerCase() !== "transfer" ? await groupClearingAccount(r.acc.org) : null;
+  if (clearing && !accounts.some((a: any) => Number(a.id) === Number(clearing.id))) accounts.push(clearing);
+  const counterId = entryCounterAccountId(entry, clearing ? Number(clearing.id) : null);
+  const bank = byId(entry.bankCashAccountId), transferTo = byId(entry.transferToAccountId), counter = byId(counterId);
   const cash = accounts.find((a: any) => a.accountCode === "1030"), capital = accounts.find((a: any) => a.accountCode === "3000");
-  if (!bank || bank.isActive === false || (entry.counterAccountId && (!counter || counter.isActive === false)) || (entry.transferToAccountId && (!transferTo || transferTo.isActive === false)))
+  if (counter && bank && Number(counter.id) === Number(bank.id))
+    return s.status(400).json({ error: `The counter account is the same as the Account Name (${bank.accountName}).` });
+  if (!bank || bank.isActive === false || (counterId && (!counter || counter.isActive === false)) || (entry.transferToAccountId && (!transferTo || transferTo.isActive === false)))
     return s.status(400).json({ error: "Choose valid active transaction accounts before approval" });
   const mode = String(entry.mode || "Credit").toLowerCase();
   const typeName = String(entry.transactionTypeName || "").toLowerCase();
@@ -2149,13 +2206,13 @@ async function approveBankCash(r: any, s: any) {
   } else if (mode === "debit") {
     // No default Misc Expense: the entry must name its counter account.
     const debitAccount = counter;
-    if (!debitAccount) return s.status(400).json({ error: "Choose a Counter Account for this payment before approval (use Classify)" });
+    if (!debitAccount) return s.status(400).json({ error: noGroupMessage });
     lines = [{ accountId: debitAccount.id, debit: m(entry.amount) }, { accountId: bank.id, credit: m(entry.amount) }];
   } else {
     // Only legacy Opening Balance entries post against Capital; a receipt must
     // name its counter account.
     const creditAccount = entry.transactionTypeName === "Opening Balance" ? (bank.accountType === "Asset" || bank.accountType === "Expense" ? capital : bank) : counter;
-    if (!creditAccount && entry.transactionTypeName !== "Opening Balance") return s.status(400).json({ error: "Choose a Counter Account for this receipt before approval (use Classify)" });
+    if (!creditAccount && entry.transactionTypeName !== "Opening Balance") return s.status(400).json({ error: noGroupMessage });
     const debitAccount = entry.transactionTypeName === "Opening Balance" && creditAccount?.id === bank.id ? cash : bank;
     if (!creditAccount || !debitAccount) return s.status(400).json({ error: "Opening balance counter account is missing" });
     lines = [{ accountId: debitAccount.id, debit: m(entry.amount) }, { accountId: creditAccount.id, credit: m(entry.amount) }];
@@ -2210,7 +2267,7 @@ async function approveBankCash(r: any, s: any) {
       lines: chargeLines,
     }, Number(r.acc.user.id));
   }
-  const [updated] = await db.update(bankCashTransactionsTable).set({ status: "Approved", approvalStatus: "Approved", approvalLevel: nextLevel, approvedByUserIds: JSON.stringify(nextApprovers), approvalRemarks: String(r.body.remarks || ""), journalEntryId: journal.id, updatedAt: new Date() }).where(eq(bankCashTransactionsTable.id, entry.id)).returning();
+  const [updated] = await db.update(bankCashTransactionsTable).set({ counterAccountId: counter ? Number(counter.id) : entry.counterAccountId ?? null, status: "Approved", approvalStatus: "Approved", approvalLevel: nextLevel, approvedByUserIds: JSON.stringify(nextApprovers), approvalRemarks: String(r.body.remarks || ""), journalEntryId: journal.id, updatedAt: new Date() }).where(eq(bankCashTransactionsTable.id, entry.id)).returning();
   await db.update(accountDocumentsTable).set({ journalEntryId: journal.id }).where(and(eq(accountDocumentsTable.sourceType, "bank-cash"), eq(accountDocumentsTable.sourceId, entry.id)));
   return s.json(updated);
 }
@@ -2484,7 +2541,7 @@ router.patch("/bank-cash-transactions/:id/classify", async (r: any, s): Promise<
   const patch: Record<string, any> = {};
   try {
     if (r.body.groupId !== undefined) patch.groupId = resolveTransactionGroup(r.body.groupId, await transactionGroups(r.acc.org), true);
-    if (r.body.counterAccountId !== undefined && Number(r.body.counterAccountId) !== Number(entry.counterAccountId || 0)) {
+    if (r.body.counterAccountId !== undefined && r.body.counterAccountId !== null && r.body.counterAccountId !== "" && Number(r.body.counterAccountId) !== Number(entry.counterAccountId || 0)) {
       if (entry.approvalStatus !== "Pending Approval") throw new Error("The counter account of a posted transaction cannot be changed");
       if (String(entry.mode).toLowerCase() === "transfer") throw new Error("Transfers have no counter account");
       const account = (await coa(r.acc.org)).find((a: any) => Number(a.id) === Number(r.body.counterAccountId) && a.isActive !== false);
@@ -2628,8 +2685,10 @@ router.get("/tally/export", async (r: any, s): Promise<any> => {
   s.type("application/xml").send(body);
 });
 router.get("/coa", async (r: any, s): Promise<any> => {
-  if (need(r, s, "accounts.chart_of_accounts.view"))
-    s.json(await coa(r.acc.org));
+  if (!need(r, s, "accounts.chart_of_accounts.view")) return;
+  const [accounts, used] = await Promise.all([coa(r.acc.org), usedAccountIds(r.acc.org)]);
+  // hasTransactions: only the name (and bank/cash flag) can still be edited.
+  s.json(accounts.map((account: any) => ({ ...account, hasTransactions: used.has(Number(account.id)) })));
 });
 router.get("/payment-accounts", async (r: any, s): Promise<any> => {
   if (
@@ -2819,8 +2878,31 @@ router.patch("/coa/:id", async (r: any, s): Promise<any> => {
     const existing = await coa(r.acc.org);
     const current = existing.find((account: any) => Number(account.id) === id);
     if (!current) return s.status(404).json({ error: "Account not found" });
-    if (await accountHasTransactions(r.acc.org, id))
-      return s.status(409).json({ error: "This ledger account already has transactions and cannot be edited." });
+    if (await accountHasTransactions(r.acc.org, id)) {
+      // Transactions reference the account by id: the name can change (every
+      // journal line copy is refreshed), the code, type and opening cannot.
+      const newOpening = r.body.openingBalance === undefined && r.body.openingBalanceSide === undefined
+        ? m(current.openingBalance)
+        : signedOpening(r.body, current.openingBalance ?? 0);
+      const locked = lockedFieldChange(current, r.body, newOpening, m(current.openingBalance));
+      if (locked) return s.status(409).json({ error: `This account already has transactions: only its name can be changed, not the ${locked}.` });
+      const accountName = r.body.accountName === undefined ? current.accountName : validateAccountRename(current, r.body.accountName, existing);
+      const renamed = accountName !== current.accountName;
+      const oldTally = String(current.tallyLedgerName || "");
+      const updates: any = {
+        accountName,
+        normalizedAccountName: norm(accountName),
+        // The Tally ledger name follows the name unless it was set separately.
+        tallyLedgerName: r.body.tallyLedgerName ? String(r.body.tallyLedgerName).trim() : (!oldTally || norm(oldTally) === norm(current.accountName) ? accountName : oldTally),
+        description: String(r.body.description ?? current.description ?? ""),
+        isBankCash: r.body.isBankCash === undefined ? Boolean(current.isBankCash) : r.body.isBankCash === true || String(r.body.isBankCash).toLowerCase() === "true",
+        isActive: r.body.isActive === undefined ? current.isActive !== false : r.body.isActive !== false,
+      };
+      const [x] = await db.update(chartOfAccountsTable).set(updates)
+        .where(and(eq(chartOfAccountsTable.organizationId, r.acc.org), eq(chartOfAccountsTable.id, id))).returning();
+      if (renamed) await db.update(journalLinesTable).set({ accountName: x.accountName }).where(eq(journalLinesTable.accountId, id));
+      return s.json(x);
+    }
     const input = accountInput({ ...current, ...r.body }, existing, id);
     const openingBalance = signedOpening(r.body, r.body.currentBalance ?? current.openingBalance ?? current.currentBalance ?? 0);
     const updates: any = {

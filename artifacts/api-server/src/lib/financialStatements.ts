@@ -16,7 +16,7 @@
 // derived from its COA account (its Tally group when that is a Tally head,
 // else its type and name); an account of unknown type is "Unmapped". Groups
 // only decide the heading: the COA account stays the account of every line.
-import { STATEMENT_HEADS, statementHead } from "./accountGroups";
+import { GROUP_CLEARING_ROLE, STATEMENT_HEADS, statementHead } from "./accountGroups";
 
 export const UNMAPPED = "Unmapped";
 export const OPENING_DIFFERENCE = "Difference in Opening Balances";
@@ -180,7 +180,9 @@ export function buildFinancialStatements(input: FinancialStatementInput) {
       }
       if (dateTo && date > dateTo) continue;
       const resolved = headOf(account, entry);
-      const target = resolved.head !== ownHead ? bucket(account, resolved.head, resolved.groupName) : own;
+      // The group clearing ledger is always shown group by group.
+      const groupWise = resolved.head !== ownHead || (account?.systemRole === GROUP_CLEARING_ROLE && Boolean(resolved.groupName));
+      const target = groupWise ? bucket(account, resolved.head, resolved.groupName) : own;
       if (dateFrom && date < dateFrom) {
         opening = m(opening + lineDebit - lineCredit);
         target.opening = m(target.opening + lineDebit - lineCredit);
@@ -282,7 +284,8 @@ export function buildFinancialStatements(input: FinancialStatementInput) {
     head.rows.push({
       accountId: Number(item.account.id),
       accountCode: String(item.account.accountCode || ""),
-      accountName: String(item.account.accountName || ""),
+      // Clearing-ledger rows read as their group ("Salary & wages ANNUR").
+      accountName: item.account.systemRole === GROUP_CLEARING_ROLE && item.groupName ? item.groupName : String(item.account.accountName || ""),
       accountType: String(item.account.accountType || ""),
       groupName: item.groupName,
       opening: pnl ? 0 : item.opening,

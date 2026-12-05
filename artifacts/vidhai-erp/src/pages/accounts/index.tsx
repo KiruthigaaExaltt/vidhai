@@ -97,6 +97,7 @@ import { TallyExport } from "./TallyExport";
 import { PartyLedgerTab } from "./PartyLedgerTab";
 import { appQueryClient } from "@/lib/queryClient";
 import { ChargeAccountSelect, chargeAccountError } from "./ChargeAccountSelect";
+import { BankCashAccountSelect, ContactSelect } from "./BankCashFields";
 const base = import.meta.env.BASE_URL?.replace(/\/$/, "") ?? "",
   api = (p: string, o?: RequestInit) =>
     fetch(`${base}/api/accounts${p}`, {
@@ -458,14 +459,18 @@ export default function Accounts() {
     [settlementAmount, setSettlementAmount] = useState(""),
     [manualType, setManualType] = useState<"account" | "journal" | null>(null),
     [manual, setManual] = useState<any>({});
+  // Credit/Debit Name list every contact (any type) from the Bank & Cash options.
+  const [bankContacts, setBankContacts] = useState<any[]>([]);
   const bankCashContacts = useMemo(() => {
+    if (bankContacts.length)
+      return [...bankContacts].sort((a, b) => String(a.displayName || a.name).localeCompare(String(b.displayName || b.name)));
     const map = new Map<string | number, any>();
     (crmClients || []).forEach((c) => { if (c && c.id) map.set(c.id, c); });
     (crmVendors || []).forEach((v) => { if (v && v.id) map.set(v.id, { ...v, type: v.type || "vendor" }); });
     return Array.from(map.values()).sort((a, b) =>
       String(a.displayName || a.name).localeCompare(String(b.displayName || b.name))
     );
-  }, [crmClients, crmVendors]);
+  }, [bankContacts, crmClients, crmVendors]);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
   const [accountImport, setAccountImport] = useState<AccountImportKind | null>(null);
   const [accountImportRows, setAccountImportRows] = useState<any[]>([]);
@@ -559,7 +564,7 @@ export default function Accounts() {
   // discards the half-filled entry.
   const [bankFormOpen, setBankFormOpen] = useState(false);
   const [bankGroups, setBankGroups] = useState<{ id: number; name: string; statementHead: string }[]>([]);
-  const [classifyRow, setClassifyRow] = useState<{ row: any; groupId: string; counterAccountId: string } | null>(null);
+  const [classifyRow, setClassifyRow] = useState<{ row: any; groupId: string } | null>(null);
   const bankTransferSameAccount = bankForm.mode === "Transfer" && Boolean(bankForm.bankCashAccountId) && String(bankForm.bankCashAccountId) === String(bankForm.transferToAccountId);
   const [accountDocument, setAccountDocument] = useState<any | null>(null);
   const [historyModal, setHistoryModal] = useState<{
@@ -789,6 +794,7 @@ export default function Accounts() {
             description: manual.description || "",
             openingBalance: Math.abs(numberValue(manual.openingBalance ?? manual.currentBalance)),
             openingBalanceSide: manual.openingBalanceSide === "Cr" ? "Cr" : "Dr",
+            isBankCash: manual.isBankCash === true,
             isActive: manual.isActive !== false,
           }),
         });
@@ -895,6 +901,7 @@ export default function Accounts() {
       const options = v as any;
       if (options.accounts.length) setCoa(options.accounts);
       setCrmClients(options.clients);
+      setBankContacts(options.clients || []);
       setBankGroups(options.groups || []);
     }
     if (k === "clients") setCrmClients(v as any[]);
@@ -1473,7 +1480,6 @@ export default function Accounts() {
         method: "PATCH",
         body: JSON.stringify({
           groupId: classifyRow.groupId ? Number(classifyRow.groupId) : undefined,
-          ...(classifyRow.counterAccountId ? { counterAccountId: Number(classifyRow.counterAccountId) } : {}),
         }),
       });
       setClassifyRow(null);
@@ -1581,8 +1587,8 @@ export default function Accounts() {
       endpoint: "/bank-cash-transactions/import",
       exportEndpoint: "/bank-cash-transactions/export",
       exportQuery: "",
-      headers: ["Type *", "Account Name", "Counter Account", "Amount *", "Payment Date *", "Reference", "Notes", "Credit Name", "Debit Name", "Payment Method", "Period", "Bank Charges", "Bank Charges Account", "Transaction Fees", "Group *"],
-      keys: ["mode", "bankCashAccount", "counterAccount", "amount", "transactionDate", "reference", "remarks", "creditName", "debitName", "paymentMethod", "period", "bankCharges", "bankChargesAccount", "transactionFees", "groupName"],
+      headers: ["Type *", "Account Name *", "Transfer To", "Amount *", "Payment Date *", "Reference", "Notes", "Credit Name", "Debit Name", "Payment Method", "Period", "Bank Charges", "Bank Charges Account", "Transaction Fees", "Group *"],
+      keys: ["mode", "bankCashAccount", "transferToAccount", "amount", "transactionDate", "reference", "remarks", "creditName", "debitName", "paymentMethod", "period", "bankCharges", "bankChargesAccount", "transactionFees", "groupName"],
       dropdowns: { 0: ["Credit", "Debit", "Transfer"], 1: "accounts", 2: "accounts", 7: "clients", 8: "clients", 9: paymentMethods, 12: "accounts", 14: "groups" },
     },
     apBill: {
@@ -3025,242 +3031,38 @@ export default function Accounts() {
                   </div>
                   {bankForm.mode === "Transfer" ? (
                     <>
-                      <div className="space-y-1.5 text-sm md:col-span-4">
-                        <Label className="text-xs font-semibold text-slate-700">From Account *</Label>
-                        <Select
-                          value={bankForm.bankCashAccountId ? String(bankForm.bankCashAccountId) : ""}
-                          onValueChange={(val) => setBankForm({ ...bankForm, bankCashAccountId: val })}
-                        >
-                          <SelectTrigger aria-label="From Account" className="h-10 w-full bg-white font-medium shadow-sm">
-                            <SelectValue placeholder="From Account *" />
-                          </SelectTrigger>
-                          <SelectContent className="max-h-72">
-                            {coa.filter((a) => a.isActive !== false).map((a: any) => (
-                              <SelectItem key={a.id} value={String(a.id)}>
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold shrink-0 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
-                                    {a.accountCode}
-                                  </span>
-                                  <span className="truncate">{a.accountName}</span>
-                                </div>
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                      <div className="md:col-span-4">
+                        <BankCashAccountSelect label="From Account" coa={coa} value={bankForm.bankCashAccountId} onChange={(val) => setBankForm({ ...bankForm, bankCashAccountId: val })} />
                       </div>
-                      <div className="space-y-1.5 text-sm md:col-span-4">
-                        <Label className="text-xs font-semibold text-slate-700">To Account *{bankTransferSameAccount && <span className="ml-2 font-normal text-rose-600">must differ from From Account</span>}</Label>
-                        <Select
-                          value={bankForm.transferToAccountId ? String(bankForm.transferToAccountId) : ""}
-                          onValueChange={(val) => setBankForm({ ...bankForm, transferToAccountId: val })}
-                        >
-                          <SelectTrigger aria-label="To Account" className="h-10 w-full bg-white font-medium shadow-sm">
-                            <SelectValue placeholder="To Account *" />
-                          </SelectTrigger>
-                          <SelectContent className="max-h-72">
-                            {coa.filter((a) => a.isActive !== false).map((a: any) => (
-                              <SelectItem key={a.id} value={String(a.id)}>
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold shrink-0 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
-                                    {a.accountCode}
-                                  </span>
-                                  <span className="truncate">{a.accountName}</span>
-                                </div>
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                      <div className="md:col-span-4">
+                        <BankCashAccountSelect label="To Account" coa={coa} value={bankForm.transferToAccountId} exclude={[bankForm.bankCashAccountId]} onChange={(val) => setBankForm({ ...bankForm, transferToAccountId: val })} />
+                        {bankTransferSameAccount && <p className="text-[11px] text-rose-600">must differ from From Account</p>}
                       </div>
-                      <div className="space-y-1.5 text-sm md:col-span-4">
-                        <Label className="text-xs font-semibold text-slate-700">Credit Name (optional)</Label>
-                        <Select
-                          value={bankForm.creditContactId ? String(bankForm.creditContactId) : "__none__"}
-                          onValueChange={(val) => setBankForm({ ...bankForm, creditContactId: val === "__none__" ? "" : val })}
-                        >
-                          <SelectTrigger className="h-10 w-full bg-white font-medium shadow-sm">
-                            <SelectValue placeholder="Select CRM contact (optional)" />
-                          </SelectTrigger>
-                          <SelectContent className="max-h-72">
-                            <SelectItem value="__none__">
-                              <span className="text-muted-foreground group-data-[highlighted]:text-white/80 italic font-normal">None / Unassigned</span>
-                            </SelectItem>
-                            {bankCashContacts.map((client) => (
-                              <SelectItem key={client.id} value={String(client.id)}>
-                                <div className="flex items-center gap-2 w-full">
-                                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-[10px] font-bold text-primary group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
-                                    {(client.displayName || client.name || "C").charAt(0).toUpperCase()}
-                                  </span>
-                                  <span className="truncate">{client.displayName || client.name}</span>
-                                  <span className="ml-auto text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors shrink-0">
-                                    {client.dualRole ? "Customer & Vendor" : client.type === "vendor" ? "Vendor" : client.type === "client" ? "Customer" : client.type || "Customer"}
-                                  </span>
-                                </div>
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                      <div className="md:col-span-4">
+                        <ContactSelect label="Credit Name" contacts={bankCashContacts} value={bankForm.creditContactId} onChange={(val) => setBankForm({ ...bankForm, creditContactId: val })} />
                       </div>
-                      <div className="space-y-1.5 text-sm md:col-span-4">
-                        <Label className="text-xs font-semibold text-slate-700">Debit Name (optional)</Label>
-                        <Select
-                          value={bankForm.debitContactId ? String(bankForm.debitContactId) : "__none__"}
-                          onValueChange={(val) => setBankForm({ ...bankForm, debitContactId: val === "__none__" ? "" : val })}
-                        >
-                          <SelectTrigger className="h-10 w-full bg-white font-medium shadow-sm">
-                            <SelectValue placeholder="Select CRM contact (optional)" />
-                          </SelectTrigger>
-                          <SelectContent className="max-h-72">
-                            <SelectItem value="__none__">
-                              <span className="text-muted-foreground group-data-[highlighted]:text-white/80 italic font-normal">None / Unassigned</span>
-                            </SelectItem>
-                            {bankCashContacts.map((client) => (
-                              <SelectItem key={client.id} value={String(client.id)}>
-                                <div className="flex items-center gap-2 w-full">
-                                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-[10px] font-bold text-primary group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
-                                    {(client.displayName || client.name || "C").charAt(0).toUpperCase()}
-                                  </span>
-                                  <span className="truncate">{client.displayName || client.name}</span>
-                                  <span className="ml-auto text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors shrink-0">
-                                    {client.dualRole ? "Customer & Vendor" : client.type === "vendor" ? "Vendor" : client.type === "client" ? "Customer" : client.type || "Customer"}
-                                  </span>
-                                </div>
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </div>
-                    </>
-                  ) : bankForm.mode === "Credit" ? (
-                    <>
-                      <div className="space-y-1.5 text-sm md:col-span-4">
-                        <Label className="text-xs font-semibold text-slate-700">Account Name *</Label>
-                        <Select
-                          value={bankForm.bankCashAccountId ? String(bankForm.bankCashAccountId) : ""}
-                          onValueChange={(val) => setBankForm({ ...bankForm, bankCashAccountId: val })}
-                        >
-                          <SelectTrigger aria-label="Account Name" className="h-10 w-full bg-white font-medium shadow-sm">
-                            <SelectValue placeholder="Account Name *" />
-                          </SelectTrigger>
-                          <SelectContent className="max-h-72">
-                            {coa.filter((a) => a.isActive !== false).map((a: any) => (
-                              <SelectItem key={a.id} value={String(a.id)}>
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold shrink-0 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
-                                    {a.accountCode}
-                                  </span>
-                                  <span className="truncate">{a.accountName}</span>
-                                </div>
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </div>
-                      <div className="space-y-1.5 text-sm md:col-span-4">
-                        <Label className="text-xs font-semibold text-slate-700">Credit Name *</Label>
-                        <Select
-                          value={bankForm.creditContactId ? String(bankForm.creditContactId) : ""}
-                          onValueChange={(val) => setBankForm({ ...bankForm, creditContactId: val })}
-                        >
-                          <SelectTrigger className="h-10 w-full bg-white font-medium shadow-sm">
-                            <SelectValue placeholder="Select CRM contact *" />
-                          </SelectTrigger>
-                          <SelectContent className="max-h-72">
-                            {bankCashContacts.map((client) => (
-                              <SelectItem key={client.id} value={String(client.id)}>
-                                <div className="flex items-center gap-2 w-full">
-                                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-[10px] font-bold text-primary group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
-                                    {(client.displayName || client.name || "C").charAt(0).toUpperCase()}
-                                  </span>
-                                  <span className="truncate">{client.displayName || client.name}</span>
-                                  <span className="ml-auto text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors shrink-0">
-                                    {client.dualRole ? "Customer & Vendor" : client.type === "vendor" ? "Vendor" : client.type === "client" ? "Customer" : client.type || "Customer"}
-                                  </span>
-                                </div>
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                      <div className="md:col-span-4">
+                        <ContactSelect label="Debit Name" contacts={bankCashContacts} value={bankForm.debitContactId} onChange={(val) => setBankForm({ ...bankForm, debitContactId: val })} />
                       </div>
                     </>
                   ) : (
                     <>
-                      <div className="space-y-1.5 text-sm md:col-span-4">
-                        <Label className="text-xs font-semibold text-slate-700">Account Name *</Label>
-                        <Select
-                          value={bankForm.bankCashAccountId ? String(bankForm.bankCashAccountId) : ""}
-                          onValueChange={(val) => setBankForm({ ...bankForm, bankCashAccountId: val })}
-                        >
-                          <SelectTrigger aria-label="Account Name" className="h-10 w-full bg-white font-medium shadow-sm">
-                            <SelectValue placeholder="Account Name *" />
-                          </SelectTrigger>
-                          <SelectContent className="max-h-72">
-                            {coa.filter((a) => a.isActive !== false).map((a: any) => (
-                              <SelectItem key={a.id} value={String(a.id)}>
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold shrink-0 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
-                                    {a.accountCode}
-                                  </span>
-                                  <span className="truncate">{a.accountName}</span>
-                                </div>
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                      <div className="md:col-span-4">
+                        <BankCashAccountSelect
+                          label={bankForm.mode === "Credit" ? "Account Name (received into)" : "Account Name (paid from)"}
+                          coa={coa}
+                          value={bankForm.bankCashAccountId}
+                          onChange={(val) => setBankForm({ ...bankForm, bankCashAccountId: val })}
+                        />
                       </div>
-                      <div className="space-y-1.5 text-sm md:col-span-4">
-                        <Label className="text-xs font-semibold text-slate-700">Debit Name *</Label>
-                        <Select
-                          value={bankForm.debitContactId ? String(bankForm.debitContactId) : ""}
-                          onValueChange={(val) => setBankForm({ ...bankForm, debitContactId: val })}
-                        >
-                          <SelectTrigger className="h-10 w-full bg-white font-medium shadow-sm">
-                            <SelectValue placeholder="Select CRM contact *" />
-                          </SelectTrigger>
-                          <SelectContent className="max-h-72">
-                            {bankCashContacts.map((client) => (
-                              <SelectItem key={client.id} value={String(client.id)}>
-                                <div className="flex items-center gap-2 w-full">
-                                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-[10px] font-bold text-primary group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
-                                    {(client.displayName || client.name || "C").charAt(0).toUpperCase()}
-                                  </span>
-                                  <span className="truncate">{client.displayName || client.name}</span>
-                                  <span className="ml-auto text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors shrink-0">
-                                    {client.dualRole ? "Customer & Vendor" : client.type === "vendor" ? "Vendor" : client.type === "client" ? "Customer" : client.type || "Customer"}
-                                  </span>
-                                </div>
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                      <div className="md:col-span-4">
+                        {bankForm.mode === "Credit" ? (
+                          <ContactSelect label="Credit Name" contacts={bankCashContacts} value={bankForm.creditContactId} onChange={(val) => setBankForm({ ...bankForm, creditContactId: val })} />
+                        ) : (
+                          <ContactSelect label="Debit Name" contacts={bankCashContacts} value={bankForm.debitContactId} onChange={(val) => setBankForm({ ...bankForm, debitContactId: val })} />
+                        )}
                       </div>
                     </>
-                  )}
-                  {bankForm.mode !== "Transfer" && (
-                    <div className="space-y-1.5 text-sm md:col-span-6">
-                      <Label className="text-xs font-semibold text-slate-700">
-                        {bankForm.mode === "Credit" ? "Counter Account (money received from) *" : "Counter Account (money paid for) *"}
-                      </Label>
-                      <Select
-                        value={bankForm.counterAccountId ? String(bankForm.counterAccountId) : ""}
-                        onValueChange={(val) => setBankForm({ ...bankForm, counterAccountId: val })}
-                      >
-                        <SelectTrigger aria-label="Counter Account" className="h-10 w-full bg-white font-medium shadow-sm">
-                          <SelectValue placeholder="Counter Account *" />
-                        </SelectTrigger>
-                        <SelectContent className="max-h-72">
-                          {coa.filter((a) => a.isActive !== false && String(a.id) !== String(bankForm.bankCashAccountId)).map((a: any) => (
-                            <SelectItem key={a.id} value={String(a.id)}>
-                              <div className="flex items-center gap-2">
-                                <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold shrink-0 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
-                                  {a.accountCode}
-                                </span>
-                                <span className="truncate">{a.accountName}</span>
-                              </div>
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
                   )}
                   <div className={`space-y-1.5 text-sm ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-6"}`}>
                     <Label className="text-xs font-semibold text-slate-700">Group *</Label>
@@ -3320,7 +3122,7 @@ export default function Accounts() {
                   <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-8" : "md:col-span-9"}`}>Notes<Input className="h-10 w-full" value={bankForm.remarks} onChange={(e) => setBankForm({ ...bankForm, remarks: e.target.value })} /></label>
                   <Button
                     className={`h-10 self-end m-0 ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}
-                    disabled={Boolean(actionLoadingId) || submitting || !can("accounts.bank_cash.create") || !bankForm.bankCashAccountId || !bankForm.amount || !bankForm.transactionDate || (bankForm.mode === "Credit" && !bankForm.creditContactId) || (bankForm.mode === "Debit" && !bankForm.debitContactId) || (bankForm.mode === "Transfer" && !bankForm.transferToAccountId) || (bankForm.mode !== "Transfer" && !bankForm.counterAccountId) || !bankForm.groupId || bankTransferSameAccount || Boolean(chargeAccountError("Bank Charges Account", numberValue(bankForm.bankCharges), bankForm.bankChargesAccountId))}
+                    disabled={Boolean(actionLoadingId) || submitting || !can("accounts.bank_cash.create") || !bankForm.bankCashAccountId || !bankForm.amount || !bankForm.transactionDate || (bankForm.mode === "Transfer" && !bankForm.transferToAccountId) || !bankForm.groupId || bankTransferSameAccount || Boolean(chargeAccountError("Bank Charges Account", numberValue(bankForm.bankCharges), bankForm.bankChargesAccountId))}
                     onClick={() => void submitBankCash()}
                   >
                     {actionLoadingId === "bank-cash-form-submit" && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
@@ -3344,7 +3146,7 @@ export default function Accounts() {
                     ? <div>{row.creditContactName && <div>Credit: {row.creditContactName}</div>}{row.debitContactName && <div>Debit: {row.debitContactName}</div>}</div>
                     : row.clientName || "—")
                   : row.creditContactName || row.debitContactName || row.clientName || "—"], ["Account Name", "accountName"],
-                ["Counter Account", "counterAccountDisplay", (value: any, row: any) => row.mode === "Transfer" ? (row.counterAccountDisplay || "—") : (String(value || "").trim() || <span className="text-rose-600">Not set</span>)],
+                ["Transfer To", "counterAccountDisplay", (value: any, row: any) => row.mode === "Transfer" ? (String(value || "").trim() || "—") : "—"],
                 ["Group", "groupName", (value: any) => String(value || "").trim() || <span className="italic text-muted-foreground">Ungrouped</span>], ["Payment Method", "paymentMethod", (value: any) => String(value || "").trim() || "—"], ["Reference ID / Invoice Number", "reference", (value: any) => String(value || "").trim() || "—"], ["Type", "transactionTypeName"], ["Credit/Debit", "mode"], ["Amount", "amount", inr], ["Period", "period", (value: any) => String(value || "").trim() || "—"], ["Bank Charges", "bankCharges", inr], ["Transaction Fees (informational)", "transactionFees", inr], ["Status", "approvalStatus", statusBadge],
                 ["Actions", "id", (_: any, row: any) => {
                   const canClassify = can("accounts.bank_cash.update") && row.approvalStatus !== "Rejected";
@@ -3353,7 +3155,7 @@ export default function Accounts() {
                       size="sm"
                       variant="outline"
                       disabled={submitting || Boolean(actionLoadingId)}
-                      onClick={() => setClassifyRow({ row, groupId: row.groupId ? String(row.groupId) : "", counterAccountId: row.counterAccountId ? String(row.counterAccountId) : "" })}
+                      onClick={() => setClassifyRow({ row, groupId: row.groupId ? String(row.groupId) : "" })}
                     >
                       <Tags className="mr-1.5 h-3.5 w-3.5" />Classify
                     </Button>
@@ -3373,7 +3175,7 @@ export default function Accounts() {
                   const isApproving = actionLoadingId === `bank-cash-approve-${row.id}`;
                   const isRejecting = actionLoadingId === `bank-cash-reject-${row.id}`;
                   const isBusy = submitting || Boolean(actionLoadingId);
-                  const missingCounter = row.mode !== "Transfer" && !row.counterAccountId;
+                  const missingCounter = row.mode !== "Transfer" && !row.groupId && !row.counterAccountId;
                   return (
                     <div className="flex gap-2">
                       {classifyButton}
@@ -3381,7 +3183,7 @@ export default function Accounts() {
                         size="sm"
                         variant="outline"
                         disabled={isBusy || missingCounter}
-                        title={missingCounter ? "Set a Counter Account with Classify before approving" : undefined}
+                        title={missingCounter ? "Choose a group with Classify before approving" : undefined}
                         onClick={() => void bankCashDecision(row, "approve")}
                       >
                         {isApproving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
@@ -3857,6 +3659,7 @@ export default function Accounts() {
                         <div className="space-y-1.5">
                           <Label>Account Code *</Label>
                           <Input
+                            disabled={Boolean(manual.id && manual.hasTransactions)}
                             value={manual.accountCode || ""}
                             onChange={(e) =>
                               setManualField("accountCode", e.target.value)
@@ -3876,6 +3679,7 @@ export default function Accounts() {
                         <div className="space-y-1.5">
                           <Label>Account Type *</Label>
                           <Select
+                            disabled={Boolean(manual.id && manual.hasTransactions)}
                             value={manual.accountType || "Asset"}
                             onValueChange={(val) => setManualField("accountType", val)}
                           >
@@ -3904,12 +3708,13 @@ export default function Accounts() {
                               type="number"
                               step="0.01"
                               min="0"
+                              disabled={Boolean(manual.id && manual.hasTransactions)}
                               value={manual.openingBalance ?? manual.currentBalance ?? ""}
                               onChange={(e) =>
                                 setManualField("openingBalance", e.target.value.replace("-", ""))
                               }
                             />
-                            <Select value={manual.openingBalanceSide || "Dr"} onValueChange={(value) => setManualField("openingBalanceSide", value)}>
+                            <Select disabled={Boolean(manual.id && manual.hasTransactions)} value={manual.openingBalanceSide || "Dr"} onValueChange={(value) => setManualField("openingBalanceSide", value)}>
                               <SelectTrigger className="w-20" aria-label="Opening balance side"><SelectValue /></SelectTrigger>
                               <SelectContent>
                                 <SelectItem value="Dr">Dr</SelectItem>
@@ -3927,6 +3732,23 @@ export default function Accounts() {
                             }
                           />
                         </div>
+                        <label className="flex items-start gap-2 text-sm sm:col-span-2">
+                          <input
+                            type="checkbox"
+                            className="mt-0.5 h-4 w-4"
+                            checked={manual.isBankCash === true}
+                            onChange={(e) => setManualField("isBankCash", e.target.checked)}
+                          />
+                          <span>
+                            Bank / Cash account
+                            <span className="block text-xs text-muted-foreground">Listed first in Bank &amp; Cash "Account Name" (e.g. KVB, Canara, Cash Annur).</span>
+                          </span>
+                        </label>
+                        {manual.id && manual.hasTransactions && (
+                          <p className="sm:col-span-2 rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800">
+                            This account has transactions. Only the name, description and Bank / Cash flag can change. Transactions are linked by the account, not its name, so they will show the new name. Names that differ only in case, spaces or punctuation count as duplicates.
+                          </p>
+                        )}
                       </>
                     )}
                     {manualType === "journal" && (
@@ -4248,31 +4070,11 @@ export default function Accounts() {
                       </SelectContent>
                     </Select>
                   </div>
-                  {classifyRow.row.mode !== "Transfer" && (
-                    <div className="space-y-1.5">
-                      <Label className="text-xs font-semibold text-slate-700">Counter Account{classifyRow.row.approvalStatus === "Pending Approval" ? " *" : ""}</Label>
-                      <Select
-                        value={classifyRow.counterAccountId || undefined}
-                        disabled={classifyRow.row.approvalStatus !== "Pending Approval"}
-                        onValueChange={(val) => setClassifyRow({ ...classifyRow, counterAccountId: val })}
-                      >
-                        <SelectTrigger className="h-10 w-full bg-white"><SelectValue placeholder="Select counter account" /></SelectTrigger>
-                        <SelectContent className="max-h-72">
-                          {coa.filter((a) => a.isActive !== false && Number(a.id) !== Number(classifyRow.row.bankCashAccountId)).map((a: any) => (
-                            <SelectItem key={a.id} value={String(a.id)}>{a.accountCode} - {a.accountName}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      {classifyRow.row.approvalStatus !== "Pending Approval" && (
-                        <p className="text-xs text-muted-foreground">Already posted: only the group can change. The counter account is fixed once posted.</p>
-                      )}
-                    </div>
-                  )}
                 </div>
                 <DialogFooter>
                   <Button variant="outline" disabled={Boolean(actionLoadingId)} onClick={() => setClassifyRow(null)}>Cancel</Button>
                   <Button
-                    disabled={Boolean(actionLoadingId) || !classifyRow.groupId || (classifyRow.row.mode !== "Transfer" && classifyRow.row.approvalStatus === "Pending Approval" && !classifyRow.counterAccountId)}
+                    disabled={Boolean(actionLoadingId) || !classifyRow.groupId}
                     onClick={() => void saveClassification()}
                   >
                     {actionLoadingId === `bank-cash-classify-${classifyRow.row.id}` && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Save

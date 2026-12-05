@@ -27,6 +27,8 @@ export const chartOfAccountsTable = mongoTable("chart_of_accounts", {
   tallyLedgerName: text("tally_ledger_name").default(""),
   tallyGroupName: text("tally_group_name").default(""),
   isBankCash: boolean("is_bank_cash").notNull().default(false),
+  // Marks a ledger the system manages (e.g. "bank_cash_group_clearing").
+  systemRole: text("system_role").default(""),
   bankAccountNumber: text("bank_account_number").default(""),
   bankIfsc: text("bank_ifsc").default(""),
   bankName: text("bank_name").default(""),
@@ -229,8 +231,10 @@ export const bankCashTransactionsTable = mongoTable("bank_cash_transactions", {
   bankCashAccountId: integer("bank_cash_account_id").notNull().references(() => chartOfAccountsTable.id),
   transferToAccountId: integer("transfer_to_account_id"),
   counterAccountId: integer("counter_account_id"),
-  // Group Master entry (account_groups, groupKind "transaction"): a reporting
-  // label only; postings still go to the bank and counter COA accounts.
+  // Group Master entry (account_groups, groupKind "transaction"): a label
+  // only. The entry's balancing line posts to the system "Bank & Cash Group
+  // Clearing" ledger (older entries may carry an explicit counter account),
+  // and Financial Statements report it under the group's statement head.
   groupId: integer("group_id"),
   clientId: integer("client_id"),
   creditContactId: integer("credit_contact_id").references(() => contactsTable.id),

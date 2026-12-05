@@ -104,3 +104,28 @@ test("openings post no counter entry: the imbalance is the Difference in Opening
   assert.deepEqual(result.balanceSheet.openingDifference, { side: "Liability", amount: 300 });
   assert.equal(result.balanceSheet.difference, 0);
 });
+
+test("group clearing ledger: each group appears under its own statement head, named by the group", () => {
+  const bank = acc(1, "1010", "KVB", "Asset", { isBankCash: true });
+  const clearing = acc(9, "2990", "Bank & Cash Group Clearing", "Liability", { systemRole: "bank_cash_group_clearing" });
+  // One bank account pays rent (expense) and receives a loan (liability head).
+  bank.lines = [line(1, "2026-04-05", 0, 200), line(2, "2026-04-06", 300, 0)];
+  clearing.lines = [line(1, "2026-04-05", 200, 0), line(2, "2026-04-06", 0, 300)];
+  const result = buildFinancialStatements({
+    accounts: [bank, clearing],
+    entries: [
+      { id: 1, status: "Posted", sourceType: "Bank Cash Transaction", sourceId: 11 },
+      { id: 2, status: "Posted", sourceType: "Bank Cash Transaction", sourceId: 12 },
+    ],
+    bankCash: [{ id: 11, groupId: 7, bankCashAccountId: 1 }, { id: 12, groupId: 8, bankCashAccountId: 1 }],
+    groups: [{ id: 7, name: "Office rent ANNUR", statementHead: "Indirect Expenses" }, { id: 8, name: "Partner loan", statementHead: "Current Liabilities" }],
+    dateFrom: "2026-04-01", dateTo: "2026-04-30",
+  });
+  const rows = JSON.stringify(result);
+  assert.match(rows, /"accountName":"Office rent ANNUR"/);
+  assert.match(rows, /"accountName":"Partner loan"/);
+  assert.doesNotMatch(rows, /"head":"Current Liabilities"[^\]]*"accountName":"Bank & Cash Group Clearing"/);
+  assert.equal(result.profitLoss.heads.find((head) => head.head === "Indirect Expenses")?.amount, 200);
+  assert.equal(result.profitLoss.netProfit, -200);
+  assert.deepEqual(result.trialBalance.difference, { opening: 0, period: 0, closing: 0 });
+});

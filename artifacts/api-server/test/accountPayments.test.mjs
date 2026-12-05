@@ -25,7 +25,7 @@ test("explicit invalid client IDs cannot silently become an unassigned payment",
     assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccountId: 1, counterAccountId: 2, amount: "100", transactionDate: "2026-09-07", clientId }, accounts, clients), /Client|Credit Name/i);
 });
 
-test("Credit mode requires valid CRM Credit Name (accepts Customer or Vendor); Debit Name not required", () => {
+test("Credit mode: Credit Name is optional but must be a valid contact when given (Customer or Vendor)", () => {
   const rowClient = prepareBankCash({ mode: "Credit", bankCashAccountId: 1, counterAccountId: 2, creditName: "AK-MUSHROOMS", amount: "100", transactionDate: "2026-09-07" }, accounts, clients);
   assert.equal(rowClient.mode, "Credit");
   assert.equal(rowClient.creditContactId, 7);
@@ -38,11 +38,13 @@ test("Credit mode requires valid CRM Credit Name (accepts Customer or Vendor); D
   assert.equal(rowVendor.debitContactId, null);
   assert.equal(rowVendor.clientId, 8);
 
-  assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccountId: 1, counterAccountId: 2, amount: "100", transactionDate: "2026-09-07" }, accounts, clients), /Credit Name/);
+  const unnamedCredit = prepareBankCash({ mode: "Credit", bankCashAccountId: 1, counterAccountId: 2, amount: "100", transactionDate: "2026-09-07" }, accounts, clients);
+  assert.equal(unnamedCredit.creditContactId, null);
+  assert.equal(unnamedCredit.clientId, null);
   assert.throws(() => prepareBankCash({ mode: "Credit", bankCashAccountId: 1, counterAccountId: 2, creditName: "Invalid Contact", amount: "100", transactionDate: "2026-09-07" }, accounts, clients), /Credit Name/);
 });
 
-test("Debit mode requires valid CRM Debit Name (accepts Customer or Vendor); Credit Name not required", () => {
+test("Debit mode: Debit Name is optional but must be a valid contact when given (Customer or Vendor)", () => {
   const rowClient = prepareBankCash({ mode: "Debit", bankCashAccountId: 1, counterAccountId: 2, debitName: "AK-MUSHROOMS", amount: "100", transactionDate: "2026-09-07" }, accounts, clients);
   assert.equal(rowClient.mode, "Debit");
   assert.equal(rowClient.debitContactId, 7);
@@ -55,7 +57,7 @@ test("Debit mode requires valid CRM Debit Name (accepts Customer or Vendor); Cre
   assert.equal(rowVendor.creditContactId, null);
   assert.equal(rowVendor.clientId, 8);
 
-  assert.throws(() => prepareBankCash({ mode: "Debit", bankCashAccountId: 1, counterAccountId: 2, amount: "100", transactionDate: "2026-09-07" }, accounts, clients), /Debit Name/);
+  assert.equal(prepareBankCash({ mode: "Debit", bankCashAccountId: 1, counterAccountId: 2, amount: "100", transactionDate: "2026-09-07" }, accounts, clients).debitContactId, null);
   assert.throws(() => prepareBankCash({ mode: "Debit", bankCashAccountId: 1, counterAccountId: 2, debitName: "Nonexistent", amount: "100", transactionDate: "2026-09-07" }, accounts, clients), /Debit Name/);
 });
 
@@ -95,10 +97,10 @@ test("invalid accounts, clients, methods, modes and real calendar dates are reje
   assert.throws(() => prepareBankCash({ ...base, creditName: "AK-MUSHROOMS" }, accounts, [...clients, { ...clients[0], id: 8 }]), /unambiguous/);
 });
 
-test("Credit and Debit entries must name a counter account; it cannot be the bank account itself", () => {
+test("Counter account is optional (the group's linked account is used); when given it cannot be the bank account itself", () => {
   const { counterAccountId: _omit, ...withoutCounter } = base;
-  assert.throws(() => prepareBankCash(withoutCounter, accounts, clients), /Counter Account/);
-  assert.throws(() => prepareBankCash({ ...withoutCounter, mode: "Debit", debitName: "AK-MUSHROOMS" }, accounts, clients), /Counter Account/);
+  assert.equal(prepareBankCash(withoutCounter, accounts, clients).counterAccountId, null);
+  assert.equal(prepareBankCash({ ...withoutCounter, mode: "Debit", debitName: "AK-MUSHROOMS" }, accounts, clients).counterAccountId, null);
   assert.throws(() => prepareBankCash({ ...base, counterAccountId: 1 }, accounts, clients), /different/);
   // Legacy opening balances post against Capital and keep working without one.
   assert.equal(prepareBankCash({ ...withoutCounter, transactionTypeName: "Opening Balance" }, accounts, clients).counterAccountId, null);

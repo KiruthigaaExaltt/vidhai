@@ -20,6 +20,7 @@ const MIGRATION_SCRIPTS = [
   "link-party-contacts",
   "recalc-account-balances",
   "remap-accounts",
+  "rename-account",
   "move-uploads",
 ];
 

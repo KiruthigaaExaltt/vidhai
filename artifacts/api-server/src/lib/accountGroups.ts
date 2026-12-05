@@ -1,7 +1,8 @@
-// Group Master support. A group is a reporting label chosen on each Bank &
-// Cash entry (e.g. "Salary & wages ANNUR"); the money still posts to the bank
-// and counter Chart of Accounts accounts. Each group names the Tally-style
-// statement head it reports under, which Financial Statements use.
+// Group Master support. A group is a label chosen on each Bank & Cash entry
+// (e.g. "Salary & wages ANNUR"); one bank/cash account can carry entries of
+// many groups. The entry's only chosen account is its bank/cash account; the
+// balancing line goes to the system "Bank & Cash Group Clearing" ledger, and
+// Financial Statements report that line under the group's statement head.
 
 export type StatementHead = {
   name: string;
@@ -120,4 +121,16 @@ export function groupMovement(row: any) {
     outflow: mode === "debit" ? amount : 0,
     transfer: mode === "transfer" ? amount : 0,
   };
+}
+
+// The system ledger that takes the balancing line of grouped Bank & Cash entries.
+export const GROUP_CLEARING_ROLE = "bank_cash_group_clearing";
+export const GROUP_CLEARING_NAME = "Bank & Cash Group Clearing";
+
+// The account an entry's balancing line posts to: an explicit counter account
+// (older entries and imports) wins, else the clearing ledger for a grouped entry.
+export function entryCounterAccountId(entry: any, clearingAccountId: number | null): number | null {
+  if (String(entry?.mode || "").toLowerCase() === "transfer") return null;
+  if (entry?.counterAccountId) return Number(entry.counterAccountId);
+  return entry?.groupId && clearingAccountId ? Number(clearingAccountId) : null;
 }

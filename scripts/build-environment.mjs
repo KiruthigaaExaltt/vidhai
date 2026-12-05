@@ -51,6 +51,7 @@ const MIGRATION_SCRIPTS = {
   "contacts:link": "link-party-contacts",
   "balances:recalc": "recalc-account-balances",
   remap: "remap-accounts",
+  "account:rename": "rename-account",
   "uploads:move": "move-uploads",
 };
 const { apiOrigin: frontendApiOrigin } = await frontendBuildConfig();
