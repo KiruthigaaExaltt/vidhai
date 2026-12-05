@@ -564,6 +564,28 @@ export function createDatabase(session?: ClientSession): Database {
     },
   };
 }
+// A raw collection, for stores that are not tables (e.g. HTTP sessions).
+export function mongoCollection(name: string) {
+  return mongoose.connection.collection(name);
+}
+// Runs `fn` in one MongoDB transaction on native collections, for changes
+// that span many collections or need filters the table API cannot express
+// (nested fields, array elements). Pass `session` to every call made in `fn`.
+// `fn` may be retried on a transient error, so it must only use the session.
+export async function rawTransaction<T>(
+  fn: (collection: (name: string) => any, session: ClientSession) => Promise<T>,
+): Promise<T> {
+  const s = await mongoose.startSession();
+  try {
+    let result!: T;
+    await s.withTransaction(async () => {
+      result = await fn((name) => mongoose.connection.db!.collection(name), s);
+    });
+    return result;
+  } finally {
+    await s.endSession();
+  }
+}
 export async function connectMongo() {
   if (mongoose.connection.readyState === 1) return mongoose.connection;
   if (!process.env.MONGODB_URI) throw new Error("MONGODB_URI must be set");

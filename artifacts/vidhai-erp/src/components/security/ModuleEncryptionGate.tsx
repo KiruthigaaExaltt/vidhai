@@ -81,13 +81,42 @@ export default function ModuleEncryptionGate({
 
   useEffect(() => {
     if (!expiresAt || gateState !== "unlocked") return;
+    // The server pushes the expiry back on every module request, so when the
+    // expiry known here runs out, ask the server before locking the screen.
     const delay = Math.max(0, new Date(expiresAt).getTime() - Date.now());
-    const timer = window.setTimeout(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await fetch(
+          `${base}/api/module-encryption/status/${module}`,
+          { credentials: "include" },
+        );
+        const data = await response.json().catch(() => ({}));
+        if (cancelled) return;
+        const next = data?.unlocked && data.expiresAt ? String(data.expiresAt) : null;
+        if (response.ok && next && new Date(next).getTime() > Date.now()) {
+          setExpiresAt(next);
+          return;
+        }
+        if (!response.ok && response.status !== 401 && response.status !== 403 && response.status !== 404) {
+          // Network or server trouble: check again shortly rather than lock.
+          setExpiresAt(new Date(Date.now() + 30_000).toISOString());
+          return;
+        }
+      } catch {
+        if (cancelled) return;
+        setExpiresAt(new Date(Date.now() + 30_000).toISOString());
+        return;
+      }
+      setPassword("");
       setExpiresAt(null);
       setGateState("locked");
-    }, delay);
-    return () => window.clearTimeout(timer);
-  }, [expiresAt, gateState]);
+    }, delay + 1000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [expiresAt, gateState, module]);
 
   const unlock = async (event?: FormEvent) => {
     if (event) event.preventDefault();

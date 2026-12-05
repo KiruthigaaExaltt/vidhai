@@ -26,6 +26,96 @@ export const VENDOR_REFERENCES = [
   { collection: "purchase_returns", field: "vendorId", kind: "string" },
 ] as const;
 
+export type ContactReference = { collection: string; field: string; kind: "number" | "string" | "any" | "array"; where?: Record<string, unknown> };
+
+// Every place a client (customer) contact's id is stored.
+export const CLIENT_REFERENCES: readonly ContactReference[] = [
+  { collection: "accounts_receivable", field: "clientId", kind: "any" },
+  { collection: "party_ledger_entries", field: "clientId", kind: "any" },
+  { collection: "bulk_payments", field: "partyId", kind: "any", where: { partyType: "customer" } },
+  { collection: "journal_entries", field: "metadata.clientId", kind: "any" },
+  { collection: "journal_lines", field: "metadata.clientId", kind: "any" },
+  { collection: "quotations", field: "clientId", kind: "any" },
+  { collection: "proforma_invoices", field: "clientId", kind: "any" },
+  { collection: "delivery_challans", field: "clientId", kind: "any" },
+  { collection: "sales_invoices", field: "clientId", kind: "any" },
+  { collection: "sales_returns", field: "clientId", kind: "any" },
+  { collection: "sales_work_orders", field: "clientId", kind: "any" },
+];
+
+// Contact ids that name a party in either role: Bank & Cash lines and the
+// metadata of the journals they post.
+const BANK_CASH_REFERENCES = VENDOR_REFERENCES.filter((reference) => reference.collection === "bank_cash_transactions");
+const JOURNAL_CONTACT_REFERENCES: readonly ContactReference[] = [
+  { collection: "journal_entries", field: "metadata.creditContactId", kind: "any" },
+  { collection: "journal_entries", field: "metadata.debitContactId", kind: "any" },
+  { collection: "journal_lines", field: "metadata.creditContactId", kind: "any" },
+  { collection: "journal_lines", field: "metadata.debitContactId", kind: "any" },
+];
+
+// The references to move off a contact that is merged away, by the role it
+// held. A client brings its sales side, a vendor its purchase side; both bring
+// Bank & Cash and journal contact ids.
+export function mergeReferences(removedRole: "client" | "vendor"): ContactReference[] {
+  return removedRole === "vendor"
+    ? [...VENDOR_REFERENCES, ...JOURNAL_CONTACT_REFERENCES]
+    : [...CLIENT_REFERENCES, ...BANK_CASH_REFERENCES, ...JOURNAL_CONTACT_REFERENCES];
+}
+
+// Ledger rows saved before contacts had ids carry only the party name; they
+// are matched to a contact by name, so a merge gives them the kept id.
+export function nameOnlyReferences(removedRole: "client" | "vendor") {
+  return removedRole === "vendor"
+    ? [
+        { collection: "accounts_payable", idField: "vendorId", nameField: "vendorName", where: {} },
+        { collection: "party_ledger_entries", idField: "vendorId", nameField: "vendorName", where: { partyType: "vendor" } },
+      ]
+    : [
+        { collection: "accounts_receivable", idField: "clientId", nameField: "clientName", where: {} },
+        { collection: "party_ledger_entries", idField: "clientId", nameField: "clientName", where: { partyType: "customer" } },
+      ];
+}
+
+// Merging contact `remove` into contact `keep` from CRM: `keep` becomes
+// "Client & Vendor" and takes over everything `remove` held in its role.
+// Either side may be the client; they must hold opposite roles.
+export type ContactMergePlan = { errors: string[]; warnings: string[]; removedRole: "client" | "vendor"; fill: Record<string, string> };
+const looseName = (value: unknown) => String(value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+export function planContactMerge(keep: any, remove: any): ContactMergePlan {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const type = (contact: any) => String(contact?.type || "").toLowerCase();
+  const removedRole = type(remove) === "vendor" ? "vendor" : "client";
+  if (!keep) errors.push("The contact being edited was not found");
+  if (!remove) errors.push("The contact to merge was not found");
+  if (keep && remove) {
+    if (Number(keep.id) === Number(remove.id)) errors.push("A contact cannot be merged with itself");
+    if (!["client", "vendor"].includes(type(keep))) errors.push(`${keep.name} is not a client or vendor`);
+    if (!["client", "vendor"].includes(type(remove))) errors.push(`${remove.name} is not a client or vendor`);
+    else if (type(keep) === type(remove)) errors.push(`${keep.name} and ${remove.name} are both ${type(keep) === "client" ? "clients" : "vendors"}; merge a client with a vendor`);
+    if (remove.dualRole === true) errors.push(`${remove.name} is already "Client & Vendor"; edit that contact instead`);
+    if (!errors.length) {
+      if (looseName(keep.name) !== looseName(remove.name))
+        warnings.push(`The names differ ("${keep.name}" / "${remove.name}"). Merge only if they are the same party.`);
+      if (keep.gstin && remove.gstin && String(keep.gstin).toUpperCase() !== String(remove.gstin).toUpperCase())
+        warnings.push(`The GSTINs differ (${keep.gstin} / ${remove.gstin}); ${keep.gstin} is kept.`);
+    }
+  }
+  const fill: Record<string, string> = {};
+  if (keep && remove)
+    for (const field of DETAIL_FIELDS) if (!String(keep[field] || "").trim() && String(remove[field] || "").trim()) fill[field] = String(remove[field]);
+  return { errors, warnings, removedRole, fill };
+}
+
+// Why a contact of the other role may be the same party, strongest first.
+export function mergeSuggestion(contact: any, other: any): string {
+  const digits = (value: unknown) => String(value ?? "").replace(/\D/g, "");
+  if (contact.gstin && other.gstin && String(contact.gstin).toUpperCase() === String(other.gstin).toUpperCase()) return "Same GSTIN";
+  if (looseName(contact.name) && looseName(contact.name) === looseName(other.name)) return "Same name";
+  if (digits(contact.phone).length === 10 && digits(contact.phone) === digits(other.phone)) return "Same phone";
+  return "";
+}
+
 export type ContactLink = {
   keep: { id: number; name: string; contactCode: string };
   remove: { id: number; name: string; contactCode: string };
@@ -95,8 +185,8 @@ export function planContactLinks(contacts: any[], explicit: string[] = []): Cont
 
 // MongoDB filter/update for moving one reference from the vendor id to the
 // client id.
-export function referenceUpdate(reference: (typeof VENDOR_REFERENCES)[number], fromId: number, toId: number) {
-  const where = "where" in reference ? reference.where : {};
+export function referenceUpdate(reference: ContactReference | (typeof VENDOR_REFERENCES)[number], fromId: number, toId: number) {
+  const where = ("where" in reference && reference.where) || {};
   if (reference.kind === "array")
     return { filter: { ...where, [reference.field]: String(fromId) }, update: { $set: { [`${reference.field}.$[item]`]: String(toId) } }, arrayFilters: [{ item: String(fromId) }] };
   const values = reference.kind === "number" ? [fromId] : reference.kind === "string" ? [String(fromId)] : [fromId, String(fromId)];

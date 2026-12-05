@@ -9,6 +9,8 @@ export const moduleEncryptionSettingsTable = mongoTable(
     passwordHash: text("password_hash").notNull().default(""),
     passwordVersion: integer("password_version").notNull().default(1),
     passwordUpdatedAt: timestamp("password_updated_at", { withTimezone: true }),
+    // Minutes without module activity before an unlock lapses.
+    idleTimeoutMinutes: integer("idle_timeout_minutes").notNull().default(15),
     updatedBy: integer("updated_by"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()

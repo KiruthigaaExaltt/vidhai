@@ -41,6 +41,18 @@ const frontendEnv = path.join(frontendDir, envFileName);
 const backendEnv = path.join(backendDir, envFileName);
 const label = environment === "prod" ? "production" : environment;
 const pnpm = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
+// npm script name in the deployment package -> bundled file in dist/scripts.
+const MIGRATION_SCRIPTS = {
+  "party-ledger:grant": "grant-party-ledger",
+  "groups:seed": "seed-account-groups",
+  "bulk:migrate": "migrate-bulk-payments",
+  "bulk:rollback": "rollback-bulk-payments",
+  "openings:convert": "convert-openings",
+  "contacts:link": "link-party-contacts",
+  "balances:recalc": "recalc-account-balances",
+  remap: "remap-accounts",
+  "uploads:move": "move-uploads",
+};
 const { apiOrigin: frontendApiOrigin } = await frontendBuildConfig();
 
 function parseEnvFile(contents) {
@@ -287,6 +299,16 @@ async function packageBackend() {
     await readFile(path.join(backendDir, "package.json"), "utf8"),
   );
   const seedCommand = `node --env-file=${envFileName} --enable-source-maps ./dist/seed-data.mjs`;
+  // Migration scripts bundled by artifacts/api-server/build.mjs. Each one is a
+  // dry run unless given "-- --apply" (see the script's header for options).
+  const migrationCommands = Object.fromEntries(
+    Object.entries(MIGRATION_SCRIPTS).map(([command, file]) => [
+      command,
+      `node --env-file=${envFileName} ./dist/scripts/${file}.mjs`,
+    ]),
+  );
+  for (const file of Object.values(MIGRATION_SCRIPTS))
+    await requireFile(path.join(source, "scripts", `${file}.mjs`), `Migration script ${file}`);
   const runtimePackage = {
     name: "vidhai-api-server",
     version: sourcePackage.version,
@@ -299,6 +321,7 @@ async function packageBackend() {
       "data:clear": `${seedCommand} clear --confirm-production`,
       [`${environmentName}:data:seed`]: `${seedCommand} seed --confirm-production`,
       [`${environmentName}:data:clear`]: `${seedCommand} clear --confirm-production`,
+      ...migrationCommands,
     },
     engines: { node: ">=20.19.0" },
   };
@@ -306,7 +329,7 @@ async function packageBackend() {
     path.join(target.directory, "package.json"),
     `${JSON.stringify(runtimePackage, null, 2)}\n`,
   );
-  const readme = `# Vidhai ERP API\n\nEnvironment: ${label}\nBuild: ${target.number}\nGenerated: ${new Date().toISOString()}\n\nStart with \`npm start\` or \`pm2 start ecosystem.config.cjs\`. The runtime configuration is loaded from \`${envFileName}\`. Protect that file because it may contain secrets. Keep the \`uploads/\` directory persistent between deployments.\n\nFrom this extracted backend directory, seed the configured database with \`npm run data:seed\`. Remove only the seeded dataset with \`npm run data:clear\`. Both commands load \`${envFileName}\`.\n`;
+  const readme = `# Vidhai ERP API\n\nEnvironment: ${label}\nBuild: ${target.number}\nGenerated: ${new Date().toISOString()}\n\nStart with \`npm start\` or \`pm2 start ecosystem.config.cjs\`. The runtime configuration is loaded from \`${envFileName}\`. Protect that file because it may contain secrets. Keep the \`uploads/\` directory persistent between deployments.\n\nFrom this extracted backend directory, seed the configured database with \`npm run data:seed\`. Remove only the seeded dataset with \`npm run data:clear\`. Both commands load \`${envFileName}\`.\n\n## Data migration scripts\n\nBack up the database first (mongodump). Run from this directory; each is a dry run unless you add \`-- --apply\`: ${Object.keys(MIGRATION_SCRIPTS).map((name) => `\`npm run ${name}\``).join(", ")}.\n`;
   await writeFile(path.join(target.directory, "README.md"), readme);
   await zipDirectory(target.directory, target.zip);
   await verifyZip(target.zip, "backend", environmentName);

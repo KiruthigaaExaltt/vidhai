@@ -72,6 +72,8 @@ async function bootstrapAdmin() {
 await bootstrapAdmin();
 export {
   connectMongo,
+  mongoCollection,
+  rawTransaction,
   modelFor,
   syncTableIndexes,
   syncTableCustomIndexes,

@@ -51,7 +51,7 @@ export function verifyEntries(entries, kind, environment) {
     )
       fail(`unsafe archive path: ${name}`);
     if (
-      /(^|[_ .-])copy([_ .-]|$)/i.test(path.basename(name)) ||
+      /[_ .-]copy([_ .(-]|$)|^copy( |$)/i.test(path.basename(name)) ||
       /_copy/i.test(name)
     )
       fail(

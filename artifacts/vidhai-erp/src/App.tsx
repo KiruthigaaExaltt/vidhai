@@ -558,7 +558,7 @@ function App() {
           </NotificationProvider>
         </AuthProvider>
         <Toaster />
-        <SonnerToaster position="bottom-right" />
+        <SonnerToaster position="bottom-right" closeButton />
       </TooltipProvider>
     </QueryClientProvider>
   );

@@ -5,9 +5,13 @@ import {
   encryptedModuleIsEnabled,
   ENCRYPTED_MODULES,
   getModuleEncryptionSetting,
+  IDLE_TIMEOUT_MAX_MINUTES,
+  IDLE_TIMEOUT_MIN_MINUTES,
+  idleTimeoutMinutes,
   isEncryptedModuleKey,
   isRateLimited,
   lockCurrentGrant,
+  updateIdleTimeout,
   updateModulePassword,
   userCanViewEncryptedModule,
   validateModulePassword,
@@ -60,6 +64,8 @@ router.get("/settings/module-encryption", async (req, res) => {
       configured: Boolean(setting?.passwordHash),
       enabled,
       passwordUpdatedAt: setting?.passwordUpdatedAt ?? null,
+      idleTimeoutMinutes: idleTimeoutMinutes(setting),
+      idleTimeoutLimits: { min: IDLE_TIMEOUT_MIN_MINUTES, max: IDLE_TIMEOUT_MAX_MINUTES },
     });
   }
   return res.json({ modules });
@@ -110,6 +116,31 @@ router.put("/settings/module-encryption", async (req, res) => {
   }
   await updateModulePassword(req, user, moduleKey, password);
   return res.json({ success: true, module: moduleKey });
+});
+
+router.put("/settings/module-encryption/idle-timeout", async (req, res) => {
+  const user = await authenticated(req, res);
+  if (!user) return;
+  if (!(await hasSettingPermission(user, "settings.module_encryption.manage_settings"))) {
+    return res.status(403).json({ error: "Access denied", permission: "settings.module_encryption.manage_settings" });
+  }
+  if (!isEncryptedModuleKey(req.body?.module)) {
+    return res.status(400).json({ error: "Invalid encrypted module" });
+  }
+  const moduleKey = req.body.module;
+  if (!(await encryptedModuleIsEnabled(Number(user.organizationId ?? 1), moduleKey))) {
+    return res.status(404).json({ error: "Not found" });
+  }
+  const minutes = Number(req.body?.idleTimeoutMinutes);
+  if (!Number.isInteger(minutes) || minutes < IDLE_TIMEOUT_MIN_MINUTES || minutes > IDLE_TIMEOUT_MAX_MINUTES) {
+    return res.status(400).json({ error: `Idle lock must be a whole number of minutes from ${IDLE_TIMEOUT_MIN_MINUTES} to ${IDLE_TIMEOUT_MAX_MINUTES}` });
+  }
+  try {
+    const saved = await updateIdleTimeout(req, user, moduleKey, minutes);
+    return res.json({ success: true, module: moduleKey, idleTimeoutMinutes: saved });
+  } catch (error: any) {
+    return res.status(400).json({ error: error?.message || "Unable to save the idle lock" });
+  }
 });
 
 router.post("/module-encryption/verify", async (req, res) => {

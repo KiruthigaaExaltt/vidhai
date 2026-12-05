@@ -14,6 +14,9 @@ import {
   accountsReceivableTable,
 } from "@workspace/db";
 import { contactRole, hasContactRole } from "../lib/contactRoles";
+import { mergeSuggestion } from "../lib/contactLinks";
+import { ContactMergeError, mergeContacts, previewContactMerge } from "../lib/contactMerge";
+import { effectivePermissions, permissionSetHas } from "../lib/access";
 import { paginateQuery, paginatedResponse } from "../lib/pagination";
 
 const router = Router();
@@ -251,13 +254,16 @@ router.post("/import", async (req, res) => {
       continue;
     }
     const rawType = String(row.type || "client").trim().toLowerCase();
-    const normalizedType = rawType === "customer" ? "client" : rawType;
+    // "Client & Vendor" (or "Customer and Vendor", "Both") is a client contact
+    // that is also a vendor.
+    const bothType = /^(both|(client|customer)\s*(&|and|\/)\s*vendor)$/.test(rawType);
+    const normalizedType = bothType ? "client" : rawType === "customer" ? "client" : rawType;
     if (!validTypes.has(normalizedType)) {
-      errors.push(`Row ${i + 1}: Invalid type "${row.type}". Must be Client, Vendor, or Other.`);
+      errors.push(`Row ${i + 1}: Invalid type "${row.type}". Must be Client, Vendor, Client & Vendor, or Other.`);
       continue;
     }
 
-    const dualRole = dualRoleFor(normalizedType, row.dualRole ?? row.customerAndVendor);
+    const dualRole = bothType || dualRoleFor(normalizedType, row.dualRole ?? row.customerAndVendor);
     if ((normalizedType === "vendor" || dualRole) && vendorNameSet.has(name.toLowerCase())) {
       errors.push(`Row ${i + 1}: Vendor "${name}" already exists`);
       continue;
@@ -335,6 +341,37 @@ router.patch("/bulk/dual-role", async (req, res) => {
   return res.json({ updated: updated.length, skipped });
 });
 
+// Edit form, type "Client & Vendor": contacts of the other role that may be the
+// same party, to merge into this one. Likely matches first.
+router.get("/:id/merge-candidates", async (req, res) => {
+  await ensureContactsReady();
+  const id = Number(req.params.id);
+  const contacts = (await db.select().from(contactsTable)) as any[];
+  const contact = contacts.find((row) => Number(row.id) === id);
+  if (!contact) return res.status(404).json({ error: "Contact not found" });
+  const otherRole = normalizeType(contact.type) === "vendor" ? "client" : "vendor";
+  const rows = contacts
+    .filter((row) => Number(row.id) !== id && normalizeType(row.type) === otherRole && row.dualRole !== true)
+    .map((row) => ({ id: row.id, contactCode: row.contactCode, name: row.name, phone: row.phone, gstin: row.gstin, type: row.type, reason: mergeSuggestion(contact, row) }))
+    .sort((a, b) => Number(!a.reason) - Number(!b.reason) || String(a.name).localeCompare(String(b.name)));
+  return res.json({ otherRole, candidates: rows });
+});
+
+// What merging contact `with` into this one would move, and what blocks it.
+router.get("/:id/merge-preview", async (req, res) => {
+  await ensureContactsReady();
+  try {
+    const preview = await previewContactMerge(Number(req.params.id), Number(req.query.with));
+    return res.json({
+      errors: preview.errors, warnings: preview.warnings, summary: preview.summary,
+      fill: Object.keys(preview.fill),
+      remove: preview.remove ? { id: preview.remove.id, contactCode: preview.remove.contactCode, name: preview.remove.name, type: preview.remove.type } : null,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
 router.patch("/:id", async (req, res) => {
   await ensureContactsReady();
   const {
@@ -366,8 +403,17 @@ router.patch("/:id", async (req, res) => {
   if (!current) return res.status(404).json({ error: "Contact not found" });
   const nextType = normalizedType ?? normalizeType(current.type);
   const nextDual = req.body.dualRole === undefined ? dualRoleFor(nextType, (current as any).dualRole) : dualRoleFor(nextType, req.body.dualRole);
-  // A role cannot be taken away while receivables / payables still use it.
   const id = Number(req.params.id);
+  // Merging the other-role contact of the same party into this one. It is
+  // deleted, so this needs delete as well as update permission.
+  const mergeWithId = req.body.mergeWithId ? Number(req.body.mergeWithId) : null;
+  if (mergeWithId) {
+    if (!nextDual) return res.status(400).json({ error: 'Choose type "Client & Vendor" to merge contacts' });
+    const user = (req as any).authUser;
+    if (!user || !permissionSetHas(await effectivePermissions(user), "crm.contacts.delete"))
+      return res.status(403).json({ error: "Merging removes the other contact: it needs the CRM contacts delete permission", permission: "crm.contacts.delete" });
+  }
+  // A role cannot be taken away while receivables / payables still use it.
   for (const role of ["client", "vendor"] as const) {
     if (!hasContactRole(current, role) || hasContactRole({ type: nextType, dualRole: nextDual }, role)) continue;
     const rows = role === "client"
@@ -379,8 +425,13 @@ router.patch("/:id", async (req, res) => {
   if (nextDual || hasContactRole({ type: nextType }, "vendor")) {
     const vendors = await db.select().from(contactsTable).where(contactRole("vendor"));
     const nextName = String(name ?? current.name).trim().toLocaleLowerCase();
-    if ((vendors as any[]).some((row) => Number(row.id) !== id && String(row.name).trim().toLocaleLowerCase() === nextName))
-      return res.status(409).json({ error: "Vendor already exists" });
+    const sameName = (vendors as any[]).find((row) => Number(row.id) !== id && Number(row.id) !== mergeWithId && String(row.name).trim().toLocaleLowerCase() === nextName);
+    if (sameName)
+      return res.status(409).json({
+        error: nextDual && !hasContactRole(current, "vendor")
+          ? `Vendor ${sameName.contactCode || sameName.id} "${sameName.name}" already exists. If it is the same party, pick it under "Merge an existing vendor contact".`
+          : "Vendor already exists",
+      });
   }
 
   const updates: Record<string, any> = { dualRole: nextDual };
@@ -395,6 +446,17 @@ router.patch("/:id", async (req, res) => {
   if (email !== undefined) updates.email = email.trim();
   if (address !== undefined) updates.address = address.trim();
   if (notes !== undefined) updates.notes = notes.trim();
+
+  if (mergeWithId) {
+    try {
+      const result = await mergeContacts(id, mergeWithId, updates, { userId: (req as any).authUser?.id });
+      (res.locals as any).auditDescription =
+        `merged ${result.removed.type} ${result.removed.contactCode || result.removed.id} "${result.removed.name}" into ${current.contactCode || id} "${updates.name ?? current.name}" as Client & Vendor (${result.summary.join(", ") || "no documents"}; run ${result.runId})`;
+      return res.json({ ...result.contact, merge: { runId: result.runId, merged: result.removed.contactCode || result.removed.id, summary: result.summary } });
+    } catch (error: any) {
+      return res.status(error instanceof ContactMergeError ? error.status : 500).json({ error: error.message });
+    }
+  }
 
   const [contact] = await db
     .update(contactsTable)

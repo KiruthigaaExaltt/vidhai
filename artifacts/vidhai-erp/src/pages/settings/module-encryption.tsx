@@ -14,6 +14,8 @@ type ModuleMetadata = {
   configured: boolean;
   enabled: boolean;
   passwordUpdatedAt: string | null;
+  idleTimeoutMinutes?: number;
+  idleTimeoutLimits?: { min: number; max: number };
 };
 type Fields = Record<string, { password: string; confirmPassword: string }>;
 const base = import.meta.env.BASE_URL?.replace(/\/$/, "") ?? "";
@@ -28,6 +30,45 @@ export default function ModuleEncryptionSettings() {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [savingModule, setSavingModule] = useState<string | null>(null);
+  const [idleDrafts, setIdleDrafts] = useState<Record<string, string>>({});
+  const [savingIdle, setSavingIdle] = useState<string | null>(null);
+
+  const saveIdle = async (metadata: ModuleMetadata) => {
+    if (!canManage) return;
+    const limits = metadata.idleTimeoutLimits ?? { min: 5, max: 480 };
+    const raw = idleDrafts[metadata.module] ?? String(metadata.idleTimeoutMinutes ?? 15);
+    const minutes = Number(raw);
+    if (!Number.isInteger(minutes) || minutes < limits.min || minutes > limits.max) {
+      toast.error(`Enter whole minutes from ${limits.min} to ${limits.max}.`);
+      return;
+    }
+    setSavingIdle(metadata.module);
+    try {
+      const response = await fetch(`${base}/api/settings/module-encryption/idle-timeout`, {
+        method: "PUT",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ module: metadata.module, idleTimeoutMinutes: minutes }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "Unable to save the idle lock");
+      setModules((current) =>
+        current.map((item) =>
+          item.module === metadata.module ? { ...item, idleTimeoutMinutes: data.idleTimeoutMinutes ?? minutes } : item,
+        ),
+      );
+      setIdleDrafts((current) => {
+        const next = { ...current };
+        delete next[metadata.module];
+        return next;
+      });
+      toast.success(`${metadata.label} now locks after ${data.idleTimeoutMinutes ?? minutes} idle minutes.`);
+    } catch (cause: any) {
+      toast.error(cause.message || "Unable to save the idle lock");
+    } finally {
+      setSavingIdle(null);
+    }
+  };
 
   useEffect(() => {
     void (async () => {
@@ -221,6 +262,38 @@ export default function ModuleEncryptionSettings() {
                     <p className="text-sm text-destructive md:col-span-2">
                       {errors[metadata.module]}
                     </p>
+                  )}
+                  {metadata.configured && (
+                    <div className="space-y-2 border-t pt-4 md:col-span-2">
+                      <Label htmlFor={`idle-${metadata.module}`}>Lock after inactivity (minutes)</Label>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Input
+                          id={`idle-${metadata.module}`}
+                          type="number"
+                          inputMode="numeric"
+                          className="w-28"
+                          min={metadata.idleTimeoutLimits?.min ?? 5}
+                          max={metadata.idleTimeoutLimits?.max ?? 480}
+                          step={1}
+                          value={idleDrafts[metadata.module] ?? String(metadata.idleTimeoutMinutes ?? 15)}
+                          onChange={(event) =>
+                            setIdleDrafts((current) => ({ ...current, [metadata.module]: event.target.value }))
+                          }
+                        />
+                        <Button
+                          variant="outline"
+                          disabled={savingIdle === metadata.module}
+                          onClick={() => void saveIdle(metadata)}
+                        >
+                          {savingIdle === metadata.module ? "Saving..." : "Save"}
+                        </Button>
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        The module stays unlocked while it is in use and locks after this many minutes without
+                        activity ({metadata.idleTimeoutLimits?.min ?? 5}–{metadata.idleTimeoutLimits?.max ?? 480}).
+                        It always locks 8 hours after unlocking.
+                      </p>
+                    </div>
                   )}
                   <div className="md:col-span-2">
                     <Button

@@ -1,5 +1,5 @@
 import { responseError } from "@/lib/errorMessage";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   getListContactsQueryKey,
   useCreateContact,
@@ -77,6 +77,14 @@ const TYPE_LABELS: Record<ContactType, string> = {
   other: "Other",
 };
 
+// Shown as a fourth contact type; stored as a client or vendor contact with
+// dualRole set.
+const BOTH_LABEL = "Client & Vendor";
+type TypeChoice = ContactType | "both";
+
+type MergeCandidate = { id: number; contactCode: string; name: string; phone: string; gstin: string; reason: string };
+type MergePreview = { errors: string[]; warnings: string[]; summary: string[]; fill: string[]; remove: { id: number; contactCode: string; name: string; type: string } | null };
+
 const TYPE_COLORS: Record<ContactType, string> = {
   client: "bg-primary/10 text-primary border-primary/20",
   vendor: "bg-amber-50 text-amber-700 border-amber-200",
@@ -140,6 +148,43 @@ export default function CRMPage() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editContact, setEditContact] = useState<Contact | null>(null);
   const [form, setForm] = useState<Omit<Contact, "id">>({ ...EMPTY_FORM });
+  // Contact Type "Client & Vendor" is a client or vendor contact with dualRole.
+  const typeChoice: TypeChoice = form.type !== "other" && form.dualRole ? "both" : form.type;
+  const chooseType = (choice: TypeChoice) =>
+    choice === "both"
+      ? setForm({ ...form, type: form.type === "other" ? (editContact?.type === "vendor" ? "vendor" : "client") : form.type, dualRole: true })
+      : setForm({ ...form, type: choice, dualRole: false });
+  // Editing a client or vendor into "Client & Vendor": the contact holding the
+  // other role for the same party can be merged into it, joining the ledgers.
+  // undefined = not chosen yet (the top suggestion is preselected), null = none.
+  const [mergeWithId, setMergeWithId] = useState<number | null | undefined>(undefined);
+  const [mergeConfirmed, setMergeConfirmed] = useState(false);
+  const becomingBoth = Boolean(editContact && !editContact.dualRole && editContact.type !== "other" && typeChoice === "both");
+  const fetchJson = async (url: string, fallback: string) => {
+    const response = await fetch(url, { credentials: "include" });
+    if (!response.ok) throw await responseError(response, fallback);
+    return response.json();
+  };
+  const mergeCandidatesQuery = useQuery({
+    queryKey: ["contact-merge-candidates", editContact?.id],
+    enabled: becomingBoth,
+    queryFn: () => fetchJson(`/api/contacts/${editContact!.id}/merge-candidates`, "Could not load contacts to merge") as Promise<{ otherRole: "client" | "vendor"; candidates: MergeCandidate[] }>,
+  });
+  const mergeCandidates = mergeCandidatesQuery.data?.candidates ?? [];
+  const otherRoleLabel = mergeCandidatesQuery.data?.otherRole === "client" ? "client" : "vendor";
+  useEffect(() => {
+    if (!becomingBoth || mergeWithId !== undefined || !mergeCandidatesQuery.data) return;
+    const top = mergeCandidatesQuery.data.candidates[0];
+    setMergeWithId(top?.reason ? top.id : null);
+  }, [becomingBoth, mergeWithId, mergeCandidatesQuery.data]);
+  const merging = becomingBoth && mergeWithId != null;
+  const mergePreviewQuery = useQuery({
+    queryKey: ["contact-merge-preview", editContact?.id, mergeWithId],
+    enabled: merging,
+    queryFn: () => fetchJson(`/api/contacts/${editContact!.id}/merge-preview?with=${mergeWithId}`, "Could not preview the merge") as Promise<MergePreview>,
+  });
+  const mergePreview = merging ? mergePreviewQuery.data : undefined;
+  const mergeBlocked = merging && (!mergePreview || mergePreview.errors.length > 0 || !mergeConfirmed);
   const [deleteId, setDeleteId] = useState<number | null>(null);
   const [exporting, setExporting] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
@@ -216,9 +261,18 @@ export default function CRMPage() {
   });
   const updateContact = useUpdateContact({
     mutation: {
-      onSuccess: () => {
-        refreshContacts();
+      onSuccess: (data: any) => {
         setDialogOpen(false);
+        if (data?.merge) {
+          // Ledgers, payables, receivables and documents changed owner.
+          queryClient.invalidateQueries();
+          toast.success(`Merged ${data.merge.merged} into this contact – one Client & Vendor ledger`, {
+            description: data.merge.summary?.length ? `Moved ${data.merge.summary.join(", ")}.` : "No documents had to move.",
+            duration: 10000,
+          });
+          return;
+        }
+        refreshContacts();
         toast.success("Contact updated");
       },
       onError: (error) =>
@@ -254,6 +308,8 @@ export default function CRMPage() {
   const openNew = () => {
     if (!can("crm.contacts.create")) return;
     setEditContact(null);
+    setMergeWithId(undefined);
+    setMergeConfirmed(false);
     setForm({ ...EMPTY_FORM, type: tab === "all" || tab === "both" ? "client" : tab, dualRole: tab === "both" });
     setDialogOpen(true);
   };
@@ -261,6 +317,8 @@ export default function CRMPage() {
   const openEdit = (c: Contact) => {
     if (!can("crm.contacts.update")) return;
     setEditContact(c);
+    setMergeWithId(undefined);
+    setMergeConfirmed(false);
     setForm({
       type: c.type,
       dualRole: Boolean(c.dualRole),
@@ -285,7 +343,14 @@ export default function CRMPage() {
       return;
     }
     if (editContact) {
-      updateContact.mutate({ id: editContact.id, data: { ...form, dualRole: form.type !== "other" && Boolean(form.dualRole) } as any });
+      if (merging && mergeBlocked) {
+        toast.error(mergePreview?.errors.length ? mergePreview.errors[0] : "Tick the confirmation to merge the two contacts");
+        return;
+      }
+      updateContact.mutate({
+        id: editContact.id,
+        data: { ...form, dualRole: form.type !== "other" && Boolean(form.dualRole), ...(merging ? { mergeWithId } : {}) } as any,
+      });
     } else {
       createContact.mutate({ data: { ...form, dualRole: form.type !== "other" && Boolean(form.dualRole) } as any });
     }
@@ -319,7 +384,7 @@ export default function CRMPage() {
       const XLSX = await import("xlsx");
       const rows = exportList.map((c) => ({
         "Name *": c.name || "",
-        "Contact Type *": TYPE_LABELS[c.type] || c.type,
+        "Contact Type *": c.dualRole ? BOTH_LABEL : TYPE_LABELS[c.type] || c.type,
         "Customer and Vendor": c.dualRole ? "Yes" : "No",
         "Company / Organisation": c.company || "",
         Phone: c.phone || "",
@@ -384,7 +449,7 @@ export default function CRMPage() {
         "33AAAAA0000A1Z5",
         "33",
         "123 Main Street, Chennai",
-        "Contact Type must be Client, Vendor, or Other",
+        "Contact Type must be Client, Vendor, Client & Vendor, or Other",
         "No",
       ];
       const worksheet = XLSX.utils.aoa_to_sheet([headers, sampleRow]);
@@ -450,6 +515,7 @@ export default function CRMPage() {
           const dualKey = Object.keys(r).find((k) => /customer\s*(and|&)\s*vendor/i.test(k) || /^both/i.test(k));
 
           const rawType = String(r[typeKey || "Type"] || "").trim().toLowerCase();
+          const bothType = /^(both|(client|customer)\s*(&|and|\/)\s*vendor)$/.test(rawType);
           const normType = rawType === "vendor" ? "vendor" : rawType === "other" ? "other" : "client";
 
           return {
@@ -463,7 +529,7 @@ export default function CRMPage() {
             email: String(r[emailKey || "Email"] || "").trim(),
             address: String(r[addressKey || "Address"] || "").trim(),
             notes: String(r[notesKey || "Notes"] || "").trim(),
-            dualRole: normType !== "other" && /^(yes|y|true|1|both)$/i.test(String(r[dualKey || "Customer and Vendor"] ?? "").trim()),
+            dualRole: bothType || (normType !== "other" && /^(yes|y|true|1|both)$/i.test(String(r[dualKey || "Customer and Vendor"] ?? "").trim())),
           };
         })
         .filter((r) => r.name.length > 0);
@@ -717,15 +783,16 @@ export default function CRMPage() {
                           </div>
                         </td>
                         <td className="px-4 py-3">
-                          <Badge
-                            variant="outline"
-                            className={`rounded-sm text-[10px] uppercase tracking-wider font-semibold px-2 py-0.5 border ${TYPE_COLORS[c.type]}`}
-                          >
-                            {TYPE_LABELS[c.type]}
-                          </Badge>
-                          {c.dualRole && (
-                            <Badge variant="outline" className="ml-1 rounded-sm text-[10px] uppercase tracking-wider font-semibold px-2 py-0.5 border bg-violet-50 text-violet-700 border-violet-200">
-                              + {c.type === "vendor" ? "Client" : "Vendor"}
+                          {c.dualRole ? (
+                            <Badge variant="outline" className="rounded-sm text-[10px] uppercase tracking-wider font-semibold px-2 py-0.5 border bg-violet-50 text-violet-700 border-violet-200">
+                              {BOTH_LABEL}
+                            </Badge>
+                          ) : (
+                            <Badge
+                              variant="outline"
+                              className={`rounded-sm text-[10px] uppercase tracking-wider font-semibold px-2 py-0.5 border ${TYPE_COLORS[c.type]}`}
+                            >
+                              {TYPE_LABELS[c.type]}
                             </Badge>
                           )}
                         </td>
@@ -835,7 +902,7 @@ export default function CRMPage() {
 
       {/* Add / Edit Dialog */}
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="rounded-sm shadow-xl max-w-lg">
+        <DialogContent className="rounded-sm shadow-xl max-w-lg max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>
               {editContact ? `Edit — ${editContact.name}` : "Add Contact"}
@@ -872,28 +939,18 @@ export default function CRMPage() {
                 </Label>
                 <select
                   className="w-full h-10 rounded-sm border border-border bg-background px-3 text-sm"
-                  value={form.type}
-                  onChange={(e) =>
-                    setForm({ ...form, type: e.target.value as ContactType })
-                  }
+                  value={typeChoice}
+                  onChange={(e) => chooseType(e.target.value as TypeChoice)}
                 >
                   <option value="client">Client</option>
                   <option value="vendor">Vendor</option>
+                  <option value="both">{BOTH_LABEL}</option>
                   <option value="other">Other</option>
                 </select>
-                {form.type !== "other" && (
-                  <label className="flex items-start gap-2 pt-1 text-xs text-muted-foreground">
-                    <input
-                      type="checkbox"
-                      className="mt-0.5"
-                      checked={Boolean(form.dualRole)}
-                      onChange={(e) => setForm({ ...form, dualRole: e.target.checked })}
-                    />
-                    <span>
-                      <b className="text-foreground">Customer and vendor</b> – also a {form.type === "vendor" ? "client" : "vendor"}. One contact for both;
-                      the ledgers show together in Accounts › Party Ledger and can be set off.
-                    </span>
-                  </label>
+                {typeChoice === "both" && (
+                  <p className="pt-1 text-xs text-muted-foreground">
+                    One contact for buying and selling: its customer and vendor ledgers show as one in Accounts › Party Ledger and can be set off.
+                  </p>
                 )}
               </div>
               <div className="space-y-2">
@@ -1005,6 +1062,69 @@ export default function CRMPage() {
                   className="rounded-sm min-h-[64px]"
                 />
               </div>
+              {becomingBoth && (
+                <div className="col-span-2 space-y-2 rounded-sm border border-violet-200 bg-violet-50/50 p-3">
+                  <Label className="text-xs uppercase tracking-wider text-muted-foreground">
+                    Merge an existing {otherRoleLabel} contact
+                  </Label>
+                  <p className="text-xs text-muted-foreground">
+                    If this party was also entered separately as a {otherRoleLabel}, pick that contact: its documents, payments and
+                    ledger move to this contact and it is removed, leaving one ledger.
+                  </p>
+                  <select
+                    className="w-full h-10 rounded-sm border border-border bg-background px-3 text-sm"
+                    value={mergeWithId ?? ""}
+                    disabled={mergeCandidatesQuery.isLoading}
+                    onChange={(e) => {
+                      setMergeWithId(e.target.value ? Number(e.target.value) : null);
+                      setMergeConfirmed(false);
+                    }}
+                  >
+                    <option value="">No separate {otherRoleLabel} contact – just mark as {BOTH_LABEL}</option>
+                    {mergeCandidates.map((row) => (
+                      <option key={row.id} value={row.id}>
+                        {row.contactCode} · {row.name}
+                        {row.phone ? ` · ${row.phone}` : ""}
+                        {row.reason ? `  (suggested: ${row.reason.toLowerCase()})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                  {mergeCandidatesQuery.isError && (
+                    <p className="text-xs text-destructive">{(mergeCandidatesQuery.error as Error).message}</p>
+                  )}
+                  {merging && mergePreviewQuery.isLoading && (
+                    <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Loader2 className="h-3 w-3 animate-spin" /> Checking what will move…</p>
+                  )}
+                  {merging && mergePreviewQuery.isError && (
+                    <p className="text-xs text-destructive">{(mergePreviewQuery.error as Error).message}</p>
+                  )}
+                  {mergePreview && (
+                    <div className="space-y-1.5 text-xs">
+                      {mergePreview.errors.map((error) => (
+                        <p key={error} className="text-destructive">{error}</p>
+                      ))}
+                      {!mergePreview.errors.length && mergePreview.remove && (
+                        <>
+                          <p className="text-foreground">
+                            <b>{mergePreview.remove.contactCode} {mergePreview.remove.name}</b> will be merged into{" "}
+                            <b>{editContact?.contactCode} {form.name}</b> and removed.
+                            {mergePreview.summary.length ? ` Moves ${mergePreview.summary.join(", ")}.` : " It has no documents to move."}
+                            {mergePreview.fill.length ? ` Copies its ${mergePreview.fill.join(", ")}.` : ""}
+                          </p>
+                          <p className="text-muted-foreground">Amounts and journals are not changed, only which contact they belong to.</p>
+                          {mergePreview.warnings.map((warning) => (
+                            <p key={warning} className="text-amber-700">{warning}</p>
+                          ))}
+                          <label className="flex items-start gap-2 pt-1">
+                            <input type="checkbox" className="mt-0.5" checked={mergeConfirmed} onChange={(e) => setMergeConfirmed(e.target.checked)} />
+                            <span className="text-foreground">These are the same party – merge them into one {BOTH_LABEL} contact.</span>
+                          </label>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
             <DialogFooter className="pt-1">
               <Button
@@ -1018,12 +1138,12 @@ export default function CRMPage() {
               <Button
                 type="submit"
                 className="rounded-sm"
-                disabled={createContact.isPending || updateContact.isPending}
+                disabled={createContact.isPending || updateContact.isPending || (merging && mergeBlocked)}
               >
                 {createContact.isPending || updateContact.isPending
-                  ? "Saving..."
+                  ? merging ? "Merging..." : "Saving..."
                   : editContact
-                    ? "Update Contact"
+                    ? merging ? "Merge & Update" : "Update Contact"
                     : "Add Contact"}
               </Button>
             </DialogFooter>

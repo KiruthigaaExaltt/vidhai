@@ -8,6 +8,8 @@ import router from "./routes";
 import { logger } from "./lib/logger";
 import { configuredCorsOrigins, corsOriginHandler } from "./lib/cors";
 import { notificationEventMiddleware } from "./lib/notificationEvents";
+import { mongoCollection } from "@workspace/db";
+import { MongoSessionStore } from "./lib/sessionStore";
 
 const app: Express = express();
 const production = process.env.NODE_ENV === "production";
@@ -64,6 +66,9 @@ app.use(cookieParser());
 
 export const sessionMiddleware = session({
   secret: process.env.SESSION_SECRET ?? "vidhai-dev-secret-2024",
+  // Kept in MongoDB: an in-memory store lost every session (and the module
+  // unlocks tied to it) on each restart, and is not shared across instances.
+  store: new MongoSessionStore(() => mongoCollection("http_sessions") as any, sessionCookieMaxAgeMs),
   resave: false,
   saveUninitialized: false,
   rolling: true,

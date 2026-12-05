@@ -10,6 +10,19 @@ globalThis.require = createRequire(import.meta.url);
 
 const artifactDir = path.dirname(fileURLToPath(import.meta.url));
 
+// Keep in step with MIGRATION_SCRIPTS in scripts/build-environment.mjs.
+const MIGRATION_SCRIPTS = [
+  "grant-party-ledger",
+  "seed-account-groups",
+  "migrate-bulk-payments",
+  "rollback-bulk-payments",
+  "convert-openings",
+  "link-party-contacts",
+  "recalc-account-balances",
+  "remap-accounts",
+  "move-uploads",
+];
+
 async function buildAll() {
   const distDir = path.resolve(artifactDir, "dist");
   await rm(distDir, { recursive: true, force: true });
@@ -20,6 +33,14 @@ async function buildAll() {
       "seed-data": path.resolve(
         artifactDir,
         "../../scripts/src/mushroom-production-data.ts",
+      ),
+      // Data migration scripts, shipped so they run on the server against its
+      // own database (see the npm scripts in the deployment package.json).
+      ...Object.fromEntries(
+        MIGRATION_SCRIPTS.map((name) => [
+          `scripts/${name}`,
+          path.resolve(artifactDir, `../../scripts/src/${name}.ts`),
+        ]),
       ),
     },
     platform: "node",

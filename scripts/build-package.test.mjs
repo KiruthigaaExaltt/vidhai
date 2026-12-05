@@ -45,6 +45,16 @@ test("rejects hosting collision suffixes", () =>
       verifyEntries([...frontend, "assets/app_copy.js"], "frontend", "staging"),
     /_copy|copy-suffixed/i,
   ));
+test("rejects spaced hosting copy suffixes", () =>
+  assert.throws(
+    () =>
+      verifyEntries([...frontend, "assets/app - Copy.js"], "frontend", "staging"),
+    /copy-suffixed/i,
+  ));
+test("accepts Vite chunks named after the copy icon", () =>
+  assert.doesNotThrow(() =>
+    verifyEntries([...frontend, "assets/copy-iO8mhsQv.js"], "frontend", "staging"),
+  ));
 test("rejects case-insensitive duplicates", () =>
   assert.throws(
     () => verifyEntries([...frontend, "INDEX.HTML"], "frontend", "staging"),

@@ -30,7 +30,16 @@ export const ENCRYPTED_MODULES = {
 } as const;
 export type EncryptedModuleKey = keyof typeof ENCRYPTED_MODULES;
 
-const INACTIVITY_MS = 15 * 60 * 1000;
+export const IDLE_TIMEOUT_DEFAULT_MINUTES = 15;
+export const IDLE_TIMEOUT_MIN_MINUTES = 5;
+export const IDLE_TIMEOUT_MAX_MINUTES = 480;
+// The module's idle timeout (minutes), from its setting; legacy settings have none.
+export function idleTimeoutMinutes(setting: any) {
+  const value = Math.round(Number(setting?.idleTimeoutMinutes));
+  if (!Number.isFinite(value) || value <= 0) return IDLE_TIMEOUT_DEFAULT_MINUTES;
+  return Math.min(IDLE_TIMEOUT_MAX_MINUTES, Math.max(IDLE_TIMEOUT_MIN_MINUTES, value));
+}
+const inactivityMs = (setting: any) => idleTimeoutMinutes(setting) * 60 * 1000;
 const ABSOLUTE_MS = 8 * 60 * 60 * 1000;
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
@@ -218,6 +227,35 @@ export async function updateModulePassword(
   });
 }
 
+// Sets how long an unlock lasts without module activity. Existing unlocks
+// pick it up on their next request.
+export async function updateIdleTimeout(
+  req: Request,
+  user: Record<string, any>,
+  moduleKey: EncryptedModuleKey,
+  minutes: number,
+) {
+  const organizationId = Number(user.organizationId ?? 1);
+  const existing = await getModuleEncryptionSetting(organizationId, moduleKey);
+  if (!existing) throw new Error("Set the module password first");
+  const before = idleTimeoutMinutes(existing);
+  const after = idleTimeoutMinutes({ idleTimeoutMinutes: minutes });
+  await db
+    .update(moduleEncryptionSettingsTable)
+    .set({ idleTimeoutMinutes: after, updatedBy: Number(user.id), updatedAt: new Date() })
+    .where(eq(moduleEncryptionSettingsTable.id, existing.id));
+  const actor = String(user.displayName || user.username || "User");
+  await audit(
+    req,
+    user,
+    moduleKey,
+    "UPDATE",
+    `${actor} changed the ${ENCRYPTED_MODULES[moduleKey].label} module idle lock from ${before} to ${after} minutes`,
+    { oldValues: { idleTimeoutMinutes: before }, newValues: { idleTimeoutMinutes: after } },
+  );
+  return after;
+}
+
 async function attemptRow(
   organizationId: number,
   userId: number,
@@ -359,7 +397,7 @@ export async function verifyAndUnlock(
 
   const context = requestContext(req);
   const now = new Date();
-  const expiresAt = new Date(now.getTime() + INACTIVITY_MS);
+  const expiresAt = new Date(now.getTime() + inactivityMs(setting));
   const absoluteExpiresAt = new Date(now.getTime() + ABSOLUTE_MS);
   const [existing] = await db
     .select()
@@ -429,9 +467,9 @@ export async function activeGrant(
     )
     .limit(1);
   if (!grant || grant.revokedAt) return null;
-  const contextChanged =
-    grant.ipHash !== context.ipHash ||
-    grant.userAgentHash !== context.userAgentHash;
+  // Only a different browser ends the unlock: the IP address changes on its
+  // own (mobile data, Wi-Fi switches, VPNs, offices with two connections).
+  const contextChanged = grant.userAgentHash !== context.userAgentHash;
   if (contextChanged) {
     await db
       .update(moduleUnlockGrantsTable)
@@ -464,7 +502,7 @@ export async function activeGrant(
   if (touch) {
     const nextExpiry = new Date(
       Math.min(
-        now.getTime() + INACTIVITY_MS,
+        now.getTime() + inactivityMs(setting),
         new Date(grant.absoluteExpiresAt).getTime(),
       ),
     );
