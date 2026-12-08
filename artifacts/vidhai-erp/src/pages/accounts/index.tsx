@@ -147,6 +147,11 @@ const numberValue = (value: any) => {
   );
   return Number.isFinite(parsed) ? parsed : 0;
 };
+// Names every required field left blank, so the user knows what to fill in.
+const missingFieldsError = (fields: [label: string, value: unknown][]) => {
+  const missing = fields.filter(([, value]) => !String(value ?? "").trim()).map(([label]) => label);
+  return missing.length ? `Please fill in: ${missing.join(", ")}.` : "";
+};
 // Balances are stored debit positive (credit negative); shown as amount + Dr/Cr.
 const drCrLabel = (value: any) => (numberValue(value) < 0 ? "Cr" : numberValue(value) > 0 ? "Dr" : "");
 const inr = (v: any) =>
@@ -701,21 +706,35 @@ export default function Accounts() {
     const amount = numberValue(partyEntry.amount);
     const settledAmount = numberValue(partyEntry.settledAmount);
     const adjustedAmount = numberValue(partyEntry.adjustedAmount);
-    if (!partyEntry.partyId || !partyEntry.reference.trim() || !partyEntry.documentDate || !partyEntry.dueDate || !(amount > 0)) {
-      setError("Complete all required fields and enter an amount greater than zero.");
+    const missing = missingFieldsError([
+      [isAr ? "Customer" : "Vendor", partyEntry.partyId],
+      [isNote ? (isAr ? "Credit Note #" : "Debit Note #") : (isAr ? "Invoice #" : "Bill #"), partyEntry.reference],
+      ...(isNote ? [[isAr ? "Linked Invoice" : "Against Bill", partyEntry.linkedReference] as [string, unknown]] : []),
+      [isAr ? "Invoice Date" : "Bill Date", partyEntry.documentDate],
+      ["Due Date", partyEntry.dueDate],
+      ["Amount", partyEntry.amount],
+      ...(isNote ? [["Account Name", partyEntry.accountId] as [string, unknown]] : []),
+    ]);
+    if (missing) {
+      setError(missing);
+      return;
+    }
+    if (!(amount > 0)) {
+      setError("Amount must be greater than zero.");
+      return;
+    }
+    if (partyEntry.dueDate < partyEntry.documentDate) {
+      setError(`Due Date cannot be earlier than the ${isAr ? "Invoice" : "Bill"} Date.`);
       return;
     }
     if (settledAmount < 0 || adjustedAmount < 0 || settledAmount + adjustedAmount > amount + 0.009) {
       setError(`${isAr ? "Received" : "Paid"} and adjusted amounts must be non-negative and cannot exceed the amount.`);
       return;
     }
-    if (isNote && (!partyEntry.linkedReference || !partyEntry.accountId)) {
-      setError(`${isAr ? "Linked Invoice" : "Against Bill"} and Account Name are required.`);
-      return;
-    }
     if (!isNote && settledAmount > 0) {
-      if (!partyEntry.fromAccountId || !partyEntry.toAccountId) {
-        setError(`From Account and To Account are required when a ${isAr ? "Received" : "Paid"} Amount is specified.`);
+      const missingAccounts = missingFieldsError([["From Account", partyEntry.fromAccountId], ["To Account", partyEntry.toAccountId]]);
+      if (missingAccounts) {
+        setError(`${missingAccounts} They are required when a ${isAr ? "Received" : "Paid"} Amount is entered.`);
         return;
       }
     }
@@ -782,9 +801,8 @@ export default function Accounts() {
     setError("");
     try {
       if (manualType === "account") {
-        if (!manual.accountCode?.trim() || !manual.accountName?.trim()) {
-          throw Error("Account Code and Account Name are required.");
-        }
+        const missing = missingFieldsError([["Account Code", manual.accountCode], ["Account Name", manual.accountName]]);
+        if (missing) throw Error(missing);
         await api(manual.id ? `/coa/${manual.id}` : "/coa", {
           method: manual.id ? "PATCH" : "POST",
           body: JSON.stringify({
@@ -800,8 +818,17 @@ export default function Accounts() {
         });
       }
       if (manualType === "journal") {
-        if (manual.entryDate && manual.entryDate > today) {
-          throw Error("Entry Date cannot be a future date");
+        const missing = missingFieldsError([
+          ["Date", manual.entryDate],
+          ["Reference", manual.reference],
+          ["Description", manual.description],
+          ["Debit Account", manual.debitAccountId],
+          ["Credit Account", manual.creditAccountId],
+          ["Amount", manual.amount],
+        ]);
+        if (missing) throw Error(missing);
+        if (manual.entryDate > today) {
+          throw Error("Entry Date cannot be a future date.");
         }
         const debitAccount = coa.find(
           (account) => String(account.id) === String(manual.debitAccountId),
@@ -810,18 +837,14 @@ export default function Accounts() {
           (account) => String(account.id) === String(manual.creditAccountId),
         );
         const amount = numberValue(manual.amount);
-        if (
-          !debitAccount ||
-          !creditAccount ||
-          debitAccount.id === creditAccount.id ||
-          amount <= 0
-        ) {
-          throw Error(
-            "Choose two different accounts and enter a positive amount.",
-          );
+        if (!debitAccount || !creditAccount) {
+          throw Error("The selected Debit or Credit Account no longer exists. Choose it again.");
         }
-        if (!manual.reference?.trim() || !manual.description?.trim()) {
-          throw Error("Reference and Description are required.");
+        if (debitAccount.id === creditAccount.id) {
+          throw Error("Debit Account and Credit Account must be different.");
+        }
+        if (!(amount > 0)) {
+          throw Error("Amount must be greater than zero.");
         }
         await api("/journal-entries", {
           method: "POST",
@@ -1278,8 +1301,9 @@ export default function Accounts() {
   };
   const recordApPayment = async () => {
     if (!paymentAp) return;
-    if (!apPaymentForm.paymentDate || !apPaymentForm.fromAccountId || !apPaymentForm.toAccountId) {
-      setError("Payment Date, From Account and To Account are required");
+    const missingAp = missingFieldsError([["Payment Date", apPaymentForm.paymentDate], ["From Account", apPaymentForm.fromAccountId], ["To Account", apPaymentForm.toAccountId]]);
+    if (missingAp) {
+      setError(missingAp);
       return;
     }
     const apAccountError = chargeAccountError("TDS Account", numberValue(apPaymentForm.tdsAmount), apPaymentForm.tdsAccountId) || chargeAccountError("Bank Charges Account", numberValue(apPaymentForm.bankCharges), apPaymentForm.chargesAccountId);
@@ -1388,7 +1412,8 @@ export default function Accounts() {
   };
   const receivePayment = async () => {
     if (!paymentAr) return;
-    if (!arPayment.paymentDate || !arPayment.fromAccountId || !arPayment.settlementAccountId) { setError("Payment Date, From Account and To Account are required"); return; }
+    const missingAr = missingFieldsError([["Payment Date", arPayment.paymentDate], ["From Account", arPayment.fromAccountId], ["To Account", arPayment.settlementAccountId]]);
+    if (missingAr) { setError(missingAr); return; }
     const arAccountError = chargeAccountError("TDS Account", numberValue(arPayment.tdsAmount), arPayment.tdsAccountId) || chargeAccountError("Bank Charges Account", numberValue(arPayment.bankCharges), arPayment.chargesAccountId);
     if (arAccountError) { setError(arAccountError); return; }
     const amount = numberValue(paymentAmount);
@@ -1450,6 +1475,23 @@ export default function Accounts() {
       reader.readAsDataURL(file);
     });
   const submitBankCash = async () => {
+    const isTransfer = bankForm.mode === "Transfer";
+    const formError =
+      missingFieldsError([
+        [isTransfer ? "From Account" : "Account Name", bankForm.bankCashAccountId],
+        ...(isTransfer ? [["To Account", bankForm.transferToAccountId] as [string, unknown]] : []),
+        ["Group", bankForm.groupId],
+        ["Total Payment", bankForm.amount],
+        ["Payment Date", bankForm.transactionDate],
+      ]) ||
+      (!(numberValue(bankForm.amount) > 0) ? "Total Payment must be greater than zero." : "") ||
+      (bankForm.transactionDate > today ? "Payment Date cannot be a future date." : "") ||
+      (bankTransferSameAccount ? "To Account must differ from From Account." : "") ||
+      chargeAccountError("Bank Charges Account", numberValue(bankForm.bankCharges), bankForm.bankChargesAccountId);
+    if (formError) {
+      setError(formError);
+      return;
+    }
     setActionLoadingId("bank-cash-form-submit");
     setError("");
     try {
@@ -3122,7 +3164,7 @@ export default function Accounts() {
                   <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-8" : "md:col-span-9"}`}>Notes<Input className="h-10 w-full" value={bankForm.remarks} onChange={(e) => setBankForm({ ...bankForm, remarks: e.target.value })} /></label>
                   <Button
                     className={`h-10 self-end m-0 ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}
-                    disabled={Boolean(actionLoadingId) || submitting || !can("accounts.bank_cash.create") || !bankForm.bankCashAccountId || !bankForm.amount || !bankForm.transactionDate || (bankForm.mode === "Transfer" && !bankForm.transferToAccountId) || !bankForm.groupId || bankTransferSameAccount || Boolean(chargeAccountError("Bank Charges Account", numberValue(bankForm.bankCharges), bankForm.bankChargesAccountId))}
+                    disabled={Boolean(actionLoadingId) || submitting || !can("accounts.bank_cash.create")}
                     onClick={() => void submitBankCash()}
                   >
                     {actionLoadingId === "bank-cash-form-submit" && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
@@ -3859,18 +3901,7 @@ export default function Accounts() {
                   </Button>
                   <Button
                     onClick={() => void submitManual()}
-                    disabled={
-                      submitting ||
-                      (manualType === "account" &&
-                        (!manual.accountCode?.trim() || !manual.accountName?.trim())) ||
-                      (manualType === "journal" &&
-                        (!manual.entryDate ||
-                          !manual.reference?.trim() ||
-                          !manual.description?.trim() ||
-                          !manual.debitAccountId ||
-                          !manual.creditAccountId ||
-                          !manual.amount))
-                    }
+                    disabled={submitting}
                   >
                     {submitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
                     {submitting ? "Saving..." : "Save Entry"}

@@ -191,6 +191,12 @@ export function LedgerPaymentDialog({
     // plain amount held for the party.
     if (tds + charges > allocated + 0.009)
       return `TDS and bank charges cannot exceed the amount allocated to ${docLabel.toLowerCase()}s (${inr(allocated)}).`;
+    const missing = [
+      ["From Account", isCustomer ? form.controlAccountId : form.settlementAccountId],
+      ["To Account", isCustomer ? form.settlementAccountId : form.controlAccountId],
+      ["Payment Date", form.paymentDate],
+    ].filter(([, value]) => !value).map(([label]) => label);
+    if (missing.length) return `Please fill in: ${missing.join(", ")}.`;
     const early = allocatedRows.find((item) => item.documentDate && form.paymentDate < item.documentDate);
     if (early) return `Payment date cannot be earlier than ${early.documentNumber} (${early.documentDate}).`;
     return "";
