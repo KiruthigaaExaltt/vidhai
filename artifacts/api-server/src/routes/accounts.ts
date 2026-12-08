@@ -512,6 +512,21 @@ async function coa(org: number) {
     .from(journalEntriesTable)
     .where(eq(journalEntriesTable.organizationId, org));
 
+  const entriesById = new Map((entries as any[]).map((e: any) => [Number(e.id), e]));
+  // A deleted document keeps its journal plus a mirror reversal dated on the
+  // delete date (audit trail, Journal Entries list). In account history the
+  // pair is left out: otherwise a period ending before the delete date (and
+  // its export) still carries the deleted amount in its closing balance.
+  // Only complete pairs are hidden, so the history still sums to the balance.
+  const voidedEntryIds = new Set<number>();
+  for (const e of entries as any[]) {
+    const reversal = e.reversedByEntryId ? entriesById.get(Number(e.reversedByEntryId)) : undefined;
+    if (reversal && Number(reversal.reversalOfEntryId) === Number(e.id)) {
+      voidedEntryIds.add(Number(e.id));
+      voidedEntryIds.add(Number(reversal.id));
+    }
+  }
+
   for (const a of rows as any[]) {
     const accountLines = lines.filter((l: any) => String(l.accountId ?? "") === String(a.id));
     const netDebit = accountLines.reduce((s: number, l: any) => s + Number(l.debit || 0) - Number(l.credit || 0), 0);
@@ -522,8 +537,9 @@ async function coa(org: number) {
     a.currentBalance = String(b);
 
     const historyLines = accountLines
+      .filter((l: any) => !voidedEntryIds.has(Number(l.journalEntryId)))
       .map((l: any) => {
-        const entry = entries.find((e: any) => Number(e.id) === Number(l.journalEntryId));
+        const entry = entriesById.get(Number(l.journalEntryId));
         // Lines of a bulk receipt/payment carry the document they settle.
         const lineMeta = l.metadata && typeof l.metadata === "object" ? l.metadata : {};
         return {
