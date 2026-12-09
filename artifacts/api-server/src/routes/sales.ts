@@ -3,6 +3,7 @@ import { chosenAccount, paymentDetails } from "../lib/accountPayments";
 import { Router } from "express";
 import { db } from "@workspace/db";
 import { contactRole } from "../lib/contactRoles";
+import { nextInvoiceSequence } from "../lib/documentNumbers";
 import {
   salesOrdersTable,
   locationsTable,
@@ -2539,8 +2540,17 @@ router.post("/invoices", requireAuth, async (req, res) => {
         error:
           "Select only one mapping type: Quotations, Proforma Invoices, or Delivery Challans",
       });
+    // Same series as manual receivable invoices: skip a number Receivables
+    // already used, otherwise keep the usual count + 1.
+    const [existingInvoices, receivables] = await Promise.all([
+      db.select().from(salesInvoicesTable),
+      db.select().from(accountsReceivableTable),
+    ]);
     const invoiceNumber = invoiceCode(
-      (await db.select().from(salesInvoicesTable)).length + 1,
+      nextInvoiceSequence(
+        [...existingInvoices.map((row: any) => row.invoiceNumber), ...receivables.map((row: any) => row.invoiceNumber)],
+        existingInvoices.length + 1,
+      ),
     );
     const invoicePayload = invoiceData(req.body);
     const [doc] = await db

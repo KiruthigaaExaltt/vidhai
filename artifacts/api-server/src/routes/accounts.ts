@@ -32,6 +32,7 @@ import { normalizePermissionKey } from "../lib/permissionCatalog";
 import { firstExistingPath, resolveUploadPath } from "../lib/uploadStorage";
 import { entryCounterAccountId, GROUP_CLEARING_NAME, GROUP_CLEARING_ROLE, groupMovement, isTransactionGroup, prepareGroupInput, resolveTransactionGroup, STATEMENT_HEADS } from "../lib/accountGroups";
 import { accountNameClash, lockedFieldChange, validateAccountRename } from "../lib/accountNames";
+import { findNumberClash, invoiceNumberFor, nextInvoiceSequence, normalizeNumber } from "../lib/documentNumbers";
 import { buildBulkJournalLines, buildSetOff, bulkTexts, mirrorLines, nextSequence, payableStatuses, receivableStatus, resolveAllocations, type BulkKind } from "../lib/bulkPayments";
 import { buildFinancialStatements } from "../lib/financialStatements";
 import { buildDocumentReport, buildLineReport, parseTallyFilters, TALLY_REPORTS, tallyReportCsv, tallyReportXml, type TallyReport, type TallyReportKey } from "../lib/tallyReports";
@@ -94,6 +95,49 @@ async function nextReference(org: number, prefix: string) {
   ];
   const next = Math.max(0, ...refs.map((reference) => refNumber(reference, prefix))) + 1;
   return `${prefix}-${padRef(next)}`;
+}
+type PartyDocumentKind = "invoice" | "credit-note" | "bill" | "debit-note";
+// Every number a manual receivable (or payable) entry must not reuse: the
+// other receivables (payables) and the sales (purchase) invoices.
+async function documentNumbersInUse(org: number, side: "ar" | "ap", excludeEntryId?: number) {
+  if (side === "ar") {
+    const [receivables, invoices] = await Promise.all([
+      db.select().from(accountsReceivableTable).where(eq(accountsReceivableTable.organizationId, org)),
+      db.select().from(salesInvoicesTable),
+    ]);
+    return [
+      ...(receivables as any[]).filter((row) => Number(row.id) !== excludeEntryId).flatMap((row) => {
+        const label = `${row.entryType === "Credit Note" ? "credit note" : "receivable invoice"} of ${row.clientName || "a customer"}`;
+        return [{ number: row.invoiceNumber, label }, { number: row.creditNoteNumber, label }];
+      }),
+      ...(invoices as any[]).map((row) => ({ number: row.invoiceNumber, label: `sales invoice of ${row.clientName || "a customer"}` })),
+    ];
+  }
+  const [payables, invoices] = await Promise.all([
+    db.select().from(accountsPayableTable).where(eq(accountsPayableTable.organizationId, org)),
+    db.select().from(purchaseInvoicesTable).where(eq(purchaseInvoicesTable.organizationId, org)),
+  ]);
+  return [
+    ...(payables as any[]).filter((row) => Number(row.id) !== excludeEntryId).map((row) => ({ number: row.billNumber, label: `${row.entryType === "Debit Note" ? "debit note" : "bill"} of ${row.vendorName || "a vendor"}` })),
+    ...(invoices as any[]).map((row) => ({ number: row.invoiceNumber, label: `purchase invoice of ${row.vendorName || "a vendor"}` })),
+  ];
+}
+async function documentNumberClash(org: number, side: "ar" | "ap", number: unknown, excludeEntryId?: number) {
+  const clash = findNumberClash(number, await documentNumbersInUse(org, side, excludeEntryId));
+  return clash ? `${String(number).trim()} is already used by a ${clash.label}. Enter a different number.` : "";
+}
+// The number Add Invoice / Credit Note / Bill / Debit Note starts with.
+async function nextDocumentNumber(org: number, kind: PartyDocumentKind) {
+  if (kind === "invoice") {
+    // Customer invoices continue the Sales series (see lib/documentNumbers).
+    const [invoices, receivables] = await Promise.all([
+      db.select().from(salesInvoicesTable),
+      db.select().from(accountsReceivableTable).where(eq(accountsReceivableTable.organizationId, org)),
+    ]);
+    const used = [...(invoices as any[]).map((row) => row.invoiceNumber), ...(receivables as any[]).map((row) => row.invoiceNumber)];
+    return invoiceNumberFor(nextInvoiceSequence(used, invoices.length + 1));
+  }
+  return nextReference(org, kind === "credit-note" ? "CN" : kind === "debit-note" ? "DN" : "PAY");
 }
 // Per-request memo: one request (e.g. a ledger) asks for the contact list
 // several times through different helpers; read the collection once.
@@ -3118,6 +3162,22 @@ for (const c of [
       s.status(error?.status || 500).json({ error: error?.message || `Failed to load ${c.p.toUpperCase()} entries` });
     }
   });
+  // Suggested number for Add Invoice / Credit Note (ar) and Add Bill / Debit Note (ap).
+  router.get(`/${c.p}/next-number`, async (r: any, s): Promise<any> => {
+    if (!need(r, s, `${c.k}.create`)) return;
+    const allowed: PartyDocumentKind[] = c.p === "ar" ? ["invoice", "credit-note"] : ["bill", "debit-note"];
+    const kind = String(r.query.kind || allowed[0]) as PartyDocumentKind;
+    if (!allowed.includes(kind)) return s.status(400).json({ error: `kind must be ${allowed.join(" or ")}` });
+    s.json({ number: await nextDocumentNumber(r.acc.org, kind) });
+  });
+  // Live check while the user types a number.
+  router.get(`/${c.p}/number-check`, async (r: any, s): Promise<any> => {
+    if (!can(r, `${c.k}.create`) && !need(r, s, `${c.k}.edit`)) return;
+    const number = String(r.query.number || "").trim();
+    if (!number) return s.json({ available: false, message: "" });
+    const message = await documentNumberClash(r.acc.org, c.p, number, r.query.excludeId ? Number(r.query.excludeId) : undefined);
+    s.json({ available: !message, message });
+  });
   router.post(`/${c.p}`, async (r: any, s): Promise<any> => {
     if (!need(r, s, `${c.k}.create`)) return;
     const amount = m(r.body.amount);
@@ -3143,6 +3203,10 @@ for (const c of [
         r.body.billDate = invoice.invoiceDate;
         r.body.dueDate = invoice.dueDate || invoice.invoiceDate;
         r.body.amount = m(invoice.amount);
+      }
+      if (r.body.sourceType !== "Purchase Invoice") {
+        const clash = await documentNumberClash(r.acc.org, "ap", r.body.billNumber);
+        if (clash) return s.status(409).json({ error: clash });
       }
       if (existing.some((entry: any) => String(entry.billNumber).trim().toLowerCase() === String(r.body.billNumber).trim().toLowerCase())) return s.status(409).json({ error: "Bill or debit-note number already exists" });
       if (r.body.entryType === "Debit Note") {
@@ -3175,10 +3239,14 @@ for (const c of [
         r.body.amount = m(invoice.grandTotal);
         r.body.receivedAmount = m(invoice.amountPaid);
       }
-      if (!String(r.body.invoiceNumber || r.body.creditNoteNumber || "").trim()) r.body.invoiceNumber = await nextReference(r.acc.org, r.body.entryType === "Credit Note" ? "CN" : "REC");
+      if (!String(r.body.invoiceNumber || r.body.creditNoteNumber || "").trim()) r.body.invoiceNumber = await nextDocumentNumber(r.acc.org, r.body.entryType === "Credit Note" ? "credit-note" : "invoice");
       if (r.body.entryType === "Credit Note" && !String(r.body.creditNoteNumber || "").trim()) r.body.creditNoteNumber = r.body.invoiceNumber;
       const reference = String(r.body.entryType === "Credit Note" ? r.body.creditNoteNumber || r.body.invoiceNumber : r.body.invoiceNumber).trim().toLowerCase();
       if (!reference) return s.status(400).json({ error: "Invoice or credit-note reference is required" });
+      if (r.body.sourceType !== "Sales Invoice") {
+        const clash = await documentNumberClash(r.acc.org, "ar", r.body.entryType === "Credit Note" ? r.body.creditNoteNumber || r.body.invoiceNumber : r.body.invoiceNumber);
+        if (clash) return s.status(409).json({ error: clash });
+      }
       if (existing.some((entry: any) => String(entry.entryType === "Credit Note" ? entry.creditNoteNumber || entry.invoiceNumber : entry.invoiceNumber).trim().toLowerCase() === reference)) return s.status(409).json({ error: "Invoice or credit-note reference already exists" });
       if (r.body.entryType === "Credit Note") {
         if (!Number(r.body.coaAccountId)) return s.status(400).json({ error: "Account Name is required" });
@@ -3251,6 +3319,13 @@ for (const c of [
     if (isOpeningRow(o)) return s.status(400).json({ error: `Edit opening balances from the ${c.p === "ap" ? "Vendor" : "Customer"} Ledger` });
     if (c.p === "ar" && r.body.receivedAmount !== undefined && o.sourceType !== "Manual") return s.status(400).json({ error: "Use Sales Payment for linked sales invoices" });
     if (c.p === "ar" && r.body.receivedAmount !== undefined) r.body.receivedAmount = Math.min(m(o.amount), Math.max(0, m(r.body.receivedAmount)));
+    // A changed number must not be one already in use.
+    for (const field of c.p === "ar" ? ["invoiceNumber", "creditNoteNumber"] : ["billNumber"]) {
+      if (r.body[field] === undefined || normalizeNumber(r.body[field]) === normalizeNumber((o as any)[field])) continue;
+      if (!String(r.body[field]).trim()) return s.status(400).json({ error: "The number cannot be empty" });
+      const clash = await documentNumberClash(r.acc.org, c.p, r.body[field], Number(o.id));
+      if (clash) return s.status(409).json({ error: clash });
+    }
     const b = { ...o, ...r.body }, covered = m(b[c.paid]) + m(b.adjustedAmount);
     const [x] = await db.update(c.t).set({ ...r.body, status: covered >= m(b.amount) ? c.done : covered > 0 ? "Partial" : "Pending" }).where(eq(c.t.id, o.id)).returning();
     if (c.p === "ap" && x.entryType !== "Debit Note") {

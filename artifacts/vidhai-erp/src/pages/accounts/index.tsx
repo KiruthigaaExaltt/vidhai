@@ -482,6 +482,22 @@ export default function Accounts() {
   const [accountImportFile, setAccountImportFile] = useState("");
   const [accountImportOptions, setAccountImportOptions] = useState<any | null>(null);
   const [partyEntry, setPartyEntry] = useState<any | null>(null);
+  // Result of the live "is this number free?" check for the entry being added.
+  const [partyNumberCheck, setPartyNumberCheck] = useState<{ number: string; message: string }>({ number: "", message: "" });
+  const partyEntryNumber = String(partyEntry?.reference || "").trim();
+  const partyEntrySide = partyEntry ? (String(partyEntry.kind).startsWith("ar") ? "ar" : "ap") : "";
+  const partyEntryEditingId = partyEntry?.id;
+  useEffect(() => {
+    if (!partyEntrySide || !partyEntryNumber) { setPartyNumberCheck({ number: "", message: "" }); return; }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      const exclude = partyEntryEditingId ? `&excludeId=${partyEntryEditingId}` : "";
+      api(`/${partyEntrySide}/number-check?number=${encodeURIComponent(partyEntryNumber)}${exclude}`)
+        .then((result: any) => { if (!cancelled) setPartyNumberCheck({ number: partyEntryNumber, message: result?.available ? "" : String(result?.message || "") }); })
+        .catch(() => { /* the server checks again on save */ });
+    }, 350);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [partyEntrySide, partyEntryNumber, partyEntryEditingId]);
   const [partyEntryCandidates, setPartyEntryCandidates] = useState<any[]>([]);
   const [apSubTab, setApSubTab] = useState("bills");
   const [arSubTab, setArSubTab] = useState("invoices");
@@ -698,6 +714,15 @@ export default function Accounts() {
     };
     setPartyEntry(baseEntry);
     setPartyEntryCandidates([]);
+    setPartyNumberCheck({ number: "", message: "" });
+    if (!existing) {
+      // Start with the next number; the user can still type their own.
+      const documentKind = { arInvoice: "invoice", arCreditNote: "credit-note", apBill: "bill", apDebitNote: "debit-note" }[kind];
+      void api(`/${isAr ? "ar" : "ap"}/next-number?kind=${documentKind}`)
+        .then((result: any) => setPartyEntry((current: any) =>
+          current && current.kind === kind && !String(current.reference || "").trim() ? { ...current, reference: String(result?.number || "") } : current))
+        .catch(() => { /* leave the field empty; the user can type the number */ });
+    }
   };
   const submitPartyEntry = async () => {
     if (!partyEntry) return;
@@ -717,6 +742,10 @@ export default function Accounts() {
     ]);
     if (missing) {
       setError(missing);
+      return;
+    }
+    if (partyNumberCheck.message && partyNumberCheck.number === String(partyEntry.reference).trim()) {
+      setError(partyNumberCheck.message);
       return;
     }
     if (!(amount > 0)) {
@@ -3933,7 +3962,15 @@ export default function Accounts() {
                     </div>
                     <div className="space-y-2">
                       <Label>{isNote ? (isAr ? "Credit Note #" : "Debit Note #") : (isAr ? "Invoice #" : "Bill #")} *</Label>
-                      <Input value={partyEntry.reference} onChange={(event) => setPartyEntryField("reference", event.target.value)} />
+                      <Input
+                        value={partyEntry.reference}
+                        aria-invalid={Boolean(partyNumberCheck.message && partyNumberCheck.number === String(partyEntry.reference).trim())}
+                        className={partyNumberCheck.message && partyNumberCheck.number === String(partyEntry.reference).trim() ? "border-destructive focus-visible:ring-destructive" : undefined}
+                        onChange={(event) => setPartyEntryField("reference", event.target.value)}
+                      />
+                      {partyNumberCheck.message && partyNumberCheck.number === String(partyEntry.reference).trim()
+                        ? <p className="text-xs text-destructive">{partyNumberCheck.message}</p>
+                        : <p className="text-xs text-muted-foreground">Filled in with the next number; you can change it.</p>}
                     </div>
                     {isNote && <div className="space-y-2">
                       <Label>{isAr ? "Linked Invoice" : "Against Bill"} *</Label>

@@ -100,3 +100,14 @@ playwright-report/
 
 # Local Claude Code settings
 .claude/settings.local.json
+
+# Database dumps (mongodump output) and the one-off DB consolidation workspace
+/db-consolidation/
+/vidhaii-dump/
+*-dump/
+*.bson
+
+# Reports/plans written to the cwd by migration scripts (scripts/src/*) on each run
+/scripts/openings-plan-*.json
+/scripts/contact-links-plan-*.json
+/scripts/bulk-payment-migration-*.json
