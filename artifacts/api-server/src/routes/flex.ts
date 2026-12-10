@@ -194,14 +194,21 @@ async function publishAccountsPayablePaymentNotification(
   req: any,
   payment: any,
 ) {
+  // The bill the payment settled: by payableId (bill numbers repeat across
+  // vendors), by number only for legacy payments without one.
   const [bill] = await db
     .select()
     .from(accountsPayableTable)
     .where(
-      and(
-        eq(accountsPayableTable.organizationId, orgId(req)),
-        eq(accountsPayableTable.billNumber, payment.invoiceReference),
-      ),
+      Number(payment.payableId)
+        ? and(
+          eq(accountsPayableTable.organizationId, orgId(req)),
+          eq(accountsPayableTable.id, Number(payment.payableId)),
+        )
+        : and(
+          eq(accountsPayableTable.organizationId, orgId(req)),
+          eq(accountsPayableTable.billNumber, payment.invoiceReference),
+        ),
     )
     .limit(1);
   if (!bill) return;

@@ -1,5 +1,6 @@
 import { receiptAccounts } from "../lib/receivableAccounts";
 import { disbursementAccounts } from "../lib/payableAccounts";
+import { AP_DOCUMENT_SOURCES, AP_ID_SOURCES, AR_DOCUMENT_SOURCES, AR_ID_SOURCES, customerPaymentJournalTargetsReceivable, referenceNamesDocument, rowForSource, sharedBillNumbers, vendorPaymentForJournal, vendorPaymentJournalTargetsBill, vendorPaymentTargetsBill } from "../lib/ledgerMatching";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -384,22 +385,29 @@ async function attachGroupNames(org: number, accounts: any[]) {
 function decorateHistoryLines(accounts: any[], receivables: any[], payables: any[], salesPayments: any[] = [], vendorPayments: any[] = [], clients: any[] = []) {
   const arById = new Map(receivables.map((row: any) => [Number(row.id), row]));
   const apById = new Map(payables.map((row: any) => [Number(row.id), row]));
+  const sharedBills = sharedBillNumbers(payables);
   const findAr = (line: any) =>
     (line.metadata?.arId ? arById.get(Number(line.metadata.arId)) : undefined) ||
     receivables.find((row: any) => Boolean(line.reference) && (
       norm(row.invoiceNumber) === norm(line.reference) ||
       norm(row.creditNoteNumber) === norm(line.reference) ||
-      (typeof line.reference === "string" && norm(line.reference).includes(norm(row.invoiceNumber)))
+      referenceNamesDocument(line.reference, row.invoiceNumber)
     )) ||
-    (line.sourceType === "Sales Invoice" ? receivables.find((row: any) => row.sourceType === "Sales Invoice" && Number(row.sourceId) === Number(line.sourceId)) : arById.get(Number(line.sourceId)));
+    // sourceId is an AR id only for some source types (see ledgerMatching).
+    rowForSource(line, receivables, AR_ID_SOURCES, AR_DOCUMENT_SOURCES);
   const findAp = (line: any) =>
     (line.metadata?.apId ? apById.get(Number(line.metadata.apId)) : undefined) ||
     payables.find((row: any) => Boolean(line.reference) && (
       norm(row.billNumber) === norm(line.reference) ||
       norm(row.debitNoteNumber) === norm(line.reference) ||
-      (typeof line.reference === "string" && norm(line.reference).includes(norm(row.billNumber)))
+      referenceNamesDocument(line.reference, row.billNumber)
     )) ||
-    (line.sourceType === "Purchase Invoice" ? payables.find((row: any) => row.sourceType === "Purchase Invoice" && Number(row.sourceId) === Number(line.sourceId)) : apById.get(Number(line.sourceId)));
+    rowForSource(line, payables, AP_ID_SOURCES, AP_DOCUMENT_SOURCES);
+  // A line that names its party (bulk payments, advances, set-offs) keeps it.
+  const namedParty = (metadata: any, kind: "vendor" | "client") => {
+    const contact = clients.find((row: any) => Number(row.id) === Number(kind === "vendor" ? metadata.vendorId : metadata.clientId));
+    return contact ? (kind === "vendor" ? { vendorId: contact.id, vendorName: contact.name } : { clientId: contact.id, clientName: contact.name }) : undefined;
+  };
   for (const account of accounts as any[]) {
     for (const line of account.lines || []) {
       const source = historySource(line.sourceType);
@@ -423,10 +431,12 @@ function decorateHistoryLines(accounts: any[], receivables: any[], payables: any
           if (payment) { line.paymentMethod = payment.paymentMethod || ""; line.notes = payment.notes || ""; line.referenceId = payment.reference || party?.invoiceNumber || ""; }
         }
       } else if (source === "Payables" || source === "Debit Note") {
-        const payment = vendorPayments.find((row: any) => Number(row.journalEntryId) === Number(line.journalEntryId));
-        party = payment ? payables.find((row: any) => norm(row.billNumber) === norm(payment.invoiceReference)) : findAp(line);
+        const payment = vendorPayments.find((row: any) => Number(row.journalEntryId) === Number(line.journalEntryId)) || vendorPaymentForJournal(line, vendorPayments);
+        party = payment
+          ? payables.find((row: any) => vendorPaymentTargetsBill(payment, row, sharedBills)) || { vendorName: payment.vendorName }
+          : (metadata.apId && findAp(line)) || namedParty(metadata, "vendor") || findAp(line);
         if (payment) { line.paymentMethod = payment.paymentMode || ""; line.notes = payment.notes || ""; line.referenceId = payment.invoiceReference || payment.transactionReference || ""; }
-      } else if (source === "Receivables" || source === "Credit Note") party = findAr(line);
+      } else if (source === "Receivables" || source === "Credit Note") party = (metadata.arId && findAr(line)) || namedParty(metadata, "client") || findAr(line);
       line.source = source;
       line.partyName = party?.vendorName || party?.clientName || metadata.vendorName || metadata.clientName || "N/A";
       if (line.sourceType === "Bank Cash Transaction" && metadata.mode === "Transfer") {
@@ -684,6 +694,7 @@ async function coa(org: number) {
   };
   const invoices = (receivableRows as any[]).filter((row) => row.entryType !== "Credit Note");
   const bills = (payableRows as any[]).filter((row) => row.entryType !== "Debit Note");
+  const sharedBills = sharedBillNumbers(payableRows as any[]);
   const latestDate = (dates: any[]) => dates.map((value) => String(value || "").slice(0, 10)).filter(Boolean).sort().pop() || "";
   const paidInvoiceDate = (row: any) =>
     (row.sourceType === "Sales Invoice"
@@ -731,8 +742,8 @@ async function coa(org: number) {
       m(l.credit) > 0 && !l.reversal && !l.reversed && (
         Number(l.metadata?.arId) === Number(row.id) ||
         norm(l.metadata?.documentReference) === norm(row.invoiceNumber) ||
-        (l.sourceType === "Customer Payment" && Number(l.sourceId) === Number(row.id)) ||
-        (typeof l.reference === "string" && norm(l.reference).includes(norm(row.invoiceNumber)))
+        customerPaymentJournalTargetsReceivable(l, row, salesPaymentRows as any[]) ||
+        referenceNamesDocument(l.reference, row.invoiceNumber)
       )
     );
     const totalPaidInJournal = paymentsInJournal.reduce((sum: number, l: any) => sum + m(l.credit), 0);
@@ -848,8 +859,8 @@ async function coa(org: number) {
       m(l.debit) > 0 && !l.reversal && !l.reversed && (
         Number(l.metadata?.apId) === Number(row.id) ||
         norm(l.metadata?.documentReference) === norm(row.billNumber) ||
-        (l.sourceType === "Vendor Payment" && Number(l.sourceId) === Number(row.id)) ||
-        (typeof l.reference === "string" && norm(l.reference).includes(norm(row.billNumber)))
+        vendorPaymentJournalTargetsBill(l, row, vendorPaymentRows as any[], sharedBills) ||
+        referenceNamesDocument(l.reference, row.billNumber)
       )
     );
     const totalPaidInJournal = paymentsInJournal.reduce((sum: number, l: any) => sum + m(l.debit), 0);
@@ -1515,13 +1526,16 @@ function manualArPayments(row: any, journals: any[], accounts: any[]) {
   }), ...(row.sourceType === "Sales Invoice" ? [] : bulkAllocationPayments(row, journals, accounts, "customer"))]
     .sort((a: any, b: any) => String(b.paymentDate).localeCompare(String(a.paymentDate)) || Number(b.journalEntryId) - Number(a.journalEntryId));
 }
-function manualApPayments(row: any, journals: any[], accounts: any[]) {
+function manualApPayments(row: any, journals: any[], accounts: any[], vendorPayments: any[], sharedBills: Set<string>) {
   return [...journals.filter((journal: any) => !journal.reversedByEntryId).filter((journal: any) =>
     (journal.sourceType === "Manual AP Payment" && Number(journal.metadata?.apId) === Number(row.id)) ||
-    (journal.sourceType === "Vendor Payment" && (Number(journal.sourceId) === Number(row.id) || (journal.metadata?.invoiceReference && norm(journal.metadata.invoiceReference) === norm(row.billNumber))))
+    vendorPaymentJournalTargetsBill(journal, row, vendorPayments, sharedBills)
   ).map((journal: any) => {
     const metadata = journal.metadata || {};
-    const from = accounts.find((account: any) => Number(account.id) === Number(metadata.fromAccountId ?? metadata.settlementAccountId));
+    // A Flex vendor payment keeps its bank/cash account and reference on the
+    // payment, not in the journal metadata.
+    const vendorPayment = vendorPaymentForJournal(journal, vendorPayments);
+    const from = accounts.find((account: any) => Number(account.id) === Number(metadata.fromAccountId ?? metadata.settlementAccountId ?? vendorPayment?.settlementAccountId));
     const to = accounts.find((account: any) => Number(account.id) === Number(metadata.toAccountId));
     return {
       id: journal.id,
@@ -1529,15 +1543,16 @@ function manualApPayments(row: any, journals: any[], accounts: any[]) {
       sourceType: journal.sourceType,
       paymentDate: metadata.paymentDate || journal.entryDate,
       vendorName: row.vendorName,
-      fromAccountId: metadata.fromAccountId ?? metadata.settlementAccountId ?? null,
+      vendorPaymentId: vendorPayment?.id ?? null,
+      fromAccountId: metadata.fromAccountId ?? metadata.settlementAccountId ?? vendorPayment?.settlementAccountId ?? null,
       toAccountId: metadata.toAccountId ?? null,
       fromAccountName: metadata.fromAccountName || from?.accountName || "",
       toAccountName: metadata.toAccountName || to?.accountName || "",
       accountName: from?.accountName || metadata.fromAccountName || "",
-      paymentMethod: metadata.paymentMethod || "",
+      paymentMethod: metadata.paymentMethod || vendorPayment?.paymentMode || "",
       mode: "Debit",
-      amount: m(metadata.amount ?? journal.totalDebit),
-      reference: metadata.documentReference ?? row.billNumber,
+      amount: m(metadata.amount ?? vendorPayment?.amount ?? journal.totalDebit),
+      reference: metadata.documentReference ?? (vendorPayment?.transactionReference || vendorPayment?.paymentNumber || row.billNumber),
       notes: metadata.notes || "",
       period: metadata.period || "",
       bankCharges: m(metadata.bankCharges),
@@ -3088,7 +3103,8 @@ for (const c of [
     try {
       const dateField = c.p === "ap" ? "billDate" : "invoiceDate";
       const search = norm(r.query.search || "");
-      let rows = (await db.select().from(c.t).where(eq(c.t.organizationId, r.acc.org)).orderBy(desc(c.t.createdAt))).filter(dateRangeFilter(r.query, dateField));
+      const allRows = await db.select().from(c.t).where(eq(c.t.organizationId, r.acc.org)).orderBy(desc(c.t.createdAt));
+      let rows = allRows.filter(dateRangeFilter(r.query, dateField));
       if (search) rows = rows.filter((row: any) => [row.invoiceNumber, row.creditNoteNumber, row.linkedInvoiceNumber, row.billNumber, row.againstBillNumber, row.clientName, row.vendorName, row.notes, row.status, row.sourceType].some((value) => norm(value).includes(search)));
       const enriched = c.p === "ap" ? await enrichPayables(rows as any[]) : await enrichReceivables(rows as any[]);
       if (c.p === "ap") {
@@ -3101,11 +3117,12 @@ for (const c of [
           db.select().from((await accountTables()).bulkPaymentsTable).where(eq((await accountTables()).bulkPaymentsTable.organizationId, r.acc.org)),
         ]);
         const bulkNumbers = new Map((bulks as any[]).map((bulk) => [Number(bulk.id), bulk.bulkNumber]));
+        const sharedBills = sharedBillNumbers(allRows as any[]);
         for (const row of enriched as any[]) {
           if (row.sourceType === "Purchase Invoice") {
             // Each approved vendor payment, so it can be opened (and deleted).
             row.paymentHistory = (vendorPayments as any[])
-              .filter((payment) => payment.status === "Approved" && (Number(payment.payableId) === Number(row.id) || (!payment.payableId && norm(payment.invoiceReference) === norm(row.billNumber))))
+              .filter((payment) => payment.status === "Approved" && vendorPaymentTargetsBill(payment, row, sharedBills))
               .map((payment) => {
                 const from = accounts.find((account: any) => Number(account.id) === Number(payment.settlementAccountId));
                 return {
@@ -3121,7 +3138,7 @@ for (const c of [
               .sort((a, b) => String(b.paymentDate).localeCompare(String(a.paymentDate)));
             continue;
           }
-          row.paymentHistory = manualApPayments(row, journals, accounts);
+          row.paymentHistory = manualApPayments(row, journals, accounts, vendorPayments as any[], sharedBills);
         }
       }
       if (c.p === "ar") {
@@ -4923,6 +4940,7 @@ async function vendorLedgerData(r: any): Promise<any[]> {
       contactsFor("vendor"),
     ]);
     const enriched = await enrichPayables(payableRows as any[]);
+    const sharedBills = sharedBillNumbers(payableRows as any[]);
     const payableAccountName = (accounts as any[]).find((account) => account.accountCode === "2100")?.accountName || "Accounts Payable";
     const openingRows = enriched.filter(isOpeningRow);
     const payables = enriched.filter((row: any) => !isOpeningRow(row) && period(row.billDate) === "in");
@@ -4956,7 +4974,7 @@ async function vendorLedgerData(r: any): Promise<any[]> {
       const paid = m(row.paidAmount);
       const credited = m(row.adjustedAmount);
       const outstanding = payableOutstanding(row);
-      const billPayments = manualApPayments(row, journals, accounts);
+      const billPayments = manualApPayments(row, journals, accounts, payments as any[], sharedBills);
       group.sources.add("accounts_payable");
       group.openingBalance += amount;
       if (amount > 0) {
@@ -4982,6 +5000,9 @@ async function vendorLedgerData(r: any): Promise<any[]> {
         sourceId: row.sourceId,
         payments: billPayments.map((payment) => ({
           id: payment.id, paymentDate: payment.paymentDate,
+          // What the Payment Events popup needs to offer Delete.
+          sourceType: payment.sourceType, journalEntryId: payment.journalEntryId ?? null,
+          vendorPaymentId: payment.vendorPaymentId ?? null, bulkPaymentId: payment.bulkPaymentId ?? null, bulkNumber: payment.bulkNumber || "",
           fromAccountId: payment.fromAccountId, toAccountId: payment.toAccountId,
           fromAccountName: payment.fromAccountName, toAccountName: payment.toAccountName || payableAccountName,
           paymentMethod: payment.paymentMethod || "",
@@ -5019,7 +5040,7 @@ async function vendorLedgerData(r: any): Promise<any[]> {
     const debitNotes = payables.filter((row: any) => row.entryType === "Debit Note");
     for (const row of payables.filter((entry: any) => entry.entryType !== "Debit Note")) {
       const group = ensureGroup(row);
-      const billPayments = row.sourceType === "Purchase Invoice" ? (payments as any[]).filter((payment) => norm(payment.invoiceReference) === norm(row.billNumber)) : manualApPayments(row, journals, accounts);
+      const billPayments = row.sourceType === "Purchase Invoice" ? (payments as any[]).filter((payment) => vendorPaymentTargetsBill(payment, row, sharedBills)) : manualApPayments(row, journals, accounts, payments as any[], sharedBills);
       const debits = debitNotes.filter((debit: any) => norm(debit.againstBillNumber) === norm(row.billNumber));
       const paid = m(row.paidAmount);
       const credited = m(row.adjustedAmount || debits.reduce((sum: number, debit: any) => sum + m(debit.amount), 0));

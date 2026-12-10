@@ -16,8 +16,6 @@ export function deleteTargetForJournal(entry: any): DeleteTarget | null {
     return { type: "bulk_payment", id: bulkId, permission: vendor ? "accounts.accounts_payable.delete" : "accounts.accounts_receivable.delete", label: entry.metadata?.bulkNumber ? `Delete ${entry.metadata.bulkNumber}` : "Delete bulk" };
   }
   const bySource: Record<string, [DeletableDocumentType, number, string]> = {
-    "": ["journal_entry", journalId, "accounts.journal_entries.delete"],
-    Manual: ["journal_entry", journalId, "accounts.journal_entries.delete"],
     "Manual AR Receipt": ["manual_ar_receipt", journalId, "accounts.accounts_receivable.delete"],
     "Manual AP Payment": ["manual_ap_payment", journalId, "accounts.accounts_payable.delete"],
     "Bank Cash Transaction": ["bank_cash", sourceId, "accounts.bank_cash.delete"],
@@ -32,7 +30,12 @@ export function deleteTargetForJournal(entry: any): DeleteTarget | null {
     "AP Debit Note": ["ap_entry", sourceId, "accounts.accounts_payable.delete"],
     "Credit Note": ["ar_entry", sourceId, "accounts.accounts_receivable.delete"],
     "Debit Note": ["ap_entry", sourceId, "accounts.accounts_payable.delete"],
+    // A purchase return's debit note journal carries the purchase return id.
+    "Purchase Return Debit Note": ["purchase_return", sourceId, "flex.purchase_returns.delete"],
   };
+  // Hand-made journals the server reverses on their own (any case / spacing).
+  if (["", "manual", "journal", "tally import"].includes(sourceType.trim().toLowerCase()))
+    return journalId ? { type: "journal_entry", id: journalId, permission: "accounts.journal_entries.delete", label: "Delete" } : null;
   // Legacy AR receipts were posted as "Customer Payment" against the
   // receivable (not a sales payment); they are deleted as manual receipts.
   if (sourceType === "Customer Payment" && String(entry.reference || "").startsWith("AUTO:AR:PAYMENT:"))
@@ -53,4 +56,30 @@ export function deleteTargetForPayment(payment: any, side: "ar" | "ap"): DeleteT
   if (payment.sourceType === "Manual AP Payment") return { type: "manual_ap_payment", id: Number(payment.journalEntryId), permission: "accounts.accounts_payable.delete", label: "Delete payment" };
   // Journal history lines (COA payment events) carry their journal's source.
   return payment.journalEntryId && payment.sourceId !== undefined ? deleteTargetForJournal(payment) : null;
+}
+
+// A Payables / Receivables row (bill, invoice, debit or credit note). Manual
+// entries are deleted here; rows another document created are deleted as that
+// document, which reverses the row with it. Opening balances are cleared from
+// the party ledger, and pending entries are rejected instead.
+export function deleteTargetForEntry(row: any, side: "ar" | "ap"): DeleteTarget | null {
+  if (!row || row.approvalStatus !== "Approved") return null;
+  const sourceId = Number(row.sourceId || 0);
+  const isNote = row.entryType === (side === "ar" ? "Credit Note" : "Debit Note");
+  switch (String(row.sourceType || "Manual")) {
+    case "Manual":
+      return side === "ar"
+        ? { type: "ar_entry", id: Number(row.id), permission: "accounts.accounts_receivable.delete", label: "Delete" }
+        : { type: "ap_entry", id: Number(row.id), permission: "accounts.accounts_payable.delete", label: "Delete" };
+    case "Sales Invoice":
+      return side === "ar" && sourceId ? { type: "sales_invoice", id: sourceId, permission: "sales.invoices.delete", label: "Delete invoice" } : null;
+    case "Sales Credit Note":
+      return side === "ar" && sourceId ? { type: "sales_return", id: sourceId, permission: "sales.returns.delete", label: "Delete return" } : null;
+    case "Purchase Invoice":
+      return side === "ap" && sourceId && !isNote ? { type: "purchase_invoice", id: sourceId, permission: "flex.purchase_invoices.delete", label: "Delete invoice" } : null;
+    case "Purchase Return":
+      return side === "ap" && sourceId ? { type: "purchase_return", id: sourceId, permission: "flex.purchase_returns.delete", label: "Delete return" } : null;
+    default:
+      return null;
+  }
 }

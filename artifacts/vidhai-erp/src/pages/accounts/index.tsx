@@ -16,7 +16,7 @@ import {
 import { Shell } from "@/components/layout/Shell";
 import { useAuth } from "@/lib/auth";
 import { DeleteButton, useDeleteDocument } from "@/components/DeleteDocumentDialog";
-import { deleteTargetForJournal, deleteTargetForPayment } from "@/lib/deleteTargets";
+import { deleteTargetForEntry, deleteTargetForJournal, deleteTargetForPayment } from "@/lib/deleteTargets";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -937,6 +937,12 @@ export default function Accounts() {
     setActiveHistoryIdx(0);
     void load();
   });
+  // Delete for a Payables / Receivables row: the entry itself when it was made
+  // here, else the document that created it (see deleteTargetForEntry).
+  const entryDeleteButton = (row: any, side: "ar" | "ap") => {
+    const target = deleteTargetForEntry(row, side);
+    return target && can(target.permission) ? <DeleteButton label={target.label} onClick={() => requestDelete(target.type, target.id)} /> : null;
+  };
   // Each tab loads only its own list; the option lists (accounts, parties,
   // groups) feed forms on every tab. Results are cached in the app query
   // client: switching tabs, or leaving Accounts and coming back, shows the
@@ -3420,9 +3426,7 @@ export default function Accounts() {
                                     <CreditCard className="h-4 w-4" />
                                   </Button>
                                 )}
-                              {row.approvalStatus === "Approved" && row.sourceType === "Manual" && can("accounts.accounts_payable.delete") && (
-                                <DeleteButton onClick={() => requestDelete("ap_entry", row.id)} />
-                              )}
+                              {entryDeleteButton(row, "ap")}
                               {row.approvalStatus === "Pending Approval" && (() => {
                                 const isApproving = actionLoadingId === `ap-approve-${row.id}`;
                                 const isRejecting = actionLoadingId === `ap-reject-${row.id}`;
@@ -3478,6 +3482,7 @@ export default function Accounts() {
                       ["Amount", "amount", inr],
                       ["Status", "status", statusBadge],
                       ["Notes", "notes"],
+                      ["Actions", "id", (_value: any, row: any) => entryDeleteButton(row, "ap") || "—"],
                     ]}
                   />
                 </TabsContent>
@@ -3560,9 +3565,7 @@ export default function Accounts() {
                                   <CreditCard className="h-4 w-4" />
                                 </Button>
                               )}
-                            {row.approvalStatus === "Approved" && row.sourceType === "Manual" && can("accounts.accounts_receivable.delete") && (
-                              <DeleteButton onClick={() => requestDelete("ar_entry", row.id)} />
-                            )}
+                            {entryDeleteButton(row, "ar")}
                             {row.approvalStatus === "Pending Approval" && (() => {
                               const isApproving = actionLoadingId === `ar-approve-${row.id}`;
                               const isRejecting = actionLoadingId === `ar-reject-${row.id}`;
@@ -3628,6 +3631,7 @@ export default function Accounts() {
                       ],
                       ["Status", "status"],
                       ["Notes", "notes"],
+                      ["Actions", "id", (_value: any, row: any) => entryDeleteButton(row, "ar") || "—"],
                     ]}
                   />
                 </TabsContent>
