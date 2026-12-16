@@ -6,7 +6,7 @@
  * OpenAPI spec version: 0.1.0
  */
 
-export type StageAdvanceInputSpawnUsagesItem = {
+export type StageStartInputSpawnUsagesItem = {
   spawnEntryId: number;
   /** @exclusiveMinimum 0 */
   quantityUsedKg: number;

@@ -1,5 +1,5 @@
 import { responseError } from "@/lib/errorMessage";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useListLocations } from "@workspace/api-client-react";
 import { Shell } from "@/components/layout/Shell";
 import { Card, CardContent } from "@/components/ui/card";
@@ -26,6 +26,7 @@ import {
 import { Plus, Trash2, Search, Filter, X, CalendarDays } from "lucide-react";
 import { Link, useLocation } from "wouter";
 import { StatusBadge } from "@/components/ui/StatusBadge";
+import { Badge } from "@/components/ui/badge";
 import {
   keepPreviousData,
   useQuery,
@@ -46,6 +47,17 @@ const ALL_STAGES = [
   "DISPATCH",
   "COMPLETED",
 ];
+
+const STAGE_LABELS: Record<string, string> = {
+  PRE_WETTING: "Pre-Wetting",
+  T1: "T1",
+  T2: "T2",
+  T3: "T3",
+  T4: "T4",
+  BULK_CHAMBER: "Bulk Chamber",
+  SPAWN_MIXING: "Spawn Mixing",
+  DISPATCH: "Dispatch",
+};
 
 const FILTER_INPUT =
   "h-9 rounded-md text-sm border border-border bg-background transition-all duration-200 hover:border-primary/50 focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20";
@@ -71,41 +83,54 @@ export default function Batches() {
   );
 
   // ── Filters ────────────────────────────────────────────────────────────────
-  const [filterStage, setFilterStage] = useState("__all__");
-  const [filterStatus, setFilterStatus] = useState("__all__");
-  const [filterFrom, setFilterFrom] = useState("");
-  const [filterTo, setFilterTo] = useState("");
-  const [filterSearch, setFilterSearch] = useState("");
-  const [batchPage, setBatchPage] = useState(1);
-  const [batchPageSize, setBatchPageSize] = useState(15);
-  useEffect(
-    () => setBatchPage(1),
-    [filterStage, filterStatus, filterFrom, filterTo, filterSearch],
+  // Filters and the page live in the URL (?page=2&stage=T1&progress=waiting…)
+  // so a refresh, a shared link or the browser Back button keeps the view.
+  const initial = useMemo(() => new URLSearchParams(window.location.search), []);
+  const [filterStage, setFilterStage] = useState(initial.get("stage") || "__all__");
+  const [filterStatus, setFilterStatus] = useState(initial.get("status") || "__all__");
+  const [filterProgress, setFilterProgress] = useState(initial.get("progress") || "__all__");
+  const [filterFrom, setFilterFrom] = useState(initial.get("from") || "");
+  const [filterTo, setFilterTo] = useState(initial.get("to") || "");
+  const [filterSearch, setFilterSearch] = useState(initial.get("search") || "");
+  const [batchPage, setBatchPage] = useState(
+    Math.max(1, Number(initial.get("page")) || 1),
   );
+  const [batchPageSize, setBatchPageSize] = useState(
+    Math.max(1, Number(initial.get("pageSize")) || 15),
+  );
+  // Back to page 1 when a filter changes, but not on the first render, which
+  // would discard the page taken from the URL.
+  const filtersReady = useRef(false);
+  useEffect(() => {
+    if (!filtersReady.current) {
+      filtersReady.current = true;
+      return;
+    }
+    setBatchPage(1);
+  }, [filterStage, filterStatus, filterProgress, filterFrom, filterTo, filterSearch]);
+  const listParams = useMemo(() => {
+    const params = new URLSearchParams();
+    if (filterStage !== "__all__") params.set("stage", filterStage);
+    if (filterStatus !== "__all__") params.set("status", filterStatus);
+    if (filterProgress !== "__all__") params.set("progress", filterProgress);
+    if (filterFrom) params.set("from", filterFrom);
+    if (filterTo) params.set("to", filterTo);
+    if (filterSearch) params.set("search", filterSearch);
+    params.set("page", String(batchPage));
+    params.set("pageSize", String(batchPageSize));
+    return params;
+  }, [filterStage, filterStatus, filterProgress, filterFrom, filterTo, filterSearch, batchPage, batchPageSize]);
+  useEffect(() => {
+    const query = listParams.toString();
+    if (`?${query}` !== window.location.search)
+      window.history.replaceState(window.history.state, "", `${window.location.pathname}?${query}`);
+  }, [listParams]);
   const batchQuery = useQuery({
-    queryKey: [
-      "annur-batches",
-      annurLoc?.id,
-      filterStage,
-      filterStatus,
-      filterFrom,
-      filterTo,
-      filterSearch,
-      batchPage,
-      batchPageSize,
-    ],
+    queryKey: ["annur-batches", annurLoc?.id, listParams.toString()],
     enabled: Boolean(annurLoc?.id),
     queryFn: async () => {
-      const params = new URLSearchParams({
-        locationId: String(annurLoc!.id),
-        skip: String((batchPage - 1) * batchPageSize),
-        limit: String(batchPageSize),
-      });
-      if (filterStage !== "__all__") params.set("stage", filterStage);
-      if (filterStatus !== "__all__") params.set("status", filterStatus);
-      if (filterFrom) params.set("from", filterFrom);
-      if (filterTo) params.set("to", filterTo);
-      if (filterSearch) params.set("search", filterSearch);
+      const params = new URLSearchParams(listParams);
+      params.set("locationId", String(annurLoc!.id));
       const response = await fetch(`/api/batches?${params}`, {
         credentials: "include",
       });
@@ -125,6 +150,7 @@ export default function Batches() {
   const clearFilters = () => {
     setFilterStage("__all__");
     setFilterStatus("__all__");
+    setFilterProgress("__all__");
     setFilterFrom("");
     setFilterTo("");
     setFilterSearch("");
@@ -133,6 +159,7 @@ export default function Batches() {
   const hasFilters =
     filterStage !== "__all__" ||
     filterStatus !== "__all__" ||
+    filterProgress !== "__all__" ||
     filterFrom ||
     filterTo ||
     filterSearch;
@@ -140,17 +167,37 @@ export default function Batches() {
   const filtered = batches;
 
   // ── Delete ─────────────────────────────────────────────────────────────────
+  // Consumed stock is not returned on delete (once consumed, always consumed),
+  // so the dialog lists what the batch consumed and asks to confirm.
   const [deleteTarget, setDeleteTarget] = useState<{
     id: number;
     code: string;
   } | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const deleteImpactQuery = useQuery({
+    queryKey: ["annur-batch-deletion-impact", deleteTarget?.id],
+    enabled: Boolean(deleteTarget),
+    queryFn: async () => {
+      const response = await fetch(`/api/batches/${deleteTarget!.id}/deletion-impact`, {
+        credentials: "include",
+      });
+      if (!response.ok) throw await responseError(response, "Unable to load consumed quantities");
+      return response.json() as Promise<{
+        spawnSources: { sourceType: string; reference: string | null; quantityKg: number }[];
+        spawnTotalKg: number;
+        consumedMaterials: { materialName: string; unit: string; quantity: number }[];
+        producedBags: number;
+        requiresConfirmation: boolean;
+      }>;
+    },
+  });
+  const deleteImpact = deleteImpactQuery.data;
 
   const handleDelete = async () => {
     if (!deleteTarget) return;
     setDeleting(true);
     try {
-      const res = await fetch(`/api/batches/${deleteTarget.id}`, {
+      const res = await fetch(`/api/batches/${deleteTarget.id}?confirm=consumed`, {
         method: "DELETE",
         credentials: "include",
       });
@@ -247,6 +294,24 @@ export default function Batches() {
                     <SelectItem value="dispatched">Dispatched</SelectItem>
                     <SelectItem value="completed">Completed</SelectItem>
                     <SelectItem value="archived">Archived</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              {/* Progress: running, waiting for the next stage, QC due */}
+              <div className="w-full space-y-1.5 sm:w-auto">
+                <Label className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                  Progress
+                </Label>
+                <Select value={filterProgress} onValueChange={setFilterProgress}>
+                  <SelectTrigger className={`${FILTER_INPUT} w-full sm:w-[170px]`}>
+                    <SelectValue placeholder="Any progress" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__all__">Any progress</SelectItem>
+                    <SelectItem value="in_stage">Stage running</SelectItem>
+                    <SelectItem value="waiting">Waiting for next stage</SelectItem>
+                    <SelectItem value="qc_due">QC due</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -361,7 +426,18 @@ export default function Batches() {
                           {b.batchCode}
                         </td>
                         <td className="px-4">
-                          <StatusBadge status={b.currentStage} />
+                          <div className="flex items-center gap-1.5">
+                            <StatusBadge status={b.currentStage} />
+                            {b.qcDue ? (
+                              <Badge variant="outline" className="border-amber-300 bg-amber-50 text-[10px] text-amber-800">
+                                QC due
+                              </Badge>
+                            ) : b.waitingForStage ? (
+                              <Badge variant="outline" className="border-amber-300 bg-amber-50 text-[10px] text-amber-800">
+                                Waiting → {STAGE_LABELS[b.waitingForStage] ?? b.waitingForStage}
+                              </Badge>
+                            ) : null}
+                          </div>
                         </td>
                         <td className="px-4">
                           <StatusBadge status={b.status} />
@@ -444,10 +520,54 @@ export default function Batches() {
           <AlertDialogContent className="rounded-md shadow-xl">
             <AlertDialogHeader>
               <AlertDialogTitle>Delete Batch?</AlertDialogTitle>
-              <AlertDialogDescription>
-                This will permanently delete{" "}
-                <strong>{deleteTarget?.code}</strong> along with all its
-                materials and stage history. This action cannot be undone.
+              <AlertDialogDescription asChild>
+                <div className="space-y-3 text-sm text-muted-foreground">
+                  <p>
+                    This will permanently delete{" "}
+                    <strong className="text-foreground">{deleteTarget?.code}</strong> with
+                    its stage history and readings. This action cannot be undone.
+                  </p>
+                  {deleteImpactQuery.isLoading && <p>Checking consumed stock…</p>}
+                  {deleteImpactQuery.isError && (
+                    <p className="text-destructive">
+                      Unable to load consumed quantities. Close and try again.
+                    </p>
+                  )}
+                  {deleteImpact?.requiresConfirmation && (
+                    <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-amber-900">
+                      <p className="font-semibold">
+                        Consumed stock will NOT be returned. Once consumed, it stays consumed.
+                      </p>
+                      {deleteImpact.spawnSources.length > 0 && (
+                        <div className="mt-2">
+                          <p className="text-xs font-semibold uppercase">
+                            Spawn used: {deleteImpact.spawnTotalKg} kg
+                          </p>
+                          {deleteImpact.spawnSources.map((source, index) => (
+                            <p key={index} className="text-xs">
+                              {source.sourceType} {source.reference ? `· ${source.reference}` : ""}: {source.quantityKg} kg
+                            </p>
+                          ))}
+                        </div>
+                      )}
+                      {deleteImpact.consumedMaterials.length > 0 && (
+                        <div className="mt-2">
+                          <p className="text-xs font-semibold uppercase">Materials consumed</p>
+                          {deleteImpact.consumedMaterials.map((material, index) => (
+                            <p key={index} className="text-xs">
+                              {material.materialName}: {material.quantity} {material.unit}
+                            </p>
+                          ))}
+                        </div>
+                      )}
+                      {deleteImpact.producedBags > 0 && (
+                        <p className="mt-2 text-xs">
+                          {deleteImpact.producedBags} produced grow bags stay in stock.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
@@ -456,7 +576,7 @@ export default function Batches() {
               </AlertDialogCancel>
               <AlertDialogAction
                 className="rounded-md bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                disabled={deleting}
+                disabled={deleting || !deleteImpact}
                 onClick={handleDelete}
               >
                 {deleting ? "Deleting…" : "Delete Batch"}

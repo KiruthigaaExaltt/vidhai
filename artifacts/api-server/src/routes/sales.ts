@@ -1,5 +1,5 @@
 import { receiptAccounts } from "../lib/receivableAccounts";
-import { chosenAccount, paymentDetails } from "../lib/accountPayments";
+import { bankChargeAccounts, chosenAccount, paymentDetails, paymentMoney } from "../lib/accountPayments";
 import { Router } from "express";
 import { db } from "@workspace/db";
 import { contactRole } from "../lib/contactRoles";
@@ -2883,6 +2883,9 @@ router.post("/payments", requireAuth, async (req, res) => {
     const tdsAmount = Math.round(Number(req.body?.tdsAmount || 0) * 100) / 100;
     const bankCharges =
       Math.round(Number(req.body?.bankCharges || 0) * 100) / 100;
+    let transactionFees = 0;
+    try { transactionFees = paymentMoney(req.body?.transactionFees, "Transaction Fees", true); }
+    catch (error: any) { return res.status(400).json({ error: error.message }); }
     const settlementAccountId = Number(req.body?.toAccountId ?? req.body?.settlementAccountId ?? 0);
     const [invoice] = await db
       .select()
@@ -2938,11 +2941,13 @@ router.post("/payments", requireAuth, async (req, res) => {
       return res.status(400).json({
         error: "Payment amount cannot exceed the invoice balance due",
       });
-    // TDS and bank charges post to the accounts the user chose (no defaults).
-    let tdsAccount: any, chargesAccount: any;
+    // TDS posts to the account the user chose (no default); bank charges post
+    // to the system Bank Charges ledger, paid from the account the user chose
+    // (prefilled with the To Account).
+    let tdsAccount: any, chargesAccount: any, chargesPaidFromAccount: any;
     try {
       tdsAccount = chosenAccount(settlementAccounts, req.body?.tdsAccountId, "TDS Account", tdsAmount);
-      chargesAccount = chosenAccount(settlementAccounts, req.body?.chargesAccountId ?? req.body?.bankChargesAccountId, "Bank Charges Account", bankCharges);
+      ({ expense: chargesAccount, paidFrom: chargesPaidFromAccount } = bankChargeAccounts(settlementAccounts, req.body?.chargesPaidFromAccountId, settlementAccountId, bankCharges));
     } catch (error: any) {
       return res.status(400).json({ error: error.message });
     }
@@ -2995,6 +3000,8 @@ router.post("/payments", requireAuth, async (req, res) => {
         settlementAccountId,
         tdsAccountId: tdsAccount?.id ?? null,
         chargesAccountId: chargesAccount?.id ?? null,
+        chargesPaidFromAccountId: chargesPaidFromAccount?.id ?? null,
+        transactionFees: String(transactionFees),
         paymentMethod: req.body.paymentMethod || "Bank Transfer",
         reference,
         notes: req.body.notes || "",

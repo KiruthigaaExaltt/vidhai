@@ -10,6 +10,7 @@ import {
 import { and, eq, desc } from "@workspace/db";
 import { organizationId } from "../lib/access";
 import { chronologyError, resolveProductionDateTime } from "../lib/productionDateTime";
+import { annurBatchInChamberAt } from "../lib/annurReadings";
 
 const router = Router();
 const ANNUR_CHAMBER_TYPES = new Set([
@@ -403,7 +404,20 @@ router.post("/:id/readings", requireAuth, async (req, res) => {
   const readingTime = resolveProductionDateTime(recordedAt);
   if (!readingTime)
     return res.status(400).json({ error: "Reading date and time is invalid" });
-  if (chamber.currentBatchId) {
+  const [location] = await db
+    .select()
+    .from(locationsTable)
+    .where(eq(locationsTable.id, chamber.locationId))
+    .limit(1);
+  // Annur readings may be logged for any past or future date and time,
+  // including while a batch waits between stages. The reading goes to the
+  // batch that was in this chamber at that time (from stage history), not to
+  // whichever batch happens to occupy the chamber now.
+  const isAnnur = location?.code === "A";
+  const annurPlacement = isAnnur
+    ? await annurBatchInChamberAt(chamberId, readingTime)
+    : null;
+  if (chamber.currentBatchId && !isAnnur) {
     const [activeBatch] = await db.select().from(batchesTable).where(eq(batchesTable.id, chamber.currentBatchId)).limit(1);
     const error = chronologyError(
       readingTime,
@@ -412,11 +426,6 @@ router.post("/:id/readings", requireAuth, async (req, res) => {
     );
     if (error) return res.status(400).json({ error });
   }
-  const [location] = await db
-    .select()
-    .from(locationsTable)
-    .where(eq(locationsTable.id, chamber.locationId))
-    .limit(1);
   const isCasingSoil =
     location?.code === "C" && chamber.chamberType === "casing_soil";
   if (isCasingSoil) {
@@ -450,7 +459,9 @@ router.post("/:id/readings", requireAuth, async (req, res) => {
       chamberId,
       // Keep every reading tied to the batch occupying the chamber.  Annur
       // batch history and chamber history then read the same durable record.
-      batchId: chamber.currentBatchId ?? null,
+      batchId: isAnnur
+        ? (annurPlacement?.batchId ?? null)
+        : (chamber.currentBatchId ?? null),
       turnNumber: isCasingSoil ? chamber.currentTurnNumber : null,
       temperatureCelsius: temperatureCelsius ?? null,
       nh3Ppm: nh3Ppm ?? null,
@@ -462,22 +473,24 @@ router.post("/:id/readings", requireAuth, async (req, res) => {
     })
     .returning();
 
-  // Update chamber's last reading
-  const updates: Record<string, any> = { lastReadingAt: readingTime };
-  if (temperatureCelsius !== undefined)
-    updates.lastTemperature = temperatureCelsius;
-  if (nh3Ppm !== undefined) updates.lastNh3 = nh3Ppm;
-  if (co2Percent !== undefined) updates.lastCo2 = co2Percent;
-  if (humidity !== undefined) updates.lastMoisture = humidity;
-  await db
-    .update(chambersTable)
-    .set(updates)
-    .where(
-      and(
-        eq(chambersTable.id, chamberId),
-        eq(chambersTable.organizationId, organizationId(req)),
-      ),
-    );
+  // Update chamber's last reading, unless this one is back-dated behind it.
+  if (!chamber.lastReadingAt || readingTime >= new Date(chamber.lastReadingAt)) {
+    const updates: Record<string, any> = { lastReadingAt: readingTime };
+    if (temperatureCelsius !== undefined)
+      updates.lastTemperature = temperatureCelsius;
+    if (nh3Ppm !== undefined) updates.lastNh3 = nh3Ppm;
+    if (co2Percent !== undefined) updates.lastCo2 = co2Percent;
+    if (humidity !== undefined) updates.lastMoisture = humidity;
+    await db
+      .update(chambersTable)
+      .set(updates)
+      .where(
+        and(
+          eq(chambersTable.id, chamberId),
+          eq(chambersTable.organizationId, organizationId(req)),
+        ),
+      );
+  }
 
   const interval = new Date(reading.recordedAt);
   interval.setMinutes(0, 0, 0);

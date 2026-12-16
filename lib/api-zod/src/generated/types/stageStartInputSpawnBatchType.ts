@@ -6,10 +6,13 @@
  * OpenAPI spec version: 0.1.0
  */
 
-export type StageAdvanceInputSpawnBatchType = typeof StageAdvanceInputSpawnBatchType[keyof typeof StageAdvanceInputSpawnBatchType] | null;
+/**
+ * @nullable
+ */
+export type StageStartInputSpawnBatchType = typeof StageStartInputSpawnBatchType[keyof typeof StageStartInputSpawnBatchType] | null;
 
 
-export const StageAdvanceInputSpawnBatchType = {
+export const StageStartInputSpawnBatchType = {
   internal: 'internal',
   external: 'external',
   both: 'both',

@@ -18,7 +18,8 @@ const STAGES: Record<string, LiveStage[]> = {
     { key: "T3", label: "Turn 3", days: 2 },
     { key: "T4", label: "Turn 4", days: 2 },
     { key: "BULK_CHAMBER", label: "Bulk Chamber", days: 7 },
-    { key: "QUALITY_CHECK", label: "Quality Check", days: 1 },
+    // QC is a quick step after Bulk Chamber, not a timed stage.
+    { key: "QUALITY_CHECK", label: "Quality Check", days: 0 },
     { key: "SPAWN_MIXING", label: "Spawn Mixing", days: 1 },
     { key: "DISPATCH", label: "Dispatch", days: 0 },
   ],
@@ -72,11 +73,22 @@ function projectBatch(
   today: string,
 ): any[] {
   const stages = STAGES[locationCode] ?? [];
-  const currentIndex = stages.findIndex(
+  let currentIndex = stages.findIndex(
     (stage) => stage.key === batch.currentStage,
   );
   if (currentIndex < 0) return [];
-  let cursor = maxDate(isoDate(batch.stageEnteredAt ?? batch.createdAt), today);
+  let projectFrom = batch.stageEnteredAt ?? batch.createdAt;
+  // An Annur batch waiting for its next stage has finished the current one:
+  // project from the completion, starting with the next stage (QC is skipped
+  // once it is recorded).
+  if (locationCode === "ANNUR" && batch.stageCompletedAt) {
+    currentIndex += 1;
+    if (stages[currentIndex]?.key === "QUALITY_CHECK" && batch.qcCompletedAt)
+      currentIndex += 1;
+    if (currentIndex >= stages.length) return [];
+    projectFrom = batch.stageCompletedAt;
+  }
+  let cursor = maxDate(isoDate(projectFrom), today);
   return stages.slice(currentIndex).map((stage, offset) => {
     const startDate = cursor;
     cursor = addDays(cursor, stage.days);

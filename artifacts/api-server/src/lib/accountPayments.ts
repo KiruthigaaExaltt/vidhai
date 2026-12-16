@@ -1,4 +1,15 @@
 // Accounts-only validation shared by manual entry and Excel import.
+// The system expense ledger every new bank charge is debited to; the user picks
+// only the account the charges are paid from. (Kept here, import-free, so the
+// tests can load this module directly.)
+export const BANK_CHARGES_ROLE = "bank_charges";
+export const BANK_CHARGES_NAME = "Bank Charges";
+// The built-in expense account coa() keeps; it becomes the ledger when none is tagged.
+export const BANK_CHARGES_CODE = "5150";
+// The system expense ledger every transaction fee is debited to (coa() keeps
+// it); the fee is paid from the payment's own bank/cash account.
+export const TRANSACTION_FEES_ROLE = "transaction_fees";
+export const TRANSACTION_FEES_NAME = "Transaction Fees";
 export const paymentMethods = ["Bank Transfer", "UPI", "Cheque", "Cash"];
 const norm = (value: unknown) => String(value ?? "").trim().replace(/[\u2013\u2014]/g, "-").replace(/\s+/g, " ").toLowerCase();
 const supplied = (value: unknown) => value != null && String(value).trim() !== "";
@@ -42,6 +53,38 @@ export function chosenAccount(accounts: any[], id: unknown, label: string, amoun
     || active.find((item) => norm(item.accountCode) === text || norm(item.accountName) === text || norm(`${item.accountCode} - ${item.accountName}`) === text);
   if (!account) throw new Error(`${label}: choose a valid active Chart of Accounts account`);
   return account;
+}
+// The system "Bank Charges" expense ledger, by role (callers create it first).
+export function bankChargesLedger(accounts: any[]) {
+  return accounts.find((account) => account.systemRole === BANK_CHARGES_ROLE)
+    || accounts.find((account) => String(account.accountCode) === BANK_CHARGES_CODE) || null;
+}
+// Bank charges are debited to the system "Bank Charges" ledger and credited to
+// the account the user says they were paid from; it defaults to the entry's
+// own bank/cash account and may be any active account except that ledger.
+export function bankChargeAccounts(accounts: any[], paidFrom: unknown, fallbackId: unknown, charges: number) {
+  if (!(charges > 0)) return { expense: null, paidFrom: null };
+  const expense = bankChargesLedger(accounts);
+  if (!expense) throw new Error(`The "${BANK_CHARGES_NAME}" ledger is not configured`);
+  if (expense.isActive === false) throw new Error(`The "${expense.accountName}" ledger is inactive: reactivate it in the Chart of Accounts`);
+  const source = chosenAccount(accounts, supplied(paidFrom) ? paidFrom : fallbackId, "Bank Charges Account", charges)!;
+  if (Number(source.id) === Number(expense.id)) throw new Error(`Bank Charges Account: choose the account the charges were paid from, not "${expense.accountName}"`);
+  return { expense, paidFrom: source };
+}
+export function transactionFeesLedger(accounts: any[]) {
+  return accounts.find((account) => account.systemRole === TRANSACTION_FEES_ROLE) || null;
+}
+// Dr the Transaction Fees ledger, Cr the account the payment moved through.
+export function transactionFeeLines(accounts: any[], fees: number, paidFromId: unknown) {
+  if (!(fees > 0)) return [];
+  const ledger = transactionFeesLedger(accounts);
+  if (!ledger) throw new Error(`The "${TRANSACTION_FEES_NAME}" ledger is not configured`);
+  if (ledger.isActive === false) throw new Error(`The "${ledger.accountName}" ledger is inactive: reactivate it in the Chart of Accounts`);
+  if (Number(paidFromId) === Number(ledger.id)) throw new Error(`Transaction Fees cannot be paid from "${ledger.accountName}"`);
+  return [
+    { accountId: Number(ledger.id), debit: fees, credit: 0 },
+    { accountId: Number(paidFromId), debit: 0, credit: fees },
+  ];
 }
 export function prepareBankCash(body: Record<string, any>, accounts: any[], clients: any[], defaultDate?: string) {
   const details = paymentDetails(body, defaultDate);
@@ -157,18 +200,21 @@ export function prepareBankCash(body: Record<string, any>, accounts: any[], clie
   const clientId = creditContactId || debitContactId || (hasClientId ? Number(body.clientId) : null);
  
   if (mode === "Credit" && details.bankCharges > amount) throw new Error("Bank Charges cannot exceed the receipt amount");
-  const chargesAccount = chosenAccount(accounts, body.bankChargesAccountId || body.chargesAccountId || body.bankChargesAccount || body["Bank Charges Account"], "Bank Charges Account", details.bankCharges);
-  if (chargesAccount && [bankCashAccountId, transferToAccountId].some((id) => Number(id) === Number(chargesAccount.id)))
-    throw new Error("Bank Charges Account must differ from the bank/cash account");
-  return { ...details, bankChargesAccountId: chargesAccount ? Number(chargesAccount.id) : null, amount, mode, bankCashAccountId, transferToAccountId, counterAccountId, clientId, creditContactId, debitContactId };
+  // "Bank Charges Account" names the account the charges are paid from (the
+  // screens prefill the bank/cash account; imports may leave it empty).
+  const charge = bankChargeAccounts(accounts, body.bankChargesPaidFromAccountId || body.bankChargesAccount || body["Bank Charges Account"], bankCashAccountId, details.bankCharges);
+  return { ...details, bankChargesAccountId: charge.expense ? Number(charge.expense.id) : null, bankChargesPaidFromAccountId: charge.paidFrom ? Number(charge.paidFrom.id) : null, amount, mode, bankCashAccountId, transferToAccountId, counterAccountId, clientId, creditContactId, debitContactId };
 }
 export function addBankChargeLines(lines: any[], entry: any, accounts: any[]) {
   const charges = paymentMoney(String(entry.bankCharges ?? 0), "Bank Charges", true);
   if (!charges) return lines;
   if (entry.transactionTypeName === "Opening Balance") throw new Error("Bank Charges cannot be applied to an opening balance");
   const chargeAccount = chosenAccount(accounts, entry.bankChargesAccountId, "Bank Charges Account", charges);
+  const paidFromId = Number(entry.bankChargesPaidFromAccountId || entry.bankCashAccountId);
   const result = lines.map((line) => ({ ...line }));
-  if (norm(entry.mode) === "credit") {
+  if (paidFromId !== Number(entry.bankCashAccountId)) {
+    result.push({ accountId: paidFromId, credit: charges });
+  } else if (norm(entry.mode) === "credit") {
     if (charges > Number(entry.amount)) throw new Error("Bank Charges cannot exceed the receipt amount");
     const bankLine = result.find((line) => Number(line.accountId) === Number(entry.bankCashAccountId) && line.debit > 0);
     if (!bankLine) throw new Error("Receipt bank entry is missing");
@@ -191,14 +237,27 @@ export function addBankChargeLines(lines: any[], entry: any, accounts: any[]) {
   }
   return [...combined.values()].filter((line) => line.debit > 0 || line.credit > 0);
 }
+// The separate journal for a Bank & Cash entry's bank charges and transaction
+// fees (both paid from the entry's accounts, never the counter side).
 export function buildBankChargeJournalLines(entry: any, accounts: any[]) {
+  const fees = paymentMoney(String(entry.transactionFees ?? 0), "Transaction Fees", true);
+  if (fees && entry.transactionTypeName === "Opening Balance") throw new Error("Transaction Fees cannot be applied to an opening balance");
+  const feeLines = transactionFeeLines(accounts, fees, entry.bankCashAccountId);
+  return [...chargeJournalLines(entry, accounts), ...feeLines];
+}
+function chargeJournalLines(entry: any, accounts: any[]) {
   const charges = paymentMoney(String(entry.bankCharges ?? 0), "Bank Charges", true);
   if (!charges) return [];
   if (entry.transactionTypeName === "Opening Balance") throw new Error("Bank Charges cannot be applied to an opening balance");
+  // Older entries hold only the expense account and paid from the bank/cash account.
   const chargeAccount = chosenAccount(accounts, entry.bankChargesAccountId, "Bank Charges Account", charges)!;
+  const paidFrom = entry.bankChargesPaidFromAccountId
+    ? chosenAccount(accounts, entry.bankChargesPaidFromAccountId, "Bank Charges Account", charges)!
+    : { id: Number(entry.bankCashAccountId) };
+  if (Number(paidFrom.id) === Number(chargeAccount.id)) throw new Error("Bank Charges Account: choose the account the charges were paid from");
   return [
     { accountId: chargeAccount.id, debit: charges, credit: 0 },
-    { accountId: Number(entry.bankCashAccountId), debit: 0, credit: charges },
+    { accountId: Number(paidFrom.id), debit: 0, credit: charges },
   ];
 }
 export function bankCashExportRow(row: any) {

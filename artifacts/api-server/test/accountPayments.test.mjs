@@ -158,7 +158,7 @@ test("reordered new headers, Credit Name / Debit Name aliases and missing option
 });
 
 test("Excel export round-trips metadata with one Notes column and business reference", () => {
-  const exported = bankCashExportRow({ ...base, accountDisplay: "1001 - Test Bank", counterAccountDisplay: "1002 - Other Bank", creditContactDisplay: "AK-MUSHROOMS - C007", paymentMethod: "Cheque", reference: "INV-X", remarks: "Only note", bankCharges: 2, bankChargesAccountDisplay: "5150 - Existing charge ledger", transactionFees: 3, period: "Q3" });
+  const exported = bankCashExportRow({ ...base, accountDisplay: "1001 - Test Bank", counterAccountDisplay: "1002 - Other Bank", creditContactDisplay: "AK-MUSHROOMS - C007", paymentMethod: "Cheque", reference: "INV-X", remarks: "Only note", bankCharges: 2, bankChargesAccountDisplay: "1002 - Other Bank", transactionFees: 3, period: "Q3" });
   assert.equal(Object.keys(exported).filter((key) => /notes|remarks/i.test(key)).length, 1);
   const [parsed] = parseBankCashSheet([Object.keys(exported), Object.values(exported)]);
   const row = prepareBankCash(parsed, accounts, clients);
@@ -167,6 +167,9 @@ test("Excel export round-trips metadata with one Notes column and business refer
   assert.equal(row.creditContactId, 7);
   assert.equal(row.transactionFees, 3);
   assert.equal(row.period, "Q3");
+  // "Bank Charges Account" is where the charges were paid from; they post to the 5150 ledger.
+  assert.equal(row.bankChargesPaidFromAccountId, 2);
+  assert.equal(row.bankChargesAccountId, 3);
   assert.equal(paymentDetails({ paymentDate: "2026-09-07", documentReference: "DOC" }).reference, "DOC");
 });
 

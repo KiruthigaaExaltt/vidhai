@@ -84,7 +84,7 @@ function fixture(snapshot) {
   }
   return { call, rows, reload: () => fixture(data), fail: (name) => { failTable = name; }, decorate: module.exports.decorateHistoryLines, post: module.exports.postJournal };
 }
-const input = { bankCashAccountId: 100, counterAccount: "4100", groupId: 500, bankChargesAccount: "5150", amount: "100", transactionDate: "2026-09-07", reference: "INV-1", creditName: "Client A", debitName: "Client A", clientId: 7, paymentMethod: "UPI", notes: "Payment note", period: "Sep", bankCharges: "5", transactionFees: "2" };
+const input = { bankCashAccountId: 100, counterAccount: "4100", groupId: 500, amount: "100", transactionDate: "2026-09-07", reference: "INV-1", creditName: "Client A", debitName: "Client A", clientId: 7, paymentMethod: "UPI", notes: "Payment note", period: "Sep", bankCharges: "5", transactionFees: "2" };
 
 test("INV-1001 settles with 3000 + 2000 + 5000, three journals and reloaded receipt history", async () => {
   const f = fixture();
@@ -228,7 +228,12 @@ test("Credit, Debit and Transfer approval balance charges and retries do not rep
     const lines = f.rows("journalLinesTable");
     assert.equal(lines.reduce((sum, line) => sum + line.debit - line.credit, 0), 0);
     assert.equal(lines.filter((line) => line.accountCode === "5150").reduce((sum, line) => sum + line.debit, 0), 5);
-    assert.equal(Number(f.rows("chartOfAccountsTable").find((row) => row.id === 100).currentBalance), mode === "Credit" ? 95 : -105);
+    // The 2.00 transaction fee is paid from the same account into the Transaction Fees ledger.
+    const feesLedger = f.rows("chartOfAccountsTable").find((row) => row.systemRole === "transaction_fees");
+    assert.equal(feesLedger?.accountName, "Transaction Fees");
+    assert.equal(feesLedger?.accountType, "Expense");
+    assert.deepEqual(lines.filter((line) => Number(line.accountId) === Number(feesLedger.id)).map((line) => [line.debit, line.credit]), [[2, 0]]);
+    assert.equal(Number(f.rows("chartOfAccountsTable").find((row) => row.id === 100).currentBalance), mode === "Credit" ? 93 : -107);
     await f.call("post", "/bank-cash-transactions/:id/approve", {}, params);
     assert.equal(f.rows("journalEntriesTable").length, 2);
     assert.equal((await f.call("post", "/bank-cash-transactions/:id/reject", { remarks: "No" }, params)).statusCode, 409);
@@ -594,7 +599,7 @@ test("LIVE-BC-CHARGES-FINAL-001 scenario: ₹1,000 credit with ₹50 bank charge
     bankCashAccountId: 38,
     amount: "1000",
     bankCharges: "50",
-    bankChargesAccount: "5150",
+    bankChargesAccount: "31002",
     counterAccount: "4100",
     groupId: 500,
     transactionDate: "2026-09-09",
@@ -648,6 +653,41 @@ test("LIVE-BC-CHARGES-FINAL-001 scenario: ₹1,000 credit with ₹50 bank charge
   const searchRefs = searchRes.body.items.map((item) => item.reference);
   assert.ok(searchRefs.some((r) => r.includes("LIVE-BC-CHARGES-FINAL-001") && r.includes("AUTO:BANKCASH:1")));
   assert.ok(searchRefs.some((r) => r.includes("LIVE-BC-CHARGES-FINAL-001") && r.includes("AUTO:BANKCASH:CHARGES:1")));
+});
+
+test("bank charges: paid-from account defaults to the bank, may be another account, never the Bank Charges ledger", async () => {
+  const f = fixture();
+  f.rows("chartOfAccountsTable").push({ id: 38, organizationId: 1, accountCode: "31002", accountName: "Test Bank Account", accountType: "Asset", isActive: true, currentBalance: 0, openingBalance: 0 });
+  f.rows("chartOfAccountsTable").push({ id: 39, organizationId: 1, accountCode: "31003", accountName: "Other Bank", accountType: "Asset", isActive: true, currentBalance: 0, openingBalance: 0 });
+  const base = { bankCashAccountId: 38, amount: "1000", bankCharges: "50", counterAccount: "4100", groupId: 500, transactionDate: "2026-09-09", mode: "Debit", paymentMethod: "UPI" };
+  // Choosing the Bank Charges ledger itself as the paying account is refused.
+  const refused = await f.call("post", "/bank-cash-transactions", { ...base, reference: "BCX-0", bankChargesPaidFromAccountId: f.rows("chartOfAccountsTable").find((a) => a.accountCode === "5150")?.id ?? "5150" });
+  assert.equal(refused.statusCode, 400);
+  assert.match(refused.body.error, /Bank Charges Account/);
+  // Empty: paid from the entry's own account.
+  const plain = await f.call("post", "/bank-cash-transactions", { ...base, reference: "BCX-1" });
+  assert.equal(plain.statusCode, 201);
+  assert.equal(plain.body.bankChargesPaidFromAccountId, 38);
+  const ledger = f.rows("chartOfAccountsTable").find((a) => a.systemRole === "bank_charges");
+  assert.equal(ledger?.accountCode, "5150");
+  assert.equal(plain.body.bankChargesAccountId, ledger.id);
+  // Another account: the charges journal credits it; the principal stays on the bank.
+  const other = await f.call("post", "/bank-cash-transactions", { ...base, reference: "BCX-2", bankChargesPaidFromAccountId: 39 });
+  assert.equal(other.statusCode, 201);
+  assert.equal((await f.call("post", "/bank-cash-transactions/:id/approve", {}, { id: other.body.id })).statusCode, 200);
+  const journals = f.rows("journalEntriesTable");
+  const main = journals.find((j) => j.sourceType === "Bank Cash Transaction" && Number(j.sourceId) === Number(other.body.id));
+  const charge = journals.find((j) => j.sourceType === "Bank Cash Transaction Charges" && Number(j.sourceId) === Number(other.body.id));
+  const linesOf = (j) => f.rows("journalLinesTable").filter((l) => l.journalEntryId === j.id);
+  assert.equal(linesOf(main).find((l) => Number(l.accountId) === 38)?.credit, 1000);
+  assert.ok(!linesOf(main).some((l) => Number(l.accountId) === ledger.id));
+  assert.equal(linesOf(charge).find((l) => Number(l.accountId) === ledger.id)?.debit, 50);
+  assert.equal(linesOf(charge).find((l) => Number(l.accountId) === 39)?.credit, 50);
+  assert.ok(!linesOf(charge).some((l) => Number(l.accountId) === 38));
+  // The list shows where the charges were paid from.
+  const list = (await f.call("get", "/bank-cash-transactions")).body;
+  assert.match(list.find((row) => row.reference === "BCX-2").bankChargesAccountDisplay, /Other Bank/);
+  assert.match(list.find((row) => row.reference === "BCX-1").bankChargesAccountDisplay, /Test Bank Account/);
 });
 
 test("reconcileBankCashCharges splits legacy combined bank charges journal into separate balanced entries", async () => {
@@ -775,4 +815,18 @@ test("an account with transactions can be renamed (not re-coded); names are uniq
   assert.match(duplicate.body.error, /already exists/);
   const created = await f.call("post", "/coa", { accountCode: "1040", accountName: "CASH ANNUR", accountType: "Asset" });
   assert.equal(created.statusCode, 409);
+});
+
+test("Refresh (POST /reconcile) recalculates stored balances from opening + journal lines and reports corrections", async () => {
+  const f = fixture();
+  const created = await f.call("post", "/bank-cash-transactions", { ...input, bankCharges: "0", transactionFees: "0" });
+  assert.equal((await f.call("post", "/bank-cash-transactions/:id/approve", {}, { id: created.body.id })).statusCode, 200);
+  const bank = f.rows("chartOfAccountsTable").find((row) => row.id === 100);
+  assert.equal(Number(bank.currentBalance), 100);
+  bank.currentBalance = 555; // a balance left wrong by an earlier posting
+  const res = await f.call("post", "/reconcile");
+  assert.equal(res.statusCode, 200);
+  assert.ok(res.body.balancesRecalculated >= 1);
+  assert.deepEqual(res.body.corrected.find((row) => row.id === 100), { id: 100, accountCode: "1099", accountName: "Custom Bank", from: 555, to: 100 });
+  assert.equal(Number(f.rows("chartOfAccountsTable").find((row) => row.id === 100).currentBalance), 100);
 });

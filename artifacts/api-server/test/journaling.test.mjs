@@ -511,9 +511,9 @@ test("9a. Payables payment with TDS and Bank Charges creates balanced journal", 
     paidAmount: 0, adjustedAmount: 0, approvalStatus: "Approved",
   });
 
-  // Payment = 10,000, TDS = 500, Charges = 100
+  // Payment = 10,000, TDS = 500, Charges = 100 (paid from the From Account)
   // Debit: AP 2100 (10000), Bank Charges 5150 (100) = Total Dr 10100
-  // Credit: TDS 5160 (500), Settlement Bank 100 (9600) = Total Cr 10100
+  // Credit: TDS 5160 (500), Bank 100 (9500 to the vendor + 100 charges) = Total Cr 10100
   const res = await f.call("post", "/ap/:id/payment", {
     amount: 10000,
     paymentDate: "2026-09-07",
@@ -522,7 +522,6 @@ test("9a. Payables payment with TDS and Bank Charges creates balanced journal", 
     tdsAmount: 500,
     bankCharges: 100,
     tdsAccountId: tdsAccount,
-    chargesAccountId: chargesAccount,
     paymentId: "tds-ap-01",
   }, { id: 24 });
 
@@ -535,7 +534,7 @@ test("9a. Payables payment with TDS and Bank Charges creates balanced journal", 
   assert.equal(lines.find((l) => l.accountId === apAccountId).debit, 10000);
   assert.equal(lines.find((l) => l.accountId === chargesAccount).debit, 100);
   assert.equal(lines.find((l) => l.accountId === tdsAccount).credit, 500);
-  assert.equal(lines.find((l) => l.accountId === 100).credit, 9600);
+  assert.deepEqual(lines.filter((l) => l.accountId === 100).map((l) => l.credit), [9500, 100]);
 });
 
 test("9b. Receivables receipt with TDS and Bank Charges creates balanced journal", async () => {
@@ -553,8 +552,8 @@ test("9b. Receivables receipt with TDS and Bank Charges creates balanced journal
   });
 
   // Receipt = 10,000, TDS = 500, Charges = 100
-  // Debit: Settlement Bank 100 (9400), TDS 5160 (500), Bank Charges 5150 (100) = Total Dr 10000
-  // Credit: AR 1100 (10000) = Total Cr 10000
+  // Debit: Settlement Bank 100 (9500), TDS 5160 (500), Bank Charges 5150 (100) = Total Dr 10100
+  // Credit: AR 1100 (10000), Bank 100 charges paid from it (100) = Total Cr 10100
   const res = await f.call("post", "/ar/:id/payment", {
     amount: 10000,
     paymentDate: "2026-09-07",
@@ -563,20 +562,74 @@ test("9b. Receivables receipt with TDS and Bank Charges creates balanced journal
     tdsAmount: 500,
     bankCharges: 100,
     tdsAccountId: tdsAccount,
-    chargesAccountId: chargesAccount,
     receiptId: "tds-ar-01",
   }, { id: 12 });
 
   assert.equal(res.statusCode, 201);
   const journal = f.rows("journalEntriesTable").find((row) => row.id === res.body.journalEntryId);
-  assert.equal(journal.totalDebit, 10000);
-  assert.equal(journal.totalCredit, 10000);
+  assert.equal(journal.totalDebit, 10100);
+  assert.equal(journal.totalCredit, 10100);
 
   const lines = f.rows("journalLinesTable").filter((l) => l.journalEntryId === journal.id);
-  assert.equal(lines.find((l) => l.accountId === 100).debit, 9400);
+  assert.deepEqual(lines.filter((l) => l.accountId === 100).map((l) => [l.debit, l.credit]), [[9500, 0], [0, 100]]);
   assert.equal(lines.find((l) => l.accountId === tdsAccount).debit, 500);
   assert.equal(lines.find((l) => l.accountId === chargesAccount).debit, 100);
   assert.equal(lines.find((l) => l.accountId === arAccountId).credit, 10000);
+});
+
+test("9c. Receipt bank charges may be paid from another account, never from the Bank Charges ledger", async () => {
+  const f = fixture();
+  await f.call("get", "/coa");
+  const arAccountId = f.rows("chartOfAccountsTable").find((row) => row.accountCode === "1100").id;
+  const ledger = f.rows("chartOfAccountsTable").find((row) => row.accountCode === "5150").id;
+  const cash = f.rows("chartOfAccountsTable").find((row) => row.accountCode === "1030").id;
+  f.rows("accountsReceivableTable").push({
+    id: 13, organizationId: 1, sourceType: "Manual", entryType: "Invoice",
+    clientId: 1, clientName: "AK-MUSHROOMS", invoiceNumber: "INV-CHG-FROM",
+    invoiceDate: "2026-09-01", dueDate: "2026-09-30", amount: 1000,
+    receivedAmount: 0, adjustedAmount: 0, approvalStatus: "Approved",
+  });
+  const body = { amount: 1000, paymentDate: "2026-09-07", fromAccountId: arAccountId, toAccountId: 100, bankCharges: 20, receiptId: "chg-from-01" };
+  const refused = await f.call("post", "/ar/:id/payment", { ...body, chargesPaidFromAccountId: ledger }, { id: 13 });
+  assert.equal(refused.statusCode, 400);
+  assert.match(refused.body.error, /Bank Charges Account/);
+  const res = await f.call("post", "/ar/:id/payment", { ...body, chargesPaidFromAccountId: cash }, { id: 13 });
+  assert.equal(res.statusCode, 201);
+  const lines = f.rows("journalLinesTable").filter((l) => l.journalEntryId === res.body.journalEntryId);
+  assert.deepEqual(lines.filter((l) => l.accountId === 100).map((l) => [l.debit, l.credit]), [[1000, 0]]);
+  assert.deepEqual(lines.filter((l) => l.accountId === cash).map((l) => [l.debit, l.credit]), [[0, 20]]);
+  assert.deepEqual(lines.filter((l) => l.accountId === ledger).map((l) => [l.debit, l.credit]), [[20, 0]]);
+  assert.equal(lines.find((l) => l.accountId === arAccountId).credit, 1000);
+  assert.equal(f.rows("accountsReceivableTable").find((row) => row.id === 13).receivedAmount, 1000);
+  assert.equal(res.body.payment.chargesPaidFromAccountId, cash);
+});
+
+test("9d. Transaction fees post to the system Transaction Fees ledger, paid from the payment's account", async () => {
+  const f = fixture();
+  await f.call("get", "/coa");
+  const fees = f.rows("chartOfAccountsTable").filter((row) => row.systemRole === "transaction_fees");
+  assert.equal(fees.length, 1, "coa() keeps exactly one Transaction Fees ledger");
+  await f.call("get", "/coa");
+  assert.equal(f.rows("chartOfAccountsTable").filter((row) => row.systemRole === "transaction_fees").length, 1);
+  const ledger = fees[0].id;
+  const apAccountId = f.rows("chartOfAccountsTable").find((row) => row.accountCode === "2100").id;
+  const arAccountId = f.rows("chartOfAccountsTable").find((row) => row.accountCode === "1100").id;
+  f.rows("accountsPayableTable").push({ id: 25, organizationId: 1, sourceType: "Manual", entryType: "Bill", vendorId: 2, vendorName: "Supplier Spores", billNumber: "BILL-FEE", billDate: "2026-09-01", dueDate: "2026-09-30", amount: 1000, paidAmount: 0, adjustedAmount: 0, approvalStatus: "Approved" });
+  f.rows("accountsReceivableTable").push({ id: 14, organizationId: 1, sourceType: "Manual", entryType: "Invoice", clientId: 1, clientName: "AK-MUSHROOMS", invoiceNumber: "INV-FEE", invoiceDate: "2026-09-01", dueDate: "2026-09-30", amount: 1000, receivedAmount: 0, adjustedAmount: 0, approvalStatus: "Approved" });
+  const paid = await f.call("post", "/ap/:id/payment", { amount: 1000, paymentDate: "2026-09-07", fromAccountId: 100, toAccountId: apAccountId, transactionFees: 7, paymentId: "fee-ap-01" }, { id: 25 });
+  assert.equal(paid.statusCode, 201);
+  const apLines = f.rows("journalLinesTable").filter((l) => l.journalEntryId === paid.body.journalEntryId);
+  assert.deepEqual(apLines.filter((l) => l.accountId === 100).map((l) => l.credit), [1000, 7]);
+  assert.deepEqual(apLines.filter((l) => l.accountId === ledger).map((l) => l.debit), [7]);
+  assert.equal(f.rows("accountsPayableTable").find((row) => row.id === 25).paidAmount, 1000, "fees do not touch the bill");
+  const received = await f.call("post", "/ar/:id/payment", { amount: 1000, paymentDate: "2026-09-07", fromAccountId: arAccountId, toAccountId: 100, transactionFees: 3, receiptId: "fee-ar-01" }, { id: 14 });
+  assert.equal(received.statusCode, 201);
+  const arLines = f.rows("journalLinesTable").filter((l) => l.journalEntryId === received.body.journalEntryId);
+  assert.deepEqual(arLines.filter((l) => l.accountId === 100).map((l) => [l.debit, l.credit]), [[1000, 0], [0, 3]]);
+  assert.deepEqual(arLines.filter((l) => l.accountId === ledger).map((l) => l.debit), [3]);
+  assert.equal(f.rows("accountsReceivableTable").find((row) => row.id === 14).receivedAmount, 1000, "fees do not touch the invoice");
+  // The ledger is a system account: it cannot be deleted.
+  assert.equal((await f.call("delete", "/coa/:id", {}, { id: ledger })).statusCode, 409);
 });
 
 // ==================================================

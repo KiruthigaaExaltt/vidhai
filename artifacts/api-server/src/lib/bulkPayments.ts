@@ -28,6 +28,8 @@ export type BulkAccounts = {
   controlAccountId: number;
   tdsAccountId?: number | null;
   chargesAccountId?: number | null;
+  // Where the bank charges are paid from; the settlement account when empty.
+  chargesPaidFromAccountId?: number | null;
 };
 export type BulkLine = { accountId: number; debit: number; credit: number; memo: string; metadata?: Record<string, unknown> };
 
@@ -138,20 +140,30 @@ export function buildBulkJournalLines(kind: BulkKind, accounts: BulkAccounts, al
     : [];
   if (totals.tds > 0 && !accounts.tdsAccountId) throw httpError("The TDS account is not configured");
   if (totals.charges > 0 && !accounts.chargesAccountId) throw httpError("The bank-charge account is not configured");
+  // Bank charges are their own pair of lines (Dr charges ledger, Cr the account
+  // they were paid from), so the account history shows them apart from the
+  // party's amount and the control account is untouched by them.
+  const chargeLines: BulkLine[] = totals.charges > 0
+    ? [
+      { accountId: accounts.chargesAccountId!, debit: totals.charges, credit: 0, memo: "Bank charges" },
+      { accountId: accounts.chargesPaidFromAccountId || accounts.settlementAccountId, debit: 0, credit: totals.charges, memo: "Bank charges" },
+    ]
+    : [];
   if (kind === "customer") {
     const net = round2(totals.total - totals.tds - totals.charges);
     if (net < 0) throw httpError("TDS and bank charges cannot exceed the receipt");
-    if (net > 0) lines.push({ accountId: accounts.settlementAccountId, debit: net, credit: 0, memo: "Bulk receipt" });
+    const received = round2(totals.total - totals.tds);
+    if (received > 0) lines.push({ accountId: accounts.settlementAccountId, debit: received, credit: 0, memo: "Bulk receipt" });
     if (totals.tds > 0) lines.push({ accountId: accounts.tdsAccountId!, debit: totals.tds, credit: 0, memo: "TDS" });
-    if (totals.charges > 0) lines.push({ accountId: accounts.chargesAccountId!, debit: totals.charges, credit: 0, memo: "Bank charges" });
-    lines.push(...controlLines, ...advanceLine);
+    lines.push(...controlLines, ...advanceLine, ...chargeLines);
   } else {
     const net = round2(totals.total + totals.charges - totals.tds);
     if (net < 0) throw httpError("TDS cannot exceed the payment");
     lines.push(...controlLines, ...advanceLine);
-    if (totals.charges > 0) lines.push({ accountId: accounts.chargesAccountId!, debit: totals.charges, credit: 0, memo: "Bank charges" });
     if (totals.tds > 0) lines.push({ accountId: accounts.tdsAccountId!, debit: 0, credit: totals.tds, memo: "TDS" });
-    if (net > 0) lines.push({ accountId: accounts.settlementAccountId, debit: 0, credit: net, memo: "Bulk payment" });
+    const paid = round2(totals.total - totals.tds);
+    if (paid > 0) lines.push({ accountId: accounts.settlementAccountId, debit: 0, credit: paid, memo: "Bulk payment" });
+    lines.push(...chargeLines);
   }
   const debit = round2(lines.reduce((sum, line) => sum + line.debit, 0));
   const credit = round2(lines.reduce((sum, line) => sum + line.credit, 0));

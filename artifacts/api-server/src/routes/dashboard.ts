@@ -141,7 +141,16 @@ router.get("/business-metrics", async (req, res) => {
 router.get("/summary", async (_req, res) => {
   const allBatches = await db.select().from(batchesTable);
   const activeBatches = allBatches.filter((b) => b.status === "active").length;
-  const pendingQualityChecks = allBatches.filter((b) => b.currentStage === "QUALITY_CHECK" && b.status === "active").length;
+  // QC is due once Bulk Chamber is completed and no QC step is recorded yet.
+  // Batches still in the older QUALITY_CHECK stage count as well.
+  const qcLogs = await db.select().from(stageLogsTable).where(eq(stageLogsTable.stage, "QUALITY_CHECK"));
+  const checkedBatchIds = new Set(qcLogs.filter((log) => log.exitedAt != null).map((log) => log.batchId));
+  const pendingQualityChecks = allBatches.filter(
+    (b) =>
+      b.status === "active" &&
+      (b.currentStage === "QUALITY_CHECK" ||
+        (b.currentStage === "BULK_CHAMBER" && b.stageCompletedAt != null && !b.qcCompletedAt && !checkedBatchIds.has(b.id))),
+  ).length;
 
   const now = new Date();
   const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);

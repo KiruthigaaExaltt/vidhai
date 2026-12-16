@@ -22,8 +22,9 @@ import {
   annurSpawnUsagesTable,
   chamberReadingsTable,
 } from "@workspace/db";
-import { eq, and, desc, ilike, gte } from "@workspace/db";
-import { paginateQuery, paginatedResponse } from "../lib/pagination";
+import { eq, and, desc, ilike, gte, inArray, isNull, modelFor } from "@workspace/db";
+import { paginateQuery, paginatedResponse, wantsPage } from "../lib/pagination";
+import { annurBatchPlacementAt, annurStageIntervals, intervalAt } from "../lib/annurReadings";
 import {
   annurDispatchPostingKey,
   isAvailableChamber,
@@ -116,6 +117,18 @@ function formatBatch(b: any, locationCode: string, createdByName: string) {
     createdAt: b.createdAt,
     createdByName,
     stageEnteredAt: b.stageEnteredAt,
+    // Set while the batch waits for the next stage to be started manually.
+    stageCompletedAt: b.stageCompletedAt ?? null,
+    waitingForStage:
+      b.status === "active" && b.stageCompletedAt
+        ? nextAnnurStage(b.currentStage)
+        : null,
+    qcCompletedAt: b.qcCompletedAt ?? null,
+    qcDue:
+      b.status === "active" &&
+      b.currentStage === "BULK_CHAMBER" &&
+      !!b.stageCompletedAt &&
+      !b.qcCompletedAt,
     startedAt: b.initializedAt ?? fallbackStartedAt,
     completedAt: b.status === "dispatched" ? b.stageEnteredAt : null,
     alertLevel: b.alertLevel,
@@ -124,56 +137,78 @@ function formatBatch(b: any, locationCode: string, createdByName: string) {
 
 // ── Batch list ────────────────────────────────────────────────────────────────
 router.get("/", async (req, res) => {
-  const { locationId, stage, status, search, from, to } = req.query as Record<
-    string,
-    string | undefined
-  >;
+  const { locationId, stage, status, search, from, to, progress } =
+    req.query as Record<string, string | undefined>;
 
-  const rows = await db
-    .select({
-      batch: batchesTable,
-      locationCode: locationsTable.code,
-      createdByName: usersTable.displayName,
-    })
-    .from(batchesTable)
-    .innerJoin(locationsTable, eq(batchesTable.locationId, locationsTable.id))
-    .leftJoin(usersTable, eq(batchesTable.createdByUserId, usersTable.id))
-    .orderBy(desc(batchesTable.createdAt));
+  // Filter, sort and page in MongoDB rather than loading every batch.
+  const filter: Record<string, any> = {};
+  if (locationId) filter.locationId = Number(locationId);
+  if (stage) filter.currentStage = stage;
+  if (status) filter.status = status;
+  if (search?.trim())
+    filter.batchCode = { $regex: escapeRegex(search.trim().slice(0, 100)), $options: "i" };
+  const createdAt: Record<string, Date> = {};
+  if (from && !Number.isNaN(new Date(from).getTime())) createdAt.$gte = new Date(from);
+  if (to && !Number.isNaN(new Date(`${to}T23:59:59.999`).getTime()))
+    createdAt.$lte = new Date(`${to}T23:59:59.999`);
+  if (Object.keys(createdAt).length) filter.createdAt = createdAt;
+  // progress=waiting: stage completed, next stage not started yet.
+  // progress=qc_due: Bulk Chamber completed and Quality Check not recorded.
+  // progress=in_stage: a stage is running.
+  if (progress === "waiting") Object.assign(filter, { status: "active", stageCompletedAt: { $ne: null } });
+  if (progress === "qc_due")
+    Object.assign(filter, {
+      status: "active",
+      currentStage: "BULK_CHAMBER",
+      stageCompletedAt: { $ne: null },
+      qcCompletedAt: null,
+    });
+  if (progress === "in_stage")
+    Object.assign(filter, { status: "active", stageCompletedAt: null, currentStage: { $ne: "COMPLETED" } });
 
-  let filtered = rows;
-  if (locationId)
-    filtered = filtered.filter(
-      (r) => String(r.batch.locationId) === locationId,
-    );
-  if (stage) filtered = filtered.filter((r) => r.batch.currentStage === stage);
-  if (status) filtered = filtered.filter((r) => r.batch.status === status);
-  if (search)
-    filtered = filtered.filter((r) =>
-      String(r.batch.batchCode).toLowerCase().includes(search.toLowerCase()),
-    );
-  if (from)
-    filtered = filtered.filter(
-      (r) => new Date(r.batch.createdAt) >= new Date(from),
-    );
-  if (to)
-    filtered = filtered.filter(
-      (r) => new Date(r.batch.createdAt) <= new Date(`${to}T23:59:59.999`),
-    );
-  const formatted = filtered.map((r) =>
-    formatBatch(r.batch, r.locationCode, r.createdByName ?? "System"),
-  );
-  // Keep the unpaginated contract for small lookup consumers that do not request paging.
-  if (req.query.skip === undefined && req.query.limit === undefined)
-    return res.json(formatted);
+  const Model = modelFor(batchesTable);
+  const paged = wantsPage(req.query);
   const pagination = paginateQuery(req.query);
-  return res.json(
-    paginatedResponse(
-      formatted.slice(pagination.skip, pagination.skip + pagination.limit),
-      formatted.length,
-      pagination,
-    ),
-  );
+  let query = Model.find(filter).sort({ createdAt: -1, id: -1 });
+  if (paged) query = query.skip(pagination.skip).limit(pagination.limit);
+  const [totalCount, docs] = await Promise.all([
+    paged ? Model.countDocuments(filter) : Promise.resolve(0),
+    query.lean({ getters: true }),
+  ]);
+  const batches = (docs as any[]).map(({ _id, __v, ...batch }) => batch);
+
+  const locationIds = [...new Set(batches.map((b) => Number(b.locationId)))];
+  const userIds = [
+    ...new Set(batches.map((b) => Number(b.createdByUserId)).filter(Boolean)),
+  ];
+  const [locations, users] = await Promise.all([
+    locationIds.length
+      ? db.select().from(locationsTable).where(inArray(locationsTable.id, locationIds))
+      : Promise.resolve([]),
+    userIds.length
+      ? db.select().from(usersTable).where(inArray(usersTable.id, userIds))
+      : Promise.resolve([]),
+  ]);
+  const locationCodes = new Map(locations.map((l: any) => [Number(l.id), l.code]));
+  const userNames = new Map(users.map((u: any) => [Number(u.id), u.displayName]));
+  const formatted = batches
+    // Matches the former inner join: a batch without a location is not listed.
+    .filter((b) => locationCodes.has(Number(b.locationId)))
+    .map((b) =>
+      formatBatch(
+        b,
+        locationCodes.get(Number(b.locationId)) ?? "",
+        userNames.get(Number(b.createdByUserId)) ?? "System",
+      ),
+    );
+  // Keep the unpaginated contract for small lookup consumers that do not request paging.
+  if (!paged) return res.json(formatted);
+  return res.json(paginatedResponse(formatted, totalCount, pagination));
 });
+
+function escapeRegex(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 // ── Create batch ──────────────────────────────────────────────────────────────
 router.post("/", async (req, res) => {
@@ -457,23 +492,31 @@ router.get("/:id", async (req, res) => {
       : [],
   }));
 
+  const stageIntervals = annurStageIntervals(
+    row.batch,
+    stageLogs.map(({ sl }) => sl),
+  );
   return res.json({
     ...formatBatch(row.batch, row.locationCode, row.createdByName ?? "System"),
     materials: formattedMaterials,
     stageLogs: formattedLogs,
     environmentReadings: environmentalReadings.map(({ reading, chamberName, recordedByName }) => {
       const recordedAt = new Date(reading.recordedAt);
-      const stage = [...formattedLogs]
-        .reverse()
-        .find((log) =>
-          recordedAt >= new Date(log.enteredAt) &&
-          (!log.exitedAt || recordedAt <= new Date(log.exitedAt)),
-        )?.stage ?? null;
+      // A reading belongs to the stage running at its time, including the
+      // wait after that stage is completed (the same rule used when it was
+      // filed). QC is a quick step, not a stage.
+      const interval = intervalAt(stageIntervals, recordedAt);
+      const stageLog = interval
+        ? stageLogs.find(({ sl }) => sl.stage === interval.stage)?.sl
+        : undefined;
       return {
         id: reading.id,
-        chamberId: reading.chamberId,
-        chamberName: chamberName ?? "Unknown chamber",
-        stage,
+        chamberId: reading.chamberId ?? null,
+        chamberName: chamberName ?? null,
+        stage: interval?.stage ?? null,
+        // Logged after the stage was completed, before the next one started.
+        duringWait:
+          !!stageLog?.exitedAt && recordedAt >= new Date(stageLog.exitedAt),
         temperatureCelsius: reading.temperatureCelsius != null ? Number(reading.temperatureCelsius) : null,
         nh3Ppm: reading.nh3Ppm != null ? Number(reading.nh3Ppm) : null,
         co2Percent: reading.co2Percent != null ? Number(reading.co2Percent) : null,
@@ -507,27 +550,27 @@ router.get("/:id", async (req, res) => {
 });
 
 // ── Update batch metadata ─────────────────────────────────────────────────────
-router.patch("/:id", async (req, res) => {
-  const {
-    status,
-    targetBags,
-    actualBags,
-    dispatchLocationId,
-    spawnEntryId,
-    notes,
-    spawnBatchRef,
-    spawnBatchType,
-  } = req.body;
+// Only descriptive fields can be edited here. Status, produced bags and spawn
+// details change only through the stage actions, which post stock correctly.
+const EDITABLE_BATCH_FIELDS = new Set(["notes", "targetBags"]);
+router.patch("/:id", requireAuth, async (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const rejected = Object.keys(body).filter((key) => !EDITABLE_BATCH_FIELDS.has(key));
+  if (rejected.length)
+    return res.status(400).json({
+      error: `These fields cannot be edited directly: ${rejected.join(", ")}. Use the batch stage actions instead.`,
+    });
   const updates: Record<string, unknown> = {};
-  if (status !== undefined) updates.status = status;
-  if (targetBags !== undefined) updates.targetBags = targetBags;
-  if (actualBags !== undefined) updates.actualBags = actualBags;
-  if (dispatchLocationId !== undefined)
-    updates.dispatchLocationId = dispatchLocationId;
-  if (spawnEntryId !== undefined) updates.spawnEntryId = spawnEntryId;
-  if (notes !== undefined) updates.notes = notes;
-  if (spawnBatchRef !== undefined) updates.spawnBatchRef = spawnBatchRef;
-  if (spawnBatchType !== undefined) updates.spawnBatchType = spawnBatchType;
+  if (body.notes !== undefined)
+    updates.notes = typeof body.notes === "string" && body.notes.trim() ? body.notes.trim() : null;
+  if (body.targetBags !== undefined) {
+    const target = body.targetBags === null || body.targetBags === "" ? null : Number(body.targetBags);
+    if (target !== null && !(Number.isInteger(target) && target > 0))
+      return res.status(400).json({ error: "Target bags must be a positive whole number" });
+    updates.targetBags = target;
+  }
+  if (!Object.keys(updates).length)
+    return res.status(400).json({ error: "Nothing to update" });
 
   const [batch] = await db
     .update(batchesTable)
@@ -555,6 +598,69 @@ router.patch("/:id", async (req, res) => {
 });
 
 // ── Delete batch ──────────────────────────────────────────────────────────────
+// Consumed stock is never given back: once consumed, always consumed. Spawn
+// Vault transactions, material consumption and produced grow bags stay on
+// record; only the batch and its own history are removed. When anything was
+// consumed or produced, the caller must confirm with ?confirm=consumed.
+async function batchDeletionImpact(batch: typeof batchesTable.$inferSelect) {
+  const batchId = Number(batch.id);
+  const [materials, [spawnUsage]] = await Promise.all([
+    db
+      .select({ bm: batchMaterialsTable, materialName: materialsTable.name, unit: materialsTable.unit })
+      .from(batchMaterialsTable)
+      .innerJoin(materialsTable, eq(batchMaterialsTable.materialId, materialsTable.id))
+      .where(eq(batchMaterialsTable.batchId, batchId)),
+    db
+      .select()
+      .from(annurSpawnUsagesTable)
+      .where(eq(annurSpawnUsagesTable.batchId, batchId))
+      .limit(1),
+  ]);
+  const spawnSources = spawnUsage
+    ? [
+        {
+          sourceType: spawnUsage.sourceTypeSnapshot,
+          reference:
+            spawnUsage.sourceReferenceSnapshot || spawnUsage.supplierLotSnapshot || spawnUsage.strainNameSnapshot,
+          quantityKg: Number(spawnUsage.quantityUsedKg),
+        },
+        ...(spawnUsage.additionalSourcesJson ? JSON.parse(spawnUsage.additionalSourcesJson) : []).map(
+          (source: any) => ({
+            sourceType: source.sourceTypeSnapshot,
+            reference: source.sourceReferenceSnapshot || source.supplierLotSnapshot || source.strainNameSnapshot,
+            quantityKg: Number(source.quantityUsedKg),
+          }),
+        ),
+      ]
+    : [];
+  const consumedMaterials = materials.map(({ bm, materialName, unit }) => ({
+    materialName,
+    unit: unit ?? "kg",
+    quantity: Number(bm.wetWeightKg),
+  }));
+  const producedBags = batch.status === "dispatched" ? Number(batch.actualBags ?? 0) : 0;
+  return {
+    batchCode: batch.batchCode,
+    status: batch.status,
+    spawnSources,
+    spawnTotalKg: spawnSources.reduce((sum, source) => sum + source.quantityKg, 0),
+    consumedMaterials,
+    producedBags,
+    requiresConfirmation:
+      spawnSources.length > 0 || consumedMaterials.length > 0 || producedBags > 0,
+  };
+}
+
+router.get("/:id/deletion-impact", requireAuth, async (req, res) => {
+  const [batch] = await db
+    .select()
+    .from(batchesTable)
+    .where(eq(batchesTable.id, Number(req.params.id)))
+    .limit(1);
+  if (!batch) return res.status(404).json({ error: "Batch not found" });
+  return res.json(await batchDeletionImpact(batch));
+});
+
 router.delete("/:id", requireAuth, async (req, res) => {
   const batchId = Number(req.params.id);
   const [batch] = await db
@@ -563,16 +669,24 @@ router.delete("/:id", requireAuth, async (req, res) => {
     .where(eq(batchesTable.id, batchId))
     .limit(1);
   if (!batch) return res.status(404).json({ error: "Batch not found" });
-  await db
-    .update(chambersTable)
-    .set({ currentBatchId: null, status: "idle" })
-    .where(eq(chambersTable.currentBatchId, batchId));
-  // Stage logs cascade on delete (FK onDelete: cascade)
-  await db
-    .delete(batchMaterialsTable)
-    .where(eq(batchMaterialsTable.batchId, batchId));
-  await db.delete(stageLogsTable).where(eq(stageLogsTable.batchId, batchId));
-  await db.delete(batchesTable).where(eq(batchesTable.id, batchId));
+  const impact = await batchDeletionImpact(batch);
+  if (impact.requiresConfirmation && req.query.confirm !== "consumed")
+    return res.status(409).json({
+      error:
+        "This batch has consumed stock. Confirm the deletion: consumed quantities are not returned to stock.",
+      impact,
+    });
+  await db.transaction(async (tx) => {
+    await tx
+      .update(chambersTable)
+      .set({ currentBatchId: null, status: "idle" })
+      .where(eq(chambersTable.currentBatchId, batchId));
+    // Materials, stage logs and readings cascade with the batch. Spawn usage,
+    // vault transactions and inventory movements are kept as consumed.
+    await tx.delete(batchMaterialsTable).where(eq(batchMaterialsTable.batchId, batchId));
+    await tx.delete(stageLogsTable).where(eq(stageLogsTable.batchId, batchId));
+    await tx.delete(batchesTable).where(eq(batchesTable.id, batchId));
+  });
   return res.status(204).send();
 });
 
@@ -629,27 +743,287 @@ router.post("/:id/assign-chamber", requireAuth, async (req, res) => {
       .json({ error: "The selected Bulk chamber is no longer available" });
   await db
     .update(batchesTable)
-    .set({ bulkChamberId: updated.id })
+    .set({ bulkChamberId: updated.id, currentChamberId: updated.id })
     .where(eq(batchesTable.id, batchId));
+  // Record the chamber on the stage too, so readings logged in this chamber
+  // are matched to this batch by date.
+  await db
+    .update(stageLogsTable)
+    .set({
+      chamberId: updated.id,
+      chamberNameSnapshot: updated.name,
+      chamberTypeSnapshot: updated.chamberType,
+    })
+    .where(
+      and(
+        eq(stageLogsTable.batchId, batchId),
+        eq(stageLogsTable.stage, "BULK_CHAMBER"),
+      ),
+    );
   return res.json(updated);
 });
-// ── Advance stage ─────────────────────────────────────────────────────────────
-router.post("/:id/advance", requireAuth, async (req, res) => {
+// ── Stage flow ────────────────────────────────────────────────────────────────
+// A stage is completed and the next one is started as two separate actions.
+// Between them the batch is "waiting" (stageCompletedAt is set): it keeps its
+// chamber so temperature readings can still be logged against it. Quality
+// Check is a quick step recorded while waiting after Bulk Chamber; it has no
+// start/completion dates of its own. The Spawn Vault source is chosen when
+// Spawn Mixing is started, which is when the vendor delivers the spawn.
+
+/** The stage a batch moves to after its current stage. QC is not a stage. */
+function nextAnnurStage(currentStage: string): string | null {
+  if (currentStage === "BULK_CHAMBER" || currentStage === "QUALITY_CHECK")
+    return "SPAWN_MIXING";
+  const index = ANNUR_STAGES.indexOf(currentStage);
+  return index >= 0 ? (ANNUR_STAGES[index + 1] ?? null) : null;
+}
+
+const STALE_BATCH_ERROR =
+  "This batch was just updated by someone else. Refresh the page and try again.";
+// Allowance for clock differences between the device and the server.
+const FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
+
+function formatIstDateTime(value: Date | string) {
+  return new Date(value).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
+}
+
+async function storeVerificationImages(value: unknown): Promise<string[]> {
+  // Verification photos are optional. Preserve any supplied photos in history.
+  const submitted = Array.isArray(value) ? value.filter(Boolean).slice(0, 2) : [];
+  return Promise.all(submitted.map(saveAnnurVerificationImage));
+}
+
+async function respondWithBatch(
+  res: any,
+  batch: typeof batchesTable.$inferSelect,
+  userId: number,
+  extra: Record<string, unknown> = {},
+) {
+  const [loc] = await db
+    .select()
+    .from(locationsTable)
+    .where(eq(locationsTable.id, batch.locationId))
+    .limit(1);
+  const [user] = await db
+    .select()
+    .from(usersTable)
+    .where(eq(usersTable.id, userId))
+    .limit(1);
+  return res.json({
+    ...formatBatch(batch, loc?.code ?? "", user?.displayName ?? "System"),
+    ...extra,
+  });
+}
+
+async function findQualityCheckLog(batchId: number) {
+  const logs = await db
+    .select()
+    .from(stageLogsTable)
+    .where(
+      and(
+        eq(stageLogsTable.batchId, batchId),
+        eq(stageLogsTable.stage, "QUALITY_CHECK"),
+      ),
+    );
+  return logs.find((log) => log.exitedAt != null) ?? logs[0] ?? null;
+}
+
+// ── Complete the current stage ────────────────────────────────────────────────
+router.post("/:id/advance/complete", requireAuth, async (req, res) => {
+  const batchId = Number(req.params.id);
+  const { notes, verificationImages, producedBags, completedAt } = req.body;
+  const userId = (req.session as any).userId;
+
+  const [batch] = await db
+    .select()
+    .from(batchesTable)
+    .where(eq(batchesTable.id, batchId))
+    .limit(1);
+  if (!batch) return res.status(404).json({ error: "Batch not found" });
+  if (batch.status !== "active" || batch.currentStage === "COMPLETED")
+    return res.status(409).json({ error: "This batch is no longer in production" });
+  if (batch.stageCompletedAt)
+    return res.status(409).json({
+      error: "This stage is already completed. Start the next stage to continue.",
+    });
+
+  const exitedAt = resolveProductionDateTime(completedAt);
+  if (!exitedAt)
+    return res.status(400).json({ error: "Stage completion date and time is invalid" });
+  // Any past or future date is allowed; it only has to follow the stage start.
+  const dateError = chronologyError(
+    exitedAt,
+    batch.stageEnteredAt ?? batch.initializedAt,
+    "Stage completion date and time",
+  );
+  if (dateError) return res.status(400).json({ error: dateError });
+
+  const isDispatchCompletion = batch.currentStage === "DISPATCH";
+  // Dispatch adds grow bags to stock, so it cannot be dated in the future.
+  if (isDispatchCompletion && exitedAt.getTime() > Date.now() + FUTURE_TOLERANCE_MS)
+    return res.status(400).json({
+      error: "Dispatch cannot be recorded with a future date and time, because it adds grow bags to stock.",
+    });
+  const produced = isDispatchCompletion ? validateProducedBags(producedBags) : null;
+  if (produced && !produced.ok)
+    return res.status(400).json({ error: produced.error });
+
+  let storedVerificationImages: string[];
+  try {
+    storedVerificationImages = await storeVerificationImages(verificationImages);
+  } catch (error: any) {
+    return res.status(400).json({
+      error: error?.message || "Failed to store verification photos",
+    });
+  }
+
+  let updated: typeof batchesTable.$inferSelect;
+  try {
+    updated = await db.transaction(async (tx) => {
+      // Claim the batch first: only one request can complete this stage. A
+      // concurrent request conflicts here and then finds nothing to claim.
+      const [claimed] = await tx
+        .update(batchesTable)
+        .set({ stageCompletedAt: exitedAt })
+        .where(
+          and(
+            eq(batchesTable.id, batchId),
+            eq(batchesTable.status, "active"),
+            eq(batchesTable.currentStage, batch.currentStage),
+            isNull(batchesTable.stageCompletedAt),
+          ),
+        )
+        .returning();
+      if (!claimed) throw new Error(STALE_BATCH_ERROR);
+      await tx
+        .update(stageLogsTable)
+        .set({
+          exitedAt,
+          completedByUserId: userId,
+          notes: notes ?? null,
+          verificationImages: JSON.stringify(storedVerificationImages),
+        })
+        .where(
+          and(
+            eq(stageLogsTable.batchId, batchId),
+            eq(stageLogsTable.stage, batch.currentStage),
+          ),
+        );
+
+      if (!(isDispatchCompletion && produced?.ok)) return claimed;
+      const batchUpdates: Record<string, unknown> = {};
+      {
+        // Dispatch is the last stage: the batch is finished, not waiting.
+        await postAnnurDispatchInventory(tx, batch, produced.producedBags, exitedAt, userId);
+        await tx
+          .update(chambersTable)
+          .set({ currentBatchId: null, status: "idle" })
+          .where(eq(chambersTable.currentBatchId, batchId));
+        await tx.insert(stageLogsTable).values({
+          batchId,
+          stage: "COMPLETED",
+          enteredAt: exitedAt,
+          enteredByUserId: userId,
+        });
+        Object.assign(batchUpdates, {
+          currentStage: "COMPLETED",
+          stageEnteredAt: exitedAt,
+          stageCompletedAt: null,
+          currentChamberId: null,
+          status: "dispatched",
+          actualBags: produced.producedBags,
+        });
+      }
+      const [row] = await tx
+        .update(batchesTable)
+        .set(batchUpdates)
+        .where(eq(batchesTable.id, batchId))
+        .returning();
+      return row;
+    });
+  } catch (error: any) {
+    return res.status(409).json({ error: error?.message || "Unable to complete stage" });
+  }
+  return respondWithBatch(res, updated, userId, { completedStage: batch.currentStage });
+});
+
+// ── Quality Check: a quick step after Bulk Chamber (note + photos only) ───────
+router.post("/:id/advance/qc", requireAuth, async (req, res) => {
+  const batchId = Number(req.params.id);
+  const { notes, verificationImages } = req.body;
+  const userId = (req.session as any).userId;
+
+  const [batch] = await db
+    .select()
+    .from(batchesTable)
+    .where(eq(batchesTable.id, batchId))
+    .limit(1);
+  if (!batch) return res.status(404).json({ error: "Batch not found" });
+  if (batch.currentStage !== "BULK_CHAMBER" || !batch.stageCompletedAt)
+    return res.status(409).json({
+      error: "Complete the Bulk Chamber stage before recording Quality Check",
+    });
+  if (await findQualityCheckLog(batchId))
+    return res.status(409).json({ error: "Quality Check is already recorded for this batch" });
+
+  let storedVerificationImages: string[];
+  try {
+    storedVerificationImages = await storeVerificationImages(verificationImages);
+  } catch (error: any) {
+    return res.status(400).json({
+      error: error?.message || "Failed to store verification photos",
+    });
+  }
+  // QC has no date of its own. It is placed inside the wait after Bulk
+  // Chamber: now, or the Bulk Chamber completion if that is dated later.
+  // Starting Spawn Mixing with an earlier date pulls it back (see /start).
+  const bulkCompletedAt = new Date(batch.stageCompletedAt);
+  const checkedAt = new Date(Math.max(Date.now(), bulkCompletedAt.getTime()));
+  let updated: typeof batchesTable.$inferSelect;
+  try {
+    updated = await db.transaction(async (tx) => {
+      const [claimed] = await tx
+        .update(batchesTable)
+        .set({ qcCompletedAt: checkedAt })
+        .where(
+          and(
+            eq(batchesTable.id, batchId),
+            eq(batchesTable.currentStage, "BULK_CHAMBER"),
+            eq(batchesTable.stageCompletedAt, bulkCompletedAt),
+            isNull(batchesTable.qcCompletedAt),
+          ),
+        )
+        .returning();
+      if (!claimed) throw new Error(STALE_BATCH_ERROR);
+      await tx.insert(stageLogsTable).values({
+        batchId,
+        stage: "QUALITY_CHECK",
+        enteredAt: checkedAt,
+        exitedAt: checkedAt,
+        enteredByUserId: userId,
+        completedByUserId: userId,
+        notes: typeof notes === "string" && notes.trim() ? notes.trim() : null,
+        verificationImages: JSON.stringify(storedVerificationImages),
+      });
+      return claimed;
+    });
+  } catch (error: any) {
+    return res.status(409).json({ error: error?.message || "Unable to record Quality Check" });
+  }
+  return respondWithBatch(res, updated, userId, { completedStage: "QUALITY_CHECK" });
+});
+
+// ── Start the next stage (manual) ─────────────────────────────────────────────
+router.post("/:id/advance/start", requireAuth, async (req, res) => {
   const batchId = Number(req.params.id);
   const {
     nextStage,
-    notes,
-    spawnBatchRef,
-    spawnBatchType,
-    verificationImages,
     chamberId,
-    turnChamberId,
-    producedBags,
+    spawnBatchType,
     spawnEntryId,
     spawnQuantityUsed,
     spawnUsages,
-    completedAt,
-    nextEnteredAt: requestedNextEnteredAt,
+    startedAt,
   } = req.body;
   const userId = (req.session as any).userId;
 
@@ -659,70 +1033,54 @@ router.post("/:id/advance", requireAuth, async (req, res) => {
     .where(eq(batchesTable.id, batchId))
     .limit(1);
   if (!batch) return res.status(404).json({ error: "Batch not found" });
-  const exitedAt = resolveProductionDateTime(completedAt);
-  if (!exitedAt)
-    return res.status(400).json({ error: "Stage completion date and time is invalid" });
-  const dateError = chronologyError(
-    exitedAt,
-    batch.stageEnteredAt ?? batch.initializedAt,
-    "Stage completion date and time",
-  );
-  if (dateError) return res.status(400).json({ error: dateError });
-  const [latestStageReading] = await db
-    .select()
-    .from(chamberReadingsTable)
-    .where(
-      and(
-        eq(chamberReadingsTable.batchId, batchId),
-        gte(chamberReadingsTable.recordedAt, batch.stageEnteredAt ?? batch.initializedAt),
-      ),
-    )
-    .orderBy(desc(chamberReadingsTable.recordedAt))
-    .limit(1);
-  const readingDateError = chronologyError(
-    exitedAt,
-    latestStageReading?.recordedAt,
-    "Stage completion date and time",
-  );
-  if (readingDateError) return res.status(400).json({ error: readingDateError });
-  const currentIndex = ANNUR_STAGES.indexOf(batch.currentStage);
-  if (currentIndex < 0 || ANNUR_STAGES[currentIndex + 1] !== nextStage)
+  if (batch.status !== "active")
+    return res.status(409).json({ error: "This batch is no longer in production" });
+  if (!batch.stageCompletedAt)
     return res.status(409).json({
-      error: `Expected next stage ${ANNUR_STAGES[currentIndex + 1] ?? "none"}`,
+      error: "Complete the current stage before starting the next one",
+    });
+  const expectedStage = nextAnnurStage(batch.currentStage);
+  if (!expectedStage || expectedStage === "COMPLETED" || expectedStage !== nextStage)
+    return res.status(409).json({
+      error: `Expected next stage ${expectedStage ?? "none"}`,
     });
 
-  const nextStageEnteredAt =
-    nextStage === "COMPLETED"
-      ? exitedAt
-      : resolveProductionDateTime(requestedNextEnteredAt);
-  if (!nextStageEnteredAt)
-    return res.status(400).json({ error: "Next stage entry date and time is invalid" });
-  const nextEntryDateError = chronologyError(
-    nextStageEnteredAt,
-    exitedAt,
-    "Next stage entry date and time",
-  );
-  if (nextEntryDateError) return res.status(400).json({ error: nextEntryDateError });
+  const enteredAt = resolveProductionDateTime(startedAt);
+  if (!enteredAt)
+    return res.status(400).json({ error: "Stage start date and time is invalid" });
+  if (enteredAt < new Date(batch.stageCompletedAt))
+    return res.status(400).json({
+      error: `Stage start date and time cannot be earlier than the previous stage completion (${formatIstDateTime(batch.stageCompletedAt)}).`,
+    });
 
-  const requestedSpawnUsages = Array.isArray(spawnUsages)
-    ? spawnUsages.map((usage: any) => ({
-        spawnEntryId: Number(usage.spawnEntryId),
-        quantityUsedKg: Number(usage.quantityUsedKg),
-      }))
-    : [{ spawnEntryId: Number(spawnEntryId), quantityUsedKg: Number(spawnQuantityUsed) }];
-  if (nextStage === "SPAWN_MIXING" &&
-      (requestedSpawnUsages.length < 1 || requestedSpawnUsages.length > 2 ||
-       requestedSpawnUsages.some((usage) => !usage.spawnEntryId || !(usage.quantityUsedKg > 0)) ||
-       new Set(requestedSpawnUsages.map((usage) => usage.spawnEntryId)).size !== requestedSpawnUsages.length)) {
+  const isSpawnMixing = nextStage === "SPAWN_MIXING";
+  if (isSpawnMixing && !batch.qcCompletedAt && !(await findQualityCheckLog(batchId))?.exitedAt)
+    return res.status(409).json({
+      error: "Record the Quality Check before starting Spawn Mixing",
+    });
+  const requestedSpawnUsages: Array<{ spawnEntryId: number; quantityUsedKg: number }> =
+    Array.isArray(spawnUsages)
+      ? spawnUsages.map((usage: any) => ({
+          spawnEntryId: Number(usage.spawnEntryId),
+          quantityUsedKg: Number(usage.quantityUsedKg),
+        }))
+      : [{ spawnEntryId: Number(spawnEntryId), quantityUsedKg: Number(spawnQuantityUsed) }];
+  if (
+    isSpawnMixing &&
+    (requestedSpawnUsages.length < 1 ||
+      requestedSpawnUsages.length > 2 ||
+      requestedSpawnUsages.some((usage) => !usage.spawnEntryId || !(usage.quantityUsedKg > 0)) ||
+      new Set(requestedSpawnUsages.map((usage) => usage.spawnEntryId)).size !==
+        requestedSpawnUsages.length)
+  )
     return res.status(400).json({
       error: "Select valid, distinct Spawn Vault entries and enter a quantity for each",
     });
-  }
 
   let selectedChamber: typeof chambersTable.$inferSelect | undefined;
   const requiredChamberType = REQUIRED_CHAMBER_TYPE[nextStage];
   if (requiredChamberType) {
-    const requestedChamberId = Number(chamberId || turnChamberId);
+    const requestedChamberId = Number(chamberId);
     if (!requestedChamberId)
       return res.status(400).json({
         error: `A ${requiredChamberType.replace("_", " ")} chamber is required`,
@@ -741,294 +1099,382 @@ router.post("/:id/advance", requireAuth, async (req, res) => {
         error: `Select a valid ${requiredChamberType.replace("_", " ")} chamber for Annur`,
       });
     // Mongo records created before currentBatchId was populated may omit the field; null and undefined both mean unassigned.
-    if (
-      selectedChamber.status !== "idle" ||
-      selectedChamber.currentBatchId != null
-    )
-      return res
-        .status(409)
-        .json({ error: "The selected chamber is no longer available" });
-  }
-  // Verification photos are optional. Preserve any supplied photos in history.
-  const submittedVerificationImages = Array.isArray(verificationImages)
-    ? verificationImages.filter(Boolean).slice(0, 2)
-    : [];
-  let storedVerificationImages: string[] = [];
-  if (submittedVerificationImages.length > 0) {
-    try {
-      storedVerificationImages = await Promise.all(
-        submittedVerificationImages.map(saveAnnurVerificationImage),
-      );
-    } catch (error: any) {
-      return res.status(400).json({
-        error: error?.message || "Failed to store verification photos",
-      });
-    }
+    if (selectedChamber.status !== "idle" || selectedChamber.currentBatchId != null)
+      return res.status(409).json({ error: "The selected chamber is no longer available" });
   }
 
-  const isDispatchCompletion =
-    batch.currentStage === "DISPATCH" && nextStage === "COMPLETED";
-  const produced = isDispatchCompletion
-    ? validateProducedBags(producedBags)
-    : null;
-  if (produced && !produced.ok)
-    return res.status(400).json({ error: produced.error });
-
-  const updated = await db.transaction(async (tx) => {
-    if (nextStage === "SPAWN_MIXING") {
-      const [existingUsage] = await tx
-        .select()
-        .from(annurSpawnUsagesTable)
-        .where(eq(annurSpawnUsagesTable.batchId, batchId))
-        .limit(1);
-      if (existingUsage)
-        throw new Error("This batch has already recorded spawn usage");
-      const consumedSources: any[] = [];
-      for (const requestedUsage of requestedSpawnUsages) {
-        const qty = requestedUsage.quantityUsedKg;
-        const [entry] = await tx.update(spawnEntriesTable).set({ status: "reserved" })
-          .where(and(eq(spawnEntriesTable.id, requestedUsage.spawnEntryId), eq(spawnEntriesTable.status, "available"), gte(spawnEntriesTable.quantityKg, String(qty))))
-          .returning();
-        if (!entry) throw new Error("Selected spawn stock is unavailable or has insufficient quantity");
-        const available = Number(entry.quantityKg);
-        const reserved = Number(entry.reservedQuantityKg || 0);
-        if (available - reserved < qty)
-          throw new Error(`Selected spawn stock has only ${Math.max(0, available - reserved)} kg free after Sales reservations`);
-        const balance = available - qty;
-        await tx.update(spawnEntriesTable).set({ quantityKg: String(balance), status: balance === 0 ? "depleted" : "available" }).where(eq(spawnEntriesTable.id, entry.id));
-        const snapshot = {
-          spawnEntryId: entry.id, quantityUsedKg: qty,
-          sourceTypeSnapshot: entry.sourceType, sourceReferenceSnapshot: entry.sourceReference,
-          strainNameSnapshot: entry.strainName, supplierNameSnapshot: entry.supplierName,
-          supplierLotSnapshot: entry.supplierLot,
-        };
-        consumedSources.push(snapshot);
-        await tx.insert(spawnVaultTransactionsTable).values({
-          transactionKey: `annur-consumption:${batchId}:initial:${entry.id}`,
-          spawnEntryId: entry.id, transactionType: "ANNUR_CONSUMPTION",
-          quantityInKg: "0", quantityOutKg: String(qty), balanceAfterKg: String(balance),
-          referenceType: "ANNUR_BATCH", referenceId: batchId, reference: batch.batchCode,
-          recordedByUserId: userId,
-        });
+  let updated: typeof batchesTable.$inferSelect;
+  try {
+    updated = await db.transaction(async (tx) => {
+      // Claim the waiting batch first: only one request can start this stage.
+      const [claimed] = await tx
+        .update(batchesTable)
+        .set({ stageCompletedAt: null })
+        .where(
+          and(
+            eq(batchesTable.id, batchId),
+            eq(batchesTable.status, "active"),
+            eq(batchesTable.currentStage, batch.currentStage),
+            eq(batchesTable.stageCompletedAt, new Date(batch.stageCompletedAt!)),
+          ),
+        )
+        .returning();
+      if (!claimed) throw new Error(STALE_BATCH_ERROR);
+      if (isSpawnMixing) {
+        await consumeSpawnForBatch(tx, batch, requestedSpawnUsages, userId);
+        // Keep QC inside the wait: never after the Spawn Mixing start.
+        await tx
+          .update(stageLogsTable)
+          .set({ enteredAt, exitedAt: enteredAt })
+          .where(
+            and(
+              eq(stageLogsTable.batchId, batchId),
+              eq(stageLogsTable.stage, "QUALITY_CHECK"),
+              gte(stageLogsTable.enteredAt, enteredAt),
+            ),
+          );
       }
-      if (consumedSources.length === 2) {
-        const externalCount = consumedSources.filter(
-          (source) => String(source.sourceTypeSnapshot).toUpperCase() === "EXTERNAL",
-        ).length;
-        if (externalCount !== 1)
-          throw new Error("Both requires one Internal Lab source and one External Vendor source");
-      }
-      const primary = consumedSources[0];
-      await tx.insert(annurSpawnUsagesTable).values({
-        batchId,
-        spawnEntryId: primary.spawnEntryId,
-        quantityUsedKg: String(primary.quantityUsedKg),
-        sourceTypeSnapshot: primary.sourceTypeSnapshot,
-        sourceReferenceSnapshot: primary.sourceReferenceSnapshot,
-        strainNameSnapshot: primary.strainNameSnapshot,
-        supplierNameSnapshot: primary.supplierNameSnapshot,
-        supplierLotSnapshot: primary.supplierLotSnapshot,
-        additionalSourcesJson: JSON.stringify(consumedSources.slice(1)),
-        recordedByUserId: userId,
-        updatedByUserId: userId,
-      });
-    }
-    if (
-      batch.currentChamberId ||
-      batch.preWettingChamberId ||
-      batch.turnChamberId ||
-      batch.bulkChamberId
-    )
+      // The batch leaves its previous chamber only when the next stage starts.
       await tx
         .update(chambersTable)
         .set({ currentBatchId: null, status: "idle" })
         .where(eq(chambersTable.currentBatchId, batchId));
-    if (selectedChamber) {
-      const [locked] = await tx
-        .update(chambersTable)
-        .set({ currentBatchId: batchId, status: "active" })
-        .where(
-          and(
-            eq(chambersTable.id, selectedChamber.id),
-            eq(chambersTable.status, "idle"),
-          ),
-        )
-        .returning();
-      if (!locked || locked.currentBatchId !== batchId)
-        throw new Error("The selected chamber is no longer available");
-    }
-    await tx
-      .update(stageLogsTable)
-      .set({
-        exitedAt,
-        completedByUserId: userId,
-        notes: notes ?? null,
-        verificationImages: JSON.stringify(storedVerificationImages),
-      })
-      .where(
-        and(
-          eq(stageLogsTable.batchId, batchId),
-          eq(stageLogsTable.stage, batch.currentStage),
-        ),
-      );
-    await tx.insert(stageLogsTable).values({
-      batchId,
-      stage: nextStage,
-      enteredAt: nextStageEnteredAt,
-      enteredByUserId: userId,
-      chamberId: selectedChamber?.id ?? null,
-      chamberNameSnapshot: selectedChamber?.name ?? null,
-      chamberTypeSnapshot: selectedChamber?.chamberType ?? null,
-    });
-    const batchUpdates: Record<string, unknown> = {
-      currentStage: nextStage,
-      stageEnteredAt: nextStageEnteredAt,
-    };
-    batchUpdates.currentChamberId = selectedChamber?.id ?? null;
-    if (selectedChamber?.chamberType === "bulk")
-      batchUpdates.bulkChamberId = selectedChamber.id;
-    if (isDispatchCompletion && produced?.ok) {
-      batchUpdates.status = "dispatched";
-      batchUpdates.actualBags = produced.producedBags;
-    }
-    if (nextStage === "SPAWN_MIXING" && requestedSpawnUsages[0]?.spawnEntryId) {
-      batchUpdates.spawnEntryId = requestedSpawnUsages[0].spawnEntryId;
-    }
-    if (isDispatchCompletion && produced?.ok) {
-      const postingKey = annurDispatchPostingKey(batchId);
-      const [existingPosting] = await tx
-        .select()
-        .from(annurDispatchInventoryPostingsTable)
-        .where(eq(annurDispatchInventoryPostingsTable.postingKey, postingKey))
-        .limit(1);
-      if (existingPosting)
-        throw new Error("Dispatch inventory was already posted");
-      const [material] = await tx
-        .select()
-        .from(materialsTable)
-        .where(eq(materialsTable.sku, "VLT-RM-GROW-BAG"))
-        .limit(1);
-      const [warehouse] = await tx
-        .select()
-        .from(inventoryLocationsTable)
-        .where(eq(inventoryLocationsTable.systemCode, "ANNUR"))
-        .limit(1);
-      const [annurLocation] = await tx
-        .select()
-        .from(locationsTable)
-        .where(eq(locationsTable.code, "A"))
-        .limit(1);
-      if (!material || !warehouse || !annurLocation)
-        throw new Error("Annur Grow Bag inventory configuration is missing");
-      let [stock] = await tx
-        .select()
-        .from(inventoryTable)
-        .where(
-          and(
-            eq(inventoryTable.materialId, material.id),
-            eq(inventoryTable.locationId, warehouse.id),
-          ),
-        )
-        .limit(1);
-      if (stock)
-        [stock] = await tx
-          .update(inventoryTable)
-          .set({
-            quantityOnHand: String(
-              Number(stock.quantityOnHand) + produced.producedBags,
+      if (selectedChamber) {
+        const [locked] = await tx
+          .update(chambersTable)
+          .set({ currentBatchId: batchId, status: "active" })
+          .where(
+            and(
+              eq(chambersTable.id, selectedChamber.id),
+              eq(chambersTable.status, "idle"),
             ),
-            lastUpdated: exitedAt,
-          })
-          .where(eq(inventoryTable.id, stock.id))
+          )
           .returning();
-      else
-        [stock] = await tx
-          .insert(inventoryTable)
-          .values({
-            materialId: material.id,
-            locationId: warehouse.id,
-            quantityOnHand: String(produced.producedBags),
-          })
-          .returning();
-      const [adjustment] = await tx
-        .insert(inventoryAdjustmentsTable)
-        .values({
-          materialId: material.id,
-          locationId: annurLocation.id,
-          quantityDelta: String(produced.producedBags),
-          reason: "production",
-          notes: `Annur Dispatch | Batch: ${batch.batchCode} (#${batchId}) | Produced Bags: ${produced.producedBags}`,
-          adjustedByUserId: userId,
-        })
-        .returning();
-      await tx.insert(annurDispatchInventoryPostingsTable).values({
-        postingKey,
-        batchId,
-        inventoryId: stock.id,
-        inventoryAdjustmentId: adjustment.id,
-        warehouseId: warehouse.id,
-        producedBags: produced.producedBags,
-      });
-      const vaultSourceKey = growBagProducedSourceKey(batchId);
-      const [existingVaultLot] = await tx
-        .select()
-        .from(growBagInventorySourcesTable)
-        .where(eq(growBagInventorySourcesTable.sourceKey, vaultSourceKey))
-        .limit(1);
-      if (!existingVaultLot) {
-        const stockDate = exitedAt.toISOString().slice(0, 10);
-        await tx.insert(growBagInventorySourcesTable).values({
-          sourceKey: vaultSourceKey,
-          sourceType: "produced",
-          origin: "internal",
-          annurBatchId: batchId,
-          reference: batch.batchCode,
-          materialId: material.id,
-          warehouseId: warehouse.id,
-          inventoryId: stock.id,
-          inventoryAdjustmentId: adjustment.id,
-          originalBags: produced.producedBags,
-          allocatedBags: 0,
-          availableBags: produced.producedBags,
-          reservedBags: 0,
-          stockDate,
-          notes: `Annur Dispatch | Batch: ${batch.batchCode}`,
-          status: "available",
-          createdByUserId: userId,
-        });
+        if (!locked || locked.currentBatchId !== batchId)
+          throw new Error("The selected chamber is no longer available");
       }
+      await tx.insert(stageLogsTable).values({
+        batchId,
+        stage: nextStage,
+        enteredAt,
+        enteredByUserId: userId,
+        chamberId: selectedChamber?.id ?? null,
+        chamberNameSnapshot: selectedChamber?.name ?? null,
+        chamberTypeSnapshot: selectedChamber?.chamberType ?? null,
+      });
+      const batchUpdates: Record<string, unknown> = {
+        currentStage: nextStage,
+        stageEnteredAt: enteredAt,
+        stageCompletedAt: null,
+        currentChamberId: selectedChamber?.id ?? null,
+      };
+      if (selectedChamber?.chamberType === "bulk")
+        batchUpdates.bulkChamberId = selectedChamber.id;
+      if (isSpawnMixing) {
+        batchUpdates.spawnEntryId = requestedSpawnUsages[0].spawnEntryId;
+        if (spawnBatchType) batchUpdates.spawnBatchType = String(spawnBatchType);
+      }
+      const [row] = await tx
+        .update(batchesTable)
+        .set(batchUpdates)
+        .where(eq(batchesTable.id, batchId))
+        .returning();
+      return row;
+    });
+  } catch (error: any) {
+    return res.status(409).json({ error: error?.message || "Unable to start stage" });
+  }
+  return respondWithBatch(res, updated, userId, { startedStage: nextStage });
+});
+
+// ── Log a reading against the batch ───────────────────────────────────────────
+// Works with or without a chamber (e.g. while waiting between Spawn Mixing and
+// Dispatch). The date may be any past or future time inside the batch's life;
+// the reading is filed under the stage and chamber the batch had at that time.
+router.post("/:id/readings", requireAuth, async (req, res) => {
+  const batchId = Number(req.params.id);
+  const userId = (req.session as any).userId;
+  const { temperatureCelsius, nh3Ppm, co2Percent, humidity, notes, recordedAt } = req.body ?? {};
+
+  const values: Record<string, number | null> = {};
+  for (const [field, label, value] of [
+    ["temperatureCelsius", "Temperature", temperatureCelsius],
+    ["nh3Ppm", "NH3", nh3Ppm],
+    ["co2Percent", "CO2", co2Percent],
+    ["humidity", "Moisture", humidity],
+  ] as const) {
+    if (value === "" || value === null || value === undefined) {
+      values[field] = null;
+      continue;
     }
-    const [row] = await tx
-      .update(batchesTable)
-      .set(batchUpdates)
-      .where(eq(batchesTable.id, batchId))
-      .returning();
-    return row;
-  });
-  const [loc] = await db
+    if (!Number.isFinite(Number(value)))
+      return res.status(400).json({ error: `${label} must be a valid number when entered` });
+    values[field] = Number(value);
+  }
+  if (Object.values(values).every((value) => value === null))
+    return res.status(400).json({ error: "Enter at least one reading value" });
+
+  const readingTime = resolveProductionDateTime(recordedAt);
+  if (!readingTime)
+    return res.status(400).json({ error: "Reading date and time is invalid" });
+  const [batch] = await db
     .select()
-    .from(locationsTable)
-    .where(eq(locationsTable.id, updated.locationId))
+    .from(batchesTable)
+    .where(eq(batchesTable.id, batchId))
     .limit(1);
-  const [user] = await db
+  if (!batch) return res.status(404).json({ error: "Batch not found" });
+  const logs = await db
     .select()
-    .from(usersTable)
-    .where(eq(usersTable.id, userId))
-    .limit(1);
-  return res.json({
-    ...formatBatch(updated, loc?.code ?? "", user?.displayName ?? "System"),
-    completedStage: batch.currentStage,
+    .from(stageLogsTable)
+    .where(eq(stageLogsTable.batchId, batchId));
+  const placement = annurBatchPlacementAt(batch, logs, readingTime);
+  if ("error" in placement) return res.status(400).json({ error: placement.error });
+  const chamberId = placement.interval.chamberId;
+  const [chamber] = chamberId
+    ? await db.select().from(chambersTable).where(eq(chambersTable.id, chamberId)).limit(1)
+    : [undefined];
+
+  const [reading] = await db
+    .insert(chamberReadingsTable)
+    .values({
+      organizationId: chamber?.organizationId ?? 1,
+      chamberId: chamber?.id ?? null,
+      batchId,
+      ...values,
+      notes: typeof notes === "string" && notes.trim() ? notes.trim() : null,
+      recordedAt: readingTime,
+      recordedByUserId: userId,
+    })
+    .returning();
+  // Keep the chamber's "last reading" current, unless this one is back-dated.
+  if (chamber && (!chamber.lastReadingAt || readingTime >= new Date(chamber.lastReadingAt))) {
+    const updates: Record<string, unknown> = { lastReadingAt: readingTime };
+    if (values.temperatureCelsius !== null) updates.lastTemperature = values.temperatureCelsius;
+    if (values.nh3Ppm !== null) updates.lastNh3 = values.nh3Ppm;
+    if (values.co2Percent !== null) updates.lastCo2 = values.co2Percent;
+    if (values.humidity !== null) updates.lastMoisture = values.humidity;
+    await db.update(chambersTable).set(updates).where(eq(chambersTable.id, chamber.id));
+  }
+  return res.status(201).json({
+    ...reading,
+    stage: placement.interval.stage,
+    chamberName: chamber?.name ?? null,
   });
 });
+
+async function consumeSpawnForBatch(
+  tx: any,
+  batch: typeof batchesTable.$inferSelect,
+  requestedSpawnUsages: Array<{ spawnEntryId: number; quantityUsedKg: number }>,
+  userId: number,
+) {
+  const batchId = Number(batch.id);
+  const [existingUsage] = await tx
+    .select()
+    .from(annurSpawnUsagesTable)
+    .where(eq(annurSpawnUsagesTable.batchId, batchId))
+    .limit(1);
+  if (existingUsage) throw new Error("This batch has already recorded spawn usage");
+  const consumedSources: any[] = [];
+  for (const requestedUsage of requestedSpawnUsages) {
+    const qty = requestedUsage.quantityUsedKg;
+    const [entry] = await tx
+      .update(spawnEntriesTable)
+      .set({ status: "reserved" })
+      .where(
+        and(
+          eq(spawnEntriesTable.id, requestedUsage.spawnEntryId),
+          eq(spawnEntriesTable.status, "available"),
+          gte(spawnEntriesTable.quantityKg, String(qty)),
+        ),
+      )
+      .returning();
+    if (!entry) throw new Error("Selected spawn stock is unavailable or has insufficient quantity");
+    const available = Number(entry.quantityKg);
+    const reserved = Number(entry.reservedQuantityKg || 0);
+    if (available - reserved < qty)
+      throw new Error(`Selected spawn stock has only ${Math.max(0, available - reserved)} kg free after Sales reservations`);
+    const balance = available - qty;
+    await tx
+      .update(spawnEntriesTable)
+      .set({ quantityKg: String(balance), status: balance === 0 ? "depleted" : "available" })
+      .where(eq(spawnEntriesTable.id, entry.id));
+    consumedSources.push({
+      spawnEntryId: entry.id,
+      quantityUsedKg: qty,
+      sourceTypeSnapshot: entry.sourceType,
+      sourceReferenceSnapshot: entry.sourceReference,
+      strainNameSnapshot: entry.strainName,
+      supplierNameSnapshot: entry.supplierName,
+      supplierLotSnapshot: entry.supplierLot,
+    });
+    await tx.insert(spawnVaultTransactionsTable).values({
+      transactionKey: `annur-consumption:${batchId}:initial:${entry.id}`,
+      spawnEntryId: entry.id,
+      transactionType: "ANNUR_CONSUMPTION",
+      quantityInKg: "0",
+      quantityOutKg: String(qty),
+      balanceAfterKg: String(balance),
+      referenceType: "ANNUR_BATCH",
+      referenceId: batchId,
+      reference: batch.batchCode,
+      recordedByUserId: userId,
+    });
+  }
+  if (consumedSources.length === 2) {
+    const externalCount = consumedSources.filter(
+      (source) => String(source.sourceTypeSnapshot).toUpperCase() === "EXTERNAL",
+    ).length;
+    if (externalCount !== 1)
+      throw new Error("Both requires one Internal Lab source and one External Vendor source");
+  }
+  const primary = consumedSources[0];
+  await tx.insert(annurSpawnUsagesTable).values({
+    batchId,
+    spawnEntryId: primary.spawnEntryId,
+    quantityUsedKg: String(primary.quantityUsedKg),
+    sourceTypeSnapshot: primary.sourceTypeSnapshot,
+    sourceReferenceSnapshot: primary.sourceReferenceSnapshot,
+    strainNameSnapshot: primary.strainNameSnapshot,
+    supplierNameSnapshot: primary.supplierNameSnapshot,
+    supplierLotSnapshot: primary.supplierLotSnapshot,
+    additionalSourcesJson: JSON.stringify(consumedSources.slice(1)),
+    recordedByUserId: userId,
+    updatedByUserId: userId,
+  });
+}
+
+async function postAnnurDispatchInventory(
+  tx: any,
+  batch: typeof batchesTable.$inferSelect,
+  producedBags: number,
+  exitedAt: Date,
+  userId: number,
+) {
+  const batchId = Number(batch.id);
+  const postingKey = annurDispatchPostingKey(batchId);
+  const [existingPosting] = await tx
+    .select()
+    .from(annurDispatchInventoryPostingsTable)
+    .where(eq(annurDispatchInventoryPostingsTable.postingKey, postingKey))
+    .limit(1);
+  if (existingPosting) throw new Error("Dispatch inventory was already posted");
+  const [material] = await tx
+    .select()
+    .from(materialsTable)
+    .where(eq(materialsTable.sku, "VLT-RM-GROW-BAG"))
+    .limit(1);
+  const [warehouse] = await tx
+    .select()
+    .from(inventoryLocationsTable)
+    .where(eq(inventoryLocationsTable.systemCode, "ANNUR"))
+    .limit(1);
+  const [annurLocation] = await tx
+    .select()
+    .from(locationsTable)
+    .where(eq(locationsTable.code, "A"))
+    .limit(1);
+  if (!material || !warehouse || !annurLocation)
+    throw new Error("Annur Grow Bag inventory configuration is missing");
+  let [stock] = await tx
+    .select()
+    .from(inventoryTable)
+    .where(
+      and(
+        eq(inventoryTable.materialId, material.id),
+        eq(inventoryTable.locationId, warehouse.id),
+      ),
+    )
+    .limit(1);
+  if (stock)
+    [stock] = await tx
+      .update(inventoryTable)
+      .set({
+        quantityOnHand: String(Number(stock.quantityOnHand) + producedBags),
+        lastUpdated: exitedAt,
+      })
+      .where(eq(inventoryTable.id, stock.id))
+      .returning();
+  else
+    [stock] = await tx
+      .insert(inventoryTable)
+      .values({
+        materialId: material.id,
+        locationId: warehouse.id,
+        quantityOnHand: String(producedBags),
+      })
+      .returning();
+  const [adjustment] = await tx
+    .insert(inventoryAdjustmentsTable)
+    .values({
+      materialId: material.id,
+      locationId: annurLocation.id,
+      quantityDelta: String(producedBags),
+      reason: "production",
+      notes: `Annur Dispatch | Batch: ${batch.batchCode} (#${batchId}) | Produced Bags: ${producedBags}`,
+      adjustedByUserId: userId,
+    })
+    .returning();
+  await tx.insert(annurDispatchInventoryPostingsTable).values({
+    postingKey,
+    batchId,
+    inventoryId: stock.id,
+    inventoryAdjustmentId: adjustment.id,
+    warehouseId: warehouse.id,
+    producedBags,
+  });
+  const vaultSourceKey = growBagProducedSourceKey(batchId);
+  const [existingVaultLot] = await tx
+    .select()
+    .from(growBagInventorySourcesTable)
+    .where(eq(growBagInventorySourcesTable.sourceKey, vaultSourceKey))
+    .limit(1);
+  if (!existingVaultLot) {
+    await tx.insert(growBagInventorySourcesTable).values({
+      sourceKey: vaultSourceKey,
+      sourceType: "produced",
+      origin: "internal",
+      annurBatchId: batchId,
+      reference: batch.batchCode,
+      materialId: material.id,
+      warehouseId: warehouse.id,
+      inventoryId: stock.id,
+      inventoryAdjustmentId: adjustment.id,
+      originalBags: producedBags,
+      allocatedBags: 0,
+      availableBags: producedBags,
+      reservedBags: 0,
+      stockDate: exitedAt.toISOString().slice(0, 10),
+      notes: `Annur Dispatch | Batch: ${batch.batchCode}`,
+      status: "available",
+      createdByUserId: userId,
+    });
+  }
+}
 
 router.patch("/:id/spawn-usage", requireAuth, async (req, res) => {
   const batchId = Number(req.params.id);
   const userId = (req.session as any).userId;
   const newQuantity = Number(req.body.quantityUsedKg);
+  // Which source to correct. Optional when the batch used a single source.
+  const requestedEntryId =
+    req.body.spawnEntryId != null && req.body.spawnEntryId !== ""
+      ? Number(req.body.spawnEntryId)
+      : null;
   if (!(newQuantity > 0))
     return res
       .status(400)
       .json({ error: "Quantity used must be greater than zero" });
+  const [batch] = await db
+    .select()
+    .from(batchesTable)
+    .where(eq(batchesTable.id, batchId))
+    .limit(1);
+  if (!batch) return res.status(404).json({ error: "Batch not found" });
+  if (batch.status !== "active")
+    return res.status(409).json({
+      error: "Spawn usage cannot be corrected after the batch is dispatched",
+    });
   try {
     const result = await db.transaction(async (tx) => {
       const [usage] = await tx
@@ -1037,12 +1483,27 @@ router.patch("/:id/spawn-usage", requireAuth, async (req, res) => {
         .where(eq(annurSpawnUsagesTable.batchId, batchId))
         .limit(1);
       if (!usage) throw new Error("This batch has no recorded spawn usage");
-      const oldQuantity = Number(usage.quantityUsedKg);
+      const additionalSources: any[] = usage.additionalSourcesJson
+        ? JSON.parse(usage.additionalSourcesJson)
+        : [];
+      if (requestedEntryId == null && additionalSources.length)
+        throw new Error("Choose which spawn source to correct");
+      const targetEntryId = requestedEntryId ?? Number(usage.spawnEntryId);
+      const isPrimary = targetEntryId === Number(usage.spawnEntryId);
+      const additionalIndex = additionalSources.findIndex(
+        (source) => Number(source.spawnEntryId) === targetEntryId,
+      );
+      if (!isPrimary && additionalIndex < 0)
+        throw new Error("That spawn source is not used by this batch");
+      const oldQuantity = isPrimary
+        ? Number(usage.quantityUsedKg)
+        : Number(additionalSources[additionalIndex].quantityUsedKg);
       const difference = newQuantity - oldQuantity;
+      if (difference === 0) return { ...usage, quantityUsedKg: Number(usage.quantityUsedKg) };
       const [currentEntry] = await tx
         .select()
         .from(spawnEntriesTable)
-        .where(eq(spawnEntriesTable.id, usage.spawnEntryId))
+        .where(eq(spawnEntriesTable.id, targetEntryId))
         .limit(1);
       if (!currentEntry)
         throw new Error("The locked Spawn Vault source no longer exists");
@@ -1051,7 +1512,7 @@ router.patch("/:id/spawn-usage", requireAuth, async (req, res) => {
         .set({ status: "reserved" })
         .where(
           and(
-            eq(spawnEntriesTable.id, usage.spawnEntryId),
+            eq(spawnEntriesTable.id, targetEntryId),
             eq(spawnEntriesTable.status, currentEntry.status),
             gte(spawnEntriesTable.quantityKg, String(Math.max(0, difference))),
           ),
@@ -1075,10 +1536,13 @@ router.patch("/:id/spawn-usage", requireAuth, async (req, res) => {
           status: balance === 0 ? "depleted" : "available",
         })
         .where(eq(spawnEntriesTable.id, entry.id));
+      if (!isPrimary) additionalSources[additionalIndex].quantityUsedKg = newQuantity;
       await tx
         .update(annurSpawnUsagesTable)
         .set({
-          quantityUsedKg: String(newQuantity),
+          ...(isPrimary
+            ? { quantityUsedKg: String(newQuantity) }
+            : { additionalSourcesJson: JSON.stringify(additionalSources) }),
           updatedByUserId: userId,
           updatedAt: new Date(),
         })
@@ -1092,12 +1556,13 @@ router.patch("/:id/spawn-usage", requireAuth, async (req, res) => {
         balanceAfterKg: String(balance),
         referenceType: "ANNUR_BATCH",
         referenceId: batchId,
-        reference: String(batchId),
+        reference: batch.batchCode,
         recordedByUserId: userId,
         notes: `Spawn usage adjusted from ${oldQuantity} kg to ${newQuantity} kg`,
       });
       return {
         ...usage,
+        spawnEntryId: targetEntryId,
         quantityUsedKg: newQuantity,
         availableQuantityKg: balance,
       };

@@ -3,7 +3,6 @@ import { useLocation, useParams } from "wouter";
 import {
   useGetBatch,
   getGetBatchQueryKey,
-  useAdvanceBatchStage,
   useListSpawnEntries,
   getListSpawnEntriesQueryKey,
   useListChambers,
@@ -38,6 +37,8 @@ import {
   Lock,
   AlertTriangle,
   Plus,
+  Play,
+  ShieldCheck,
   Thermometer,
 } from "lucide-react";
 import { StatusBadge } from "@/components/ui/StatusBadge";
@@ -49,6 +50,8 @@ import { apiAssetUrl } from "@/lib/apiAssetUrl";
 import { ImageLightbox } from "@/components/ImageLightbox";
 
 // ── Stage sequence with lead-time durations ───────────────────────────────────
+// Quality Check is not a timed stage: it is a quick step (note + photos)
+// recorded after Bulk Chamber is completed and before Spawn Mixing starts.
 const STAGE_SEQ = [
   { key: "PRE_WETTING", label: "Pre-Wetting", dayStart: 0, duration: 1 },
   { key: "T1", label: "T1", dayStart: 1, duration: 2 },
@@ -56,10 +59,72 @@ const STAGE_SEQ = [
   { key: "T3", label: "T3", dayStart: 5, duration: 2 },
   { key: "T4", label: "T4", dayStart: 7, duration: 2 },
   { key: "BULK_CHAMBER", label: "Bulk Chamber", dayStart: 9, duration: 7 },
-  { key: "QUALITY_CHECK", label: "Quality Check", dayStart: 16, duration: 1 },
-  { key: "SPAWN_MIXING", label: "Spawn Mixing", dayStart: 17, duration: 1 },
-  { key: "DISPATCH", label: "Dispatch", dayStart: 18, duration: 0 },
+  { key: "SPAWN_MIXING", label: "Spawn Mixing", dayStart: 16, duration: 1 },
+  { key: "DISPATCH", label: "Dispatch", dayStart: 17, duration: 0 },
 ];
+
+const stageLabel = (key: string) =>
+  key === "QUALITY_CHECK"
+    ? "Quality Check"
+    : (STAGE_SEQ.find((stage) => stage.key === key)?.label ?? key);
+
+/** The stage started after `key` is completed. Older batches may still be in QUALITY_CHECK. */
+function nextStageOf(key: string): string | null {
+  if (key === "QUALITY_CHECK") return "SPAWN_MIXING";
+  const index = STAGE_SEQ.findIndex((stage) => stage.key === key);
+  if (index < 0) return null;
+  return STAGE_SEQ[index + 1]?.key ?? "COMPLETED";
+}
+
+const NEXT_CHAMBER_TYPE: Record<string, string> = {
+  T1: "bunker_1",
+  T2: "bunker_2",
+  T3: "bunker_3",
+  T4: "bunker_4",
+  BULK_CHAMBER: "bulk",
+};
+
+const EMPTY_START_DIALOG = {
+  open: false,
+  stageKey: "",
+  startedAt: "",
+  chamberId: "",
+  spawnType: "internal",
+  spawnRef: "",
+  spawnQty: "",
+  internalSpawnRef: "",
+  internalSpawnQty: "",
+  externalSpawnRef: "",
+  externalSpawnQty: "",
+};
+
+// Any past or future date is allowed, but a date more than a day ahead is
+// usually a typo, so ask before saving it.
+const FAR_FUTURE_MS = 24 * 60 * 60 * 1000;
+function confirmFarFuture(value: string, what: string) {
+  if (!value) return true;
+  const time = new Date(value).getTime();
+  if (Number.isNaN(time) || time <= Date.now() + FAR_FUTURE_MS) return true;
+  return window.confirm(
+    `The ${what} date ${new Date(value).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })} is more than a day in the future. Save it anyway?`,
+  );
+}
+// Dispatch adds grow bags to stock, so it cannot be dated in the future
+// (a few minutes are allowed for clock differences).
+const isFutureDate = (value: string) =>
+  !!value && new Date(value).getTime() > Date.now() + 5 * 60 * 1000;
+
+async function postStageAction(batchId: number, action: string, body: unknown) {
+  const response = await fetch(`/api/batches/${batchId}/advance/${action}`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || "Unable to save stage action");
+  return result;
+}
 
 function addDays(d: Date, n: number) {
   const r = new Date(d);
@@ -147,14 +212,17 @@ export default function BatchDetail() {
       notes: "",
     });
 
+  // Readings are logged against the batch: the server files them under the
+  // stage and chamber the batch had at the reading's date, with or without a
+  // chamber (e.g. while waiting between Spawn Mixing and Dispatch).
   const submitReading = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!activeChamber) return;
+    if (!confirmFarFuture(readingDialog.recordedAt, "reading")) return;
     setReadingSaving(true);
     try {
       const optionalNumber = (value: string) =>
         value.trim() === "" ? null : Number(value);
-      const response = await fetch(`/api/chambers/${activeChamber.id}/readings`, {
+      const response = await fetch(`/api/batches/${batchId}/readings`, {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
@@ -174,7 +242,9 @@ export default function BatchDetail() {
         queryClient.invalidateQueries({ queryKey: getGetBatchQueryKey(batchId) }),
         queryClient.invalidateQueries({ queryKey: getListChambersQueryKey() }),
       ]);
-      toast.success("Reading saved to batch and chamber history");
+      toast.success(
+        `Reading saved under ${stageLabel(body.stage ?? currentStageKey)}${body.chamberName ? ` · ${body.chamberName}` : ""}`,
+      );
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Unable to log reading");
     } finally {
@@ -205,9 +275,10 @@ export default function BatchDetail() {
       const body = await response.json().catch(() => ({}));
       if (!response.ok)
         throw new Error(body.error || "Failed to assign chamber");
-      await queryClient.invalidateQueries({
-        queryKey: getListChambersQueryKey(),
-      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: getListChambersQueryKey() }),
+        queryClient.invalidateQueries({ queryKey: getGetBatchQueryKey(batchId) }),
+      ]);
       setChamberPromptOpen(false);
       toast.success("Bulk chamber assigned");
     } catch (error) {
@@ -219,60 +290,46 @@ export default function BatchDetail() {
     }
   };
 
-  const advanceMutation = useAdvanceBatchStage({
-    mutation: {
-      onSuccess: () => {
-        queryClient.invalidateQueries({
-          queryKey: getGetBatchQueryKey(batchId),
-        });
-        queryClient.invalidateQueries({ queryKey: getListChambersQueryKey() });
-        queryClient.invalidateQueries({
-          queryKey: getListSpawnEntriesQueryKey(),
-        });
-        toast.success("Stage completed");
-        setCompleteDialog({
-          open: false,
-          stageKey: "",
-          nextStageKey: "",
-          notes: "",
-          spawnType: "internal",
-          spawnRef: "",
-          spawnQty: "",
-          internalSpawnRef: "",
-          internalSpawnQty: "",
-          externalSpawnRef: "",
-          externalSpawnQty: "",
-          chamberId: "",
-          turnChamberId: "",
-          producedBags: "",
-          completedAt: "",
-          nextEnteredAt: "",
-        });
-        setStageImages([null, null]);
-      },
-      onError: (e: any) => {
-        toast.error(
-          e?.data?.error ?? e?.message ?? e?.response?.data?.error ??
-            e?.data?.error ??
-            e?.message ??
-            "Failed to advance stage",
-        );
-      },
-    },
-  });
+  const [stageActionPending, setStageActionPending] = useState(false);
+  const runStageAction = async (
+    action: "complete" | "qc" | "start",
+    body: unknown,
+    successMessage: string,
+  ) => {
+    setStageActionPending(true);
+    try {
+      await postStageAction(batchId, action, body);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: getGetBatchQueryKey(batchId) }),
+        queryClient.invalidateQueries({ queryKey: getListChambersQueryKey() }),
+        queryClient.invalidateQueries({ queryKey: getListSpawnEntriesQueryKey() }),
+      ]);
+      toast.success(successMessage);
+      return true;
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to save stage action");
+      return false;
+    } finally {
+      setStageActionPending(false);
+    }
+  };
 
   // ── Lightbox ──────────────────────────────────────────────────────────────
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
-  const [spawnEditQuantity, setSpawnEditQuantity] = useState("");
-  const [savingSpawnEdit, setSavingSpawnEdit] = useState(false);
-  const saveSpawnQuantity = async () => {
-    setSavingSpawnEdit(true);
+  // Correction quantity per spawn source, keyed by Spawn Vault entry id.
+  const [spawnEditQuantities, setSpawnEditQuantities] = useState<Record<string, string>>({});
+  const [savingSpawnEdit, setSavingSpawnEdit] = useState<number | null>(null);
+  const saveSpawnQuantity = async (spawnEntryId: number) => {
+    setSavingSpawnEdit(spawnEntryId);
     try {
       const response = await fetch(`/api/batches/${batchId}/spawn-usage`, {
         method: "PATCH",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ quantityUsedKg: Number(spawnEditQuantity) }),
+        body: JSON.stringify({
+          spawnEntryId,
+          quantityUsedKg: Number(spawnEditQuantities[spawnEntryId]),
+        }),
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok)
@@ -285,14 +342,14 @@ export default function BatchDetail() {
           queryKey: getListSpawnEntriesQueryKey(),
         }),
       ]);
-      setSpawnEditQuantity("");
+      setSpawnEditQuantities((current) => ({ ...current, [spawnEntryId]: "" }));
       toast.success("Spawn usage adjusted");
     } catch (error) {
       toast.error(
         error instanceof Error ? error.message : "Unable to adjust spawn usage",
       );
     } finally {
-      setSavingSpawnEdit(false);
+      setSavingSpawnEdit(null);
     }
   };
 
@@ -305,49 +362,34 @@ export default function BatchDetail() {
     null,
     null,
   ]);
+  // One dialog serves "Complete stage" and the Quality Check step ("qc").
   const [completeDialog, setCompleteDialog] = useState({
     open: false,
+    mode: "complete" as "complete" | "qc",
     stageKey: "",
-    nextStageKey: "",
     notes: "",
-    spawnType: "internal",
-    spawnRef: "",
-    spawnQty: "",
-    internalSpawnRef: "",
-    internalSpawnQty: "",
-    externalSpawnRef: "",
-    externalSpawnQty: "",
-    chamberId: "",
-    turnChamberId: "",
     producedBags: "",
     completedAt: "",
-    nextEnteredAt: "",
   });
+  const [startDialog, setStartDialog] = useState(EMPTY_START_DIALOG);
 
-  const openCompleteDialog = (stageKey: string) => {
-    const idx = STAGE_SEQ.findIndex((s) => s.key === stageKey);
-    const nextStageKey =
-      idx < STAGE_SEQ.length - 1 ? STAGE_SEQ[idx + 1].key : "COMPLETED";
+  const openCompleteDialog = (stageKey: string, mode: "complete" | "qc" = "complete") => {
     setStageImages([null, null]);
     setCompleteDialog({
       open: true,
+      mode,
       stageKey,
-      nextStageKey,
       notes: "",
-      spawnType: "internal",
-      spawnRef: "",
-      spawnQty: "",
-      internalSpawnRef: "",
-      internalSpawnQty: "",
-      externalSpawnRef: "",
-      externalSpawnQty: "",
-      chamberId: "",
-      turnChamberId: "",
       producedBags: "",
       completedAt: "",
-      nextEnteredAt: "",
     });
   };
+  const closeCompleteDialog = () => {
+    setCompleteDialog((current) => ({ ...current, open: false }));
+    setStageImages([null, null]);
+  };
+  const openStartDialog = (stageKey: string) =>
+    setStartDialog({ ...EMPTY_START_DIALOG, open: true, stageKey });
 
   const handleImageFile = (slot: 0 | 1, file: File) => {
     const reader = new FileReader();
@@ -361,83 +403,93 @@ export default function BatchDetail() {
     reader.readAsDataURL(file);
   };
 
-  // Show spawn picker when COMPLETING Quality Check (which moves the batch TO Spawn Mixing)
-  const isSpawnMixing = completeDialog.nextStageKey === "SPAWN_MIXING";
-  const nextChamberType: Record<string, string> = {
-    T1: "bunker_1",
-    T2: "bunker_2",
-    T3: "bunker_3",
-    T4: "bunker_4",
-    BULK_CHAMBER: "bulk",
+  // ── Complete stage / Quality Check ─────────────────────────────────────────
+  const isQcStep =
+    completeDialog.mode === "qc" || completeDialog.stageKey === "QUALITY_CHECK";
+  const isCompletingDispatch =
+    completeDialog.mode === "complete" && completeDialog.stageKey === "DISPATCH";
+  const imagesReady = stageImages[0] !== null && stageImages[1] !== null;
+  const producedBagsReady =
+    !isCompletingDispatch ||
+    (Number.isInteger(Number(completeDialog.producedBags)) &&
+      Number(completeDialog.producedBags) > 0);
+  const dispatchDateInFuture =
+    isCompletingDispatch && isFutureDate(completeDialog.completedAt);
+  const canSubmitComplete =
+    producedBagsReady && !dispatchDateInFuture && !stageActionPending;
+
+  const handleCompleteStage = async () => {
+    if (!isQcStep && !confirmFarFuture(completeDialog.completedAt, "completion")) return;
+    const body = {
+      notes: completeDialog.notes.trim() || null,
+      verificationImages: stageImages.filter(Boolean),
+      // QC has no date of its own: it is stamped when it is submitted.
+      ...(!isQcStep && completeDialog.completedAt && {
+        completedAt: new Date(completeDialog.completedAt).toISOString(),
+      }),
+      ...(isCompletingDispatch && {
+        producedBags: Number(completeDialog.producedBags),
+      }),
+    };
+    const saved =
+      completeDialog.mode === "qc"
+        ? await runStageAction("qc", body, "Quality Check recorded")
+        : await runStageAction(
+            "complete",
+            body,
+            isCompletingDispatch
+              ? "Batch dispatched"
+              : `${stageLabel(completeDialog.stageKey)} completed. Start the next stage when ready.`,
+          );
+    if (saved) closeCompleteDialog();
   };
-  const requiredChamberType = nextChamberType[completeDialog.nextStageKey];
+
+  // ── Start next stage ───────────────────────────────────────────────────────
+  // The Spawn Vault source is chosen here, when Spawn Mixing starts, because
+  // the vendor delivers the spawn only at that point.
+  const isStartingSpawnMixing = startDialog.stageKey === "SPAWN_MIXING";
+  const requiredChamberType = NEXT_CHAMBER_TYPE[startDialog.stageKey];
   const availableNextChambers = (chambers ?? []).filter(
     (chamber: any) =>
       chamber.chamberType === requiredChamberType &&
       chamber.status === "idle" &&
       !chamber.currentBatchId,
   );
-  const isCompletingDispatch = completeDialog.stageKey === "DISPATCH";
-  const isEnteringBulkChamber = completeDialog.nextStageKey === "BULK_CHAMBER";
-  const imagesReady = stageImages[0] !== null && stageImages[1] !== null;
   const spawnReady =
-    !isSpawnMixing ||
-    (completeDialog.spawnType === "both"
-      ? !!completeDialog.internalSpawnRef &&
-        Number(completeDialog.internalSpawnQty) > 0 &&
-        !!completeDialog.externalSpawnRef &&
-        Number(completeDialog.externalSpawnQty) > 0
-      : !!completeDialog.spawnRef && Number(completeDialog.spawnQty) > 0);
-  const chamberReady = !requiredChamberType || !!completeDialog.chamberId;
-  const producedBagsReady =
-    !isCompletingDispatch ||
-    (Number.isInteger(Number(completeDialog.producedBags)) &&
-      Number(completeDialog.producedBags) > 0);
-  const canSubmit =
-    spawnReady &&
-    chamberReady &&
-    producedBagsReady &&
-    !advanceMutation.isPending;
+    !isStartingSpawnMixing ||
+    (startDialog.spawnType === "both"
+      ? !!startDialog.internalSpawnRef &&
+        Number(startDialog.internalSpawnQty) > 0 &&
+        !!startDialog.externalSpawnRef &&
+        Number(startDialog.externalSpawnQty) > 0
+      : !!startDialog.spawnRef && Number(startDialog.spawnQty) > 0);
+  const chamberReady = !requiredChamberType || !!startDialog.chamberId;
+  const canSubmitStart = spawnReady && chamberReady && !stageActionPending;
 
-  const handleCompleteStage = () => {
-    advanceMutation.mutate({
-      id: batchId,
-      data: {
-        nextStage: completeDialog.nextStageKey as any,
-        notes: completeDialog.notes || null,
-        verificationImages: stageImages.filter(Boolean),
-        completedAt: completeDialog.completedAt ? new Date(completeDialog.completedAt).toISOString() : undefined,
-        nextEnteredAt: completeDialog.nextEnteredAt ? new Date(completeDialog.nextEnteredAt).toISOString() : undefined,
-        ...(requiredChamberType && {
-          chamberId: Number(completeDialog.chamberId),
+  const handleStartStage = async () => {
+    if (!confirmFarFuture(startDialog.startedAt, "start")) return;
+    const saved = await runStageAction(
+      "start",
+      {
+        nextStage: startDialog.stageKey,
+        startedAt: startDialog.startedAt
+          ? new Date(startDialog.startedAt).toISOString()
+          : undefined,
+        ...(requiredChamberType && { chamberId: Number(startDialog.chamberId) }),
+        ...(isStartingSpawnMixing && {
+          spawnBatchType: startDialog.spawnType,
+          spawnUsages:
+            startDialog.spawnType === "both"
+              ? [
+                  { spawnEntryId: Number(startDialog.internalSpawnRef), quantityUsedKg: Number(startDialog.internalSpawnQty) },
+                  { spawnEntryId: Number(startDialog.externalSpawnRef), quantityUsedKg: Number(startDialog.externalSpawnQty) },
+                ]
+              : [{ spawnEntryId: Number(startDialog.spawnRef), quantityUsedKg: Number(startDialog.spawnQty) }],
         }),
-        ...(isCompletingDispatch && {
-          producedBags: Number(completeDialog.producedBags),
-        }),
-        ...(isSpawnMixing && {
-          spawnBatchType: completeDialog.spawnType,
-          // Populate the legacy fields as well as spawnUsages. This keeps the
-          // request compatible with the single-source validator while the
-          // server uses spawnUsages to deduct both selected vault entries.
-          spawnEntryId: Number(
-            completeDialog.spawnType === "both"
-              ? completeDialog.internalSpawnRef
-              : completeDialog.spawnRef,
-          ),
-          spawnQuantityUsed: Number(
-            completeDialog.spawnType === "both"
-              ? completeDialog.internalSpawnQty
-              : completeDialog.spawnQty,
-          ),
-          ...(completeDialog.spawnType === "both" && {
-            spawnUsages: [
-              { spawnEntryId: Number(completeDialog.internalSpawnRef), quantityUsedKg: Number(completeDialog.internalSpawnQty) },
-              { spawnEntryId: Number(completeDialog.externalSpawnRef), quantityUsedKg: Number(completeDialog.externalSpawnQty) },
-            ],
-          }),
-        }),
-      } as any,
-    });
+      },
+      `${stageLabel(startDialog.stageKey)} started`,
+    );
+    if (saved) setStartDialog(EMPTY_START_DIALOG);
   };
 
   // Determine stage statuses from stageLogs
@@ -475,10 +527,26 @@ export default function BatchDetail() {
   }, [batch?.stageLogs, (batch as any)?.environmentReadings]);
 
   const currentStageKey = batch?.currentStage ?? "PRE_WETTING";
+  const inProduction =
+    batch?.status === "active" && currentStageKey !== "COMPLETED";
+  // The current stage is done and the batch waits for the user to start the
+  // next one. Readings can still be logged against it meanwhile.
+  const stageCompletedAt = (batch as any)?.stageCompletedAt as string | null | undefined;
+  const isWaiting = inProduction && !!stageCompletedAt;
+  const waitingForStageKey = isWaiting ? nextStageOf(currentStageKey) : null;
+  const qcLog = (batch?.stageLogs ?? []).find(
+    (log: any) => log.stage === "QUALITY_CHECK" && log.exitedAt,
+  ) as any;
+  const qcDue = isWaiting && currentStageKey === "BULK_CHAMBER" && !qcLog;
+  // Batches created before QC became a step may still be in a QC stage.
+  const legacyQcActive =
+    inProduction && currentStageKey === "QUALITY_CHECK" && !stageCompletedAt;
   const preWettingChamberLabel = assignedPreWettingChamber?.name;
   const turnChamberLabel = assignedTurnChamber?.name;
   const bulkChamberLabel = assignedBulkChamber?.name;
-  const batchCreatedAt = batch ? new Date(batch.createdAt) : new Date();
+  const batchStartedAt = new Date(
+    (batch as any)?.startedAt ?? batch?.createdAt ?? Date.now(),
+  );
 
   // Formulation stats from saved materials (read-only, no local state)
   const formulationStats = useMemo(() => {
@@ -746,24 +814,54 @@ export default function BatchDetail() {
                   Production Stage Pipeline
                 </CardTitle>
               </CardHeader>
-              <CardContent className="p-4">
+              <CardContent className="p-4 space-y-4">
+                {isWaiting && waitingForStageKey && (
+                  <div className="flex flex-col gap-3 rounded-sm border border-amber-300 bg-amber-50 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="text-sm">
+                      <p className="font-semibold text-amber-900">
+                        {stageLabel(currentStageKey)} completed on{" "}
+                        {new Date(stageCompletedAt!).toLocaleString([], {
+                          dateStyle: "medium",
+                          timeStyle: "short",
+                        })}
+                        . Waiting to start {stageLabel(waitingForStageKey)}.
+                      </p>
+                      <p className="text-xs text-amber-800">
+                        {qcDue
+                          ? "Record the Quality Check before starting Spawn Mixing. You can keep logging readings while the batch waits."
+                          : "You can keep logging readings while the batch waits."}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 gap-2">
+                      <Button size="sm" variant="outline" className="h-8 rounded-sm bg-white" onClick={openReadingDialog}>
+                        <Thermometer className="w-3.5 h-3.5 mr-1" /> Log Reading
+                      </Button>
+                      {qcDue ? (
+                        <Button size="sm" className="h-8 rounded-sm" onClick={() => openCompleteDialog("QUALITY_CHECK", "qc")}>
+                          <ShieldCheck className="w-3.5 h-3.5 mr-1" /> Record QC
+                        </Button>
+                      ) : (
+                        <Button size="sm" className="h-8 rounded-sm" onClick={() => openStartDialog(waitingForStageKey)}>
+                          <Play className="w-3.5 h-3.5 mr-1" /> Start {stageLabel(waitingForStageKey)}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                )}
                 <div className="overflow-x-auto">
                   <div className="flex gap-2 min-w-max pb-2">
                     {STAGE_SEQ.map((stage, idx) => {
                       const isCompleted = completedStageKeys.has(stage.key);
-                      const isActive = stage.key === currentStageKey;
+                      const isCurrent = stage.key === currentStageKey;
+                      const isActive = isCurrent && inProduction && !isWaiting;
+                      const isReady = stage.key === waitingForStageKey;
                       const isPending = !isCompleted && !isActive;
 
-                      const expectedStart = addDays(
-                        new Date(batch.stageEnteredAt ?? batchCreatedAt),
-                        stage.dayStart,
-                      );
+                      // Plan dates count from the batch start, not the current stage.
+                      const expectedStart = addDays(batchStartedAt, stage.dayStart);
                       const expectedEnd =
                         stage.duration > 0
-                          ? addDays(
-                              new Date(batch.stageEnteredAt ?? batchCreatedAt),
-                              stage.dayStart + stage.duration,
-                            )
+                          ? addDays(batchStartedAt, stage.dayStart + stage.duration)
                           : null;
                       const logEntry = batch.stageLogs?.find(
                         (l: any) => l.stage === stage.key,
@@ -778,9 +876,11 @@ export default function BatchDetail() {
                             className={`w-36 rounded-sm border-2 p-3 transition-all ${
                               isActive
                                 ? "border-primary bg-primary/5 shadow-sm"
-                                : isCompleted
-                                  ? "border-green-300 bg-green-50/50"
-                                  : "border-border bg-muted/20 opacity-60"
+                                : isReady
+                                  ? "border-amber-300 bg-amber-50/60"
+                                  : isCompleted
+                                    ? "border-green-300 bg-green-50/50"
+                                    : "border-border bg-muted/20 opacity-60"
                             }`}
                           >
                             {/* Status icon */}
@@ -789,6 +889,8 @@ export default function BatchDetail() {
                                 <CheckCircle2 className="w-4 h-4 text-green-600" />
                               ) : isActive ? (
                                 <Clock className="w-4 h-4 text-primary animate-pulse" />
+                              ) : isReady ? (
+                                <Play className="w-4 h-4 text-amber-600" />
                               ) : (
                                 <Circle className="w-4 h-4 text-muted-foreground/40" />
                               )}
@@ -796,16 +898,20 @@ export default function BatchDetail() {
                                 className={`text-[10px] font-semibold uppercase tracking-wider ${
                                   isActive
                                     ? "text-primary"
-                                    : isCompleted
-                                      ? "text-green-700"
-                                      : "text-muted-foreground/50"
+                                    : isReady
+                                      ? "text-amber-700"
+                                      : isCompleted
+                                        ? "text-green-700"
+                                        : "text-muted-foreground/50"
                                 }`}
                               >
                                 {isActive
                                   ? "Active"
-                                  : isCompleted
-                                    ? "Done"
-                                    : "Pending"}
+                                  : isReady
+                                    ? "Ready to start"
+                                    : isCompleted
+                                      ? "Done"
+                                      : "Pending"}
                               </span>
                             </div>
 
@@ -840,8 +946,8 @@ export default function BatchDetail() {
                               )}
                             </div>
 
-                            {/* Complete button */}
-                            {isActive && activeChamber && (
+                            {/* Readings stay available while the batch waits after this stage. */}
+                            {isCurrent && inProduction && (
                               <Button
                                 size="sm"
                                 variant="outline"
@@ -851,18 +957,26 @@ export default function BatchDetail() {
                                 <Plus className="w-3 h-3 mr-1" /> Log Reading
                               </Button>
                             )}
-                            {isActive &&
-                              batch.status !== "completed" &&
-                              (stage.key === "DISPATCH" ||
-                                (batch.status as string) !== "dispatched") && (
-                                <Button
-                                  size="sm"
-                                  className="w-full mt-3 h-7 text-xs rounded-sm"
-                                  onClick={() => openCompleteDialog(stage.key)}
-                                >
-                                  Complete ✓
-                                </Button>
-                              )}
+                            {isActive && (
+                              <Button
+                                size="sm"
+                                className="w-full mt-3 h-7 text-xs rounded-sm"
+                                onClick={() => openCompleteDialog(stage.key)}
+                              >
+                                Complete ✓
+                              </Button>
+                            )}
+                            {isReady && (
+                              <Button
+                                size="sm"
+                                className="w-full mt-3 h-7 text-xs rounded-sm"
+                                disabled={qcDue}
+                                title={qcDue ? "Record the Quality Check first" : undefined}
+                                onClick={() => openStartDialog(stage.key)}
+                              >
+                                <Play className="w-3 h-3 mr-1" /> Start
+                              </Button>
+                            )}
 
                             {/* Verification image thumbnails — clickable */}
                             {isCompleted &&
@@ -896,6 +1010,71 @@ export default function BatchDetail() {
                             <div
                               className={`w-4 h-0.5 shrink-0 ${isCompleted ? "bg-green-400" : "bg-border"}`}
                             />
+                          )}
+
+                          {/* Quality Check: a quick step between Bulk Chamber and Spawn Mixing */}
+                          {stage.key === "BULK_CHAMBER" && (
+                            <>
+                              <div
+                                className={`w-28 rounded-sm border-2 border-dashed p-2.5 ${
+                                  qcLog
+                                    ? "border-green-300 bg-green-50/50"
+                                    : qcDue || legacyQcActive
+                                      ? "border-amber-300 bg-amber-50/60"
+                                      : "border-border bg-muted/20 opacity-60"
+                                }`}
+                              >
+                                <div className="flex items-center gap-1.5 mb-1">
+                                  {qcLog ? (
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-green-600" />
+                                  ) : (
+                                    <ShieldCheck className={`w-3.5 h-3.5 ${qcDue || legacyQcActive ? "text-amber-600" : "text-muted-foreground/40"}`} />
+                                  )}
+                                  <span className="text-xs font-semibold">QC Check</span>
+                                </div>
+                                {qcLog ? (
+                                  <>
+                                    <p className="text-[11px] text-green-700 font-medium">
+                                      Done{" "}
+                                      {new Date(qcLog.exitedAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}
+                                    </p>
+                                    {qcLog.notes && (
+                                      <p className="text-[10px] text-muted-foreground truncate" title={qcLog.notes}>
+                                        {qcLog.notes}
+                                      </p>
+                                    )}
+                                    {qcLog.verificationImages?.length > 0 && (
+                                      <div className="flex gap-1 mt-1.5">
+                                        {qcLog.verificationImages.slice(0, 2).map((img: string, i: number) => (
+                                          <button
+                                            key={i}
+                                            type="button"
+                                            onClick={() => setLightboxSrc(img)}
+                                            className="w-7 h-7 rounded-sm overflow-hidden border border-green-300 hover:border-primary cursor-zoom-in"
+                                            title="Click to enlarge"
+                                          >
+                                            <img src={apiAssetUrl(img)} crossOrigin="use-credentials" className="w-full h-full object-cover" alt={`QC ${i + 1}`} />
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </>
+                                ) : qcDue || legacyQcActive ? (
+                                  <Button
+                                    size="sm"
+                                    className="w-full mt-1 h-7 text-xs rounded-sm"
+                                    onClick={() =>
+                                      openCompleteDialog("QUALITY_CHECK", qcDue ? "qc" : "complete")
+                                    }
+                                  >
+                                    Record QC
+                                  </Button>
+                                ) : (
+                                  <p className="text-[10px] text-muted-foreground">After Bulk Chamber</p>
+                                )}
+                              </div>
+                              <div className={`w-4 h-0.5 shrink-0 ${qcLog ? "bg-green-400" : "bg-border"}`} />
+                            </>
                           )}
                         </div>
                       );
@@ -934,36 +1113,44 @@ export default function BatchDetail() {
                       ? `${((batch as any).spawnUsage.sources ?? [{ quantityUsedKg: (batch as any).spawnUsage.quantityUsedKg }]).reduce((sum: number, source: any) => sum + Number(source.quantityUsedKg), 0)} kg total`
                       : "-"}
                   </p>
-                  {((batch as any).spawnUsage?.sources ?? []).map((source: any) => (
-                    <p key={source.spawnEntryId} className="text-xs font-mono text-muted-foreground">
-                      {source.sourceTypeSnapshot}: {source.quantityUsedKg} kg
-                    </p>
-                  ))}
-                  {(batch as any).spawnUsage && ((batch as any).spawnUsage.sources?.length ?? 1) === 1 && (
-                    <div className="mt-2 flex gap-2">
-                      <Input
-                        type="number"
-                        min="0.0001"
-                        step="0.0001"
-                        value={spawnEditQuantity}
-                        onChange={(event) =>
-                          setSpawnEditQuantity(event.target.value)
-                        }
-                        placeholder="Correct quantity"
-                        className="h-8 font-mono"
-                      />
-                      <Button
-                        size="sm"
-                        className="h-8"
-                        disabled={
-                          savingSpawnEdit || !(Number(spawnEditQuantity) > 0)
-                        }
-                        onClick={saveSpawnQuantity}
-                      >
-                        Update
-                      </Button>
-                    </div>
-                  )}
+                  {/* Each source can be corrected while the batch is in production. */}
+                  {((batch as any).spawnUsage?.sources ?? []).map((source: any) => {
+                    const key = String(source.spawnEntryId);
+                    const value = spawnEditQuantities[key] ?? "";
+                    return (
+                      <div key={key} className="mt-1">
+                        <p className="text-xs font-mono text-muted-foreground">
+                          {source.sourceTypeSnapshot}: {source.quantityUsedKg} kg
+                        </p>
+                        {batch.status === "active" && (
+                          <div className="mt-1 flex gap-2">
+                            <Input
+                              type="number"
+                              min="0.0001"
+                              step="0.0001"
+                              value={value}
+                              onChange={(event) =>
+                                setSpawnEditQuantities((current) => ({
+                                  ...current,
+                                  [key]: event.target.value,
+                                }))
+                              }
+                              placeholder="Correct quantity"
+                              className="h-8 font-mono"
+                            />
+                            <Button
+                              size="sm"
+                              className="h-8"
+                              disabled={savingSpawnEdit !== null || !(Number(value) > 0)}
+                              onClick={() => saveSpawnQuantity(Number(source.spawnEntryId))}
+                            >
+                              {savingSpawnEdit === Number(source.spawnEntryId) ? "Saving…" : "Update"}
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </CardContent>
               </Card>
               <Card className="rounded-sm shadow-none">
@@ -1024,7 +1211,14 @@ export default function BatchDetail() {
                           ))}</div>
                         ) : "—"}</td>
                         <td className="px-4 text-xs text-muted-foreground max-w-[180px] truncate">{log?.notes || "—"}</td>
-                        <td className="px-4 font-mono text-xs text-muted-foreground">{reading?.recordedAt ? new Date(reading.recordedAt).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "—"}</td>
+                        <td className="px-4 font-mono text-xs text-muted-foreground">
+                          {reading?.recordedAt ? new Date(reading.recordedAt).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "—"}
+                          {reading?.duringWait && (
+                            <Badge variant="outline" className="ml-2 border-amber-300 bg-amber-50 px-1.5 py-0 text-[10px] font-sans text-amber-800">
+                              While waiting
+                            </Badge>
+                          )}
+                        </td>
                         <td className="px-4 font-mono text-right">{reading?.temperatureCelsius ?? "-"}</td>
                         <td className="px-4 font-mono text-right">{reading?.nh3Ppm ?? "-"}</td>
                         <td className="px-4 font-mono text-right">{reading?.co2Percent ?? "-"}</td>
@@ -1113,8 +1307,12 @@ export default function BatchDetail() {
             <div className="space-y-1.5">
               <Label>Stage / Chamber</Label>
               <div className="rounded-md border bg-muted px-3 py-2 text-sm font-semibold">
-                {STAGE_SEQ.find((stage) => stage.key === currentStageKey)?.label} · {activeChamber?.name}
+                {stageLabel(currentStageKey)}
+                {isWaiting ? " (completed, waiting)" : ""} · {activeChamber?.name ?? "No chamber"}
               </div>
+              <p className="text-xs text-muted-foreground">
+                A back-dated reading is filed under the stage and chamber the batch had at that date.
+              </p>
             </div>
             <div className="grid grid-cols-2 gap-3">
               {([
@@ -1152,34 +1350,40 @@ export default function BatchDetail() {
       <Dialog
         open={completeDialog.open}
         onOpenChange={(open) => {
-          if (!open) {
-            setCompleteDialog((p) => ({ ...p, open: false }));
-            setStageImages([null, null]);
-          }
+          if (!open) closeCompleteDialog();
         }}
       >
         <DialogContent className="rounded-sm border-border max-w-md shadow-xl">
           <DialogHeader>
             <DialogTitle className="text-base font-semibold">
-              Complete Stage:{" "}
-              {STAGE_SEQ.find((s) => s.key === completeDialog.stageKey)?.label}
+              {isQcStep
+                ? "Quality Check"
+                : `Complete Stage: ${stageLabel(completeDialog.stageKey)}`}
             </DialogTitle>
             <p className="text-sm text-muted-foreground">
-              Verification photos are optional for this stage.
+              {isQcStep
+                ? "Add a note and verification photos for the quality check."
+                : isCompletingDispatch
+                  ? "Verification photos are optional for this stage."
+                  : "The next stage will not start automatically. Start it from the batch page when the batch is ready."}
             </p>
           </DialogHeader>
 
           <div className="space-y-4 pt-1">
-            <div className="space-y-1.5">
-              <Label>Stage Completion Date & Time (Optional)</Label>
-              <Input type="datetime-local" value={completeDialog.completedAt} onChange={(event) => setCompleteDialog((current) => ({ ...current, completedAt: event.target.value }))} />
-              <p className="text-xs text-muted-foreground">If left blank, the current device date and time will be recorded automatically.</p>
-            </div>
-            {completeDialog.nextStageKey !== "COMPLETED" && (
+            {!isQcStep && (
               <div className="space-y-1.5">
-                <Label>Next Stage Entry Date & Time (Optional)</Label>
-                <Input type="datetime-local" value={completeDialog.nextEnteredAt} onChange={(event) => setCompleteDialog((current) => ({ ...current, nextEnteredAt: event.target.value }))} />
-                <p className="text-xs text-muted-foreground">If left blank, the current device date and time will be recorded automatically.</p>
+                <Label>Stage Completion Date & Time (Optional)</Label>
+                <Input type="datetime-local" value={completeDialog.completedAt} onChange={(event) => setCompleteDialog((current) => ({ ...current, completedAt: event.target.value }))} />
+                <p className="text-xs text-muted-foreground">
+                  {isCompletingDispatch
+                    ? "Any past date and time can be used; Dispatch cannot be dated in the future. If left blank, the current date and time will be recorded."
+                    : "Any past or future date and time can be used. If left blank, the current date and time will be recorded."}
+                </p>
+                {dispatchDateInFuture && (
+                  <p className="text-xs text-destructive flex items-center gap-1">
+                    <AlertTriangle className="w-3.5 h-3.5" /> Dispatch adds grow bags to stock, so it cannot be dated in the future.
+                  </p>
+                )}
               </div>
             )}
             {/* Image capture — two slots */}
@@ -1252,47 +1456,6 @@ export default function BatchDetail() {
               </div>
             </div>
 
-            {requiredChamberType && (
-              <div className="p-3 bg-muted/30 border border-border rounded-sm space-y-3">
-                <p className="text-xs font-semibold uppercase tracking-wider text-foreground">
-                  {requiredChamberType.replace("_", " ")} Chamber
-                </p>
-                <Select
-                  value={completeDialog.chamberId}
-                  onValueChange={(value) =>
-                    setCompleteDialog((previous) => ({
-                      ...previous,
-                      chamberId: value,
-                    }))
-                  }
-                >
-                  <SelectTrigger className="rounded-sm h-9 bg-white">
-                    <SelectValue placeholder="Select an available turn chamber..." />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {availableNextChambers.map((chamber: any) => (
-                      <SelectItem key={chamber.id} value={String(chamber.id)}>
-                        {chamber.name}
-                        {chamber.capacity ? ` - ${chamber.capacity} bags` : ""}
-                      </SelectItem>
-                    ))}
-                    {availableNextChambers.length === 0 && (
-                      <SelectItem value="__none__" disabled>
-                        No {requiredChamberType.replace("_", " ")} chambers
-                        available
-                      </SelectItem>
-                    )}
-                  </SelectContent>
-                </Select>
-                {!completeDialog.chamberId && (
-                  <p className="text-xs text-amber-600 flex items-center gap-1">
-                    <AlertTriangle className="w-3.5 h-3.5" /> Select an
-                    available {requiredChamberType.replace("_", " ")} chamber.
-                  </p>
-                )}
-              </div>
-            )}
-
             {isCompletingDispatch && (
               <div className="p-3 bg-muted/30 border border-border rounded-sm space-y-3">
                 <p className="text-xs font-semibold uppercase tracking-wider text-foreground">
@@ -1323,57 +1486,119 @@ export default function BatchDetail() {
                 )}
               </div>
             )}
-            {false && isEnteringBulkChamber && (
+
+            {/* Notes */}
+            <div className="space-y-1.5">
+              <Label className="text-xs uppercase tracking-wider text-muted-foreground">
+                Notes (optional)
+              </Label>
+              <Input
+                value={completeDialog.notes}
+                onChange={(e) =>
+                  setCompleteDialog((p) => ({ ...p, notes: e.target.value }))
+                }
+                className="rounded-sm h-9"
+                placeholder="Any observations for this stage…"
+              />
+            </div>
+          </div>
+
+          <DialogFooter className="pt-2">
+            <Button variant="outline" className="rounded-sm" onClick={closeCompleteDialog}>
+              Cancel
+            </Button>
+            <Button
+              className="rounded-sm"
+              disabled={!canSubmitComplete}
+              onClick={handleCompleteStage}
+            >
+              {stageActionPending
+                ? "Saving…"
+                : !producedBagsReady
+                  ? "Enter produced bags"
+                  : isQcStep
+                    ? "Save Quality Check ✓"
+                    : "Mark Stage Complete ✓"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* ── Start Stage Dialog ─────────────────────────────────────────────────── */}
+      <Dialog
+        open={startDialog.open}
+        onOpenChange={(open) => {
+          if (!open) setStartDialog(EMPTY_START_DIALOG);
+        }}
+      >
+        <DialogContent className="rounded-sm border-border max-w-md shadow-xl">
+          <DialogHeader>
+            <DialogTitle className="text-base font-semibold">
+              Start Stage: {stageLabel(startDialog.stageKey)}
+            </DialogTitle>
+            <p className="text-sm text-muted-foreground">
+              {isStartingSpawnMixing
+                ? "Select the Spawn Vault source delivered for this batch. The quantity is deducted from the vault when the stage starts."
+                : "The batch moves out of its current chamber when this stage starts."}
+            </p>
+          </DialogHeader>
+
+          <div className="space-y-4 pt-1">
+            <div className="space-y-1.5">
+              <Label>Stage Start Date & Time (Optional)</Label>
+              <Input type="datetime-local" value={startDialog.startedAt} onChange={(event) => setStartDialog((current) => ({ ...current, startedAt: event.target.value }))} />
+              <p className="text-xs text-muted-foreground">Any past or future date and time can be used. If left blank, the current date and time will be recorded.</p>
+            </div>
+            {requiredChamberType && (
               <div className="p-3 bg-muted/30 border border-border rounded-sm space-y-3">
                 <p className="text-xs font-semibold uppercase tracking-wider text-foreground">
-                  Bulk Chamber
+                  {requiredChamberType.replace("_", " ")} Chamber
                 </p>
                 <Select
-                  value={completeDialog.chamberId}
+                  value={startDialog.chamberId}
                   onValueChange={(value) =>
-                    setCompleteDialog((previous) => ({
+                    setStartDialog((previous) => ({
                       ...previous,
                       chamberId: value,
                     }))
                   }
                 >
                   <SelectTrigger className="rounded-sm h-9 bg-white">
-                    <SelectValue placeholder="Select an available bulk chamber..." />
+                    <SelectValue placeholder="Select an available turn chamber..." />
                   </SelectTrigger>
                   <SelectContent>
-                    {availableBulkChambers.map((chamber: any) => (
+                    {availableNextChambers.map((chamber: any) => (
                       <SelectItem key={chamber.id} value={String(chamber.id)}>
                         {chamber.name}
                         {chamber.capacity ? ` - ${chamber.capacity} bags` : ""}
                       </SelectItem>
                     ))}
-                    {availableBulkChambers.length === 0 && (
+                    {availableNextChambers.length === 0 && (
                       <SelectItem value="__none__" disabled>
-                        No bulk chambers available
+                        No {requiredChamberType.replace("_", " ")} chambers
+                        available
                       </SelectItem>
                     )}
                   </SelectContent>
                 </Select>
-                {!completeDialog.chamberId && (
+                {!startDialog.chamberId && (
                   <p className="text-xs text-amber-600 flex items-center gap-1">
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    {availableBulkChambers.length === 0
-                      ? "Create a Bulk chamber or make an occupied chamber available first."
-                      : "Select a Bulk chamber to continue."}
+                    <AlertTriangle className="w-3.5 h-3.5" /> Select an
+                    available {requiredChamberType.replace("_", " ")} chamber.
                   </p>
                 )}
               </div>
             )}
             {/* Spawn Mixing extras */}
-            {isSpawnMixing && (
+            {isStartingSpawnMixing && (
               <div className="p-3 bg-muted/30 border border-border rounded-sm space-y-3">
                 <p className="text-xs font-semibold uppercase tracking-wider text-foreground">
                   Spawn Vault Source
                 </p>
                 <RadioGroup
-                  value={completeDialog.spawnType}
+                  value={startDialog.spawnType}
                   onValueChange={(v) =>
-                    setCompleteDialog((p) => ({
+                    setStartDialog((p) => ({
                       ...p,
                       spawnType: v as any,
                       spawnRef: "",
@@ -1406,11 +1631,11 @@ export default function BatchDetail() {
                     </Label>
                   </div>
                 </RadioGroup>
-                {completeDialog.spawnType === "both" ? (
+                {startDialog.spawnType === "both" ? (
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div className="space-y-2 rounded-sm border bg-white p-3">
                       <Label className="text-xs font-semibold uppercase text-muted-foreground">Internal Lab</Label>
-                      <Select value={completeDialog.internalSpawnRef} onValueChange={(value) => setCompleteDialog((p) => ({ ...p, internalSpawnRef: value }))}>
+                      <Select value={startDialog.internalSpawnRef} onValueChange={(value) => setStartDialog((p) => ({ ...p, internalSpawnRef: value }))}>
                         <SelectTrigger className="rounded-sm h-9"><SelectValue placeholder="Select lab batch..." /></SelectTrigger>
                         <SelectContent>
                           {internalSpawnEntries.map((entry: any) => (
@@ -1420,13 +1645,13 @@ export default function BatchDetail() {
                           ))}
                         </SelectContent>
                       </Select>
-                      <Input type="number" min="0.0001" step="0.0001" value={completeDialog.internalSpawnQty}
-                        onChange={(e) => setCompleteDialog((p) => ({ ...p, internalSpawnQty: e.target.value }))}
+                      <Input type="number" min="0.0001" step="0.0001" value={startDialog.internalSpawnQty}
+                        onChange={(e) => setStartDialog((p) => ({ ...p, internalSpawnQty: e.target.value }))}
                         className="rounded-sm h-9 font-mono" placeholder="Internal quantity (kg)" />
                     </div>
                     <div className="space-y-2 rounded-sm border bg-white p-3">
                       <Label className="text-xs font-semibold uppercase text-muted-foreground">External Vendor</Label>
-                      <Select value={completeDialog.externalSpawnRef} onValueChange={(value) => setCompleteDialog((p) => ({ ...p, externalSpawnRef: value }))}>
+                      <Select value={startDialog.externalSpawnRef} onValueChange={(value) => setStartDialog((p) => ({ ...p, externalSpawnRef: value }))}>
                         <SelectTrigger className="rounded-sm h-9"><SelectValue placeholder="Select external batch..." /></SelectTrigger>
                         <SelectContent>
                           {externalSpawnEntries.map((entry: any) => (
@@ -1436,16 +1661,16 @@ export default function BatchDetail() {
                           ))}
                         </SelectContent>
                       </Select>
-                      <Input type="number" min="0.0001" step="0.0001" value={completeDialog.externalSpawnQty}
-                        onChange={(e) => setCompleteDialog((p) => ({ ...p, externalSpawnQty: e.target.value }))}
+                      <Input type="number" min="0.0001" step="0.0001" value={startDialog.externalSpawnQty}
+                        onChange={(e) => setStartDialog((p) => ({ ...p, externalSpawnQty: e.target.value }))}
                         className="rounded-sm h-9 font-mono" placeholder="External quantity (kg)" />
                     </div>
                   </div>
-                ) : completeDialog.spawnType === "internal" ? (
+                ) : startDialog.spawnType === "internal" ? (
                   <Select
-                    value={completeDialog.spawnRef}
+                    value={startDialog.spawnRef}
                     onValueChange={(v) =>
-                      setCompleteDialog((p) => ({ ...p, spawnRef: v }))
+                      setStartDialog((p) => ({ ...p, spawnRef: v }))
                     }
                   >
                     <SelectTrigger className="rounded-sm h-9 bg-white">
@@ -1470,9 +1695,9 @@ export default function BatchDetail() {
                   </Select>
                 ) : (
                   <Select
-                    value={completeDialog.spawnRef}
+                    value={startDialog.spawnRef}
                     onValueChange={(value) =>
-                      setCompleteDialog((p) => ({ ...p, spawnRef: value }))
+                      setStartDialog((p) => ({ ...p, spawnRef: value }))
                     }
                   >
                     <SelectTrigger className="rounded-sm h-9 bg-white">
@@ -1492,13 +1717,13 @@ export default function BatchDetail() {
                     </SelectContent>
                   </Select>
                 )}
-                {completeDialog.spawnType !== "both" && <Input
+                {startDialog.spawnType !== "both" && <Input
                   type="number"
                   min="0.0001"
                   step="0.0001"
-                  value={completeDialog.spawnQty}
+                  value={startDialog.spawnQty}
                   onChange={(e) =>
-                    setCompleteDialog((p) => ({
+                    setStartDialog((p) => ({
                       ...p,
                       spawnQty: e.target.value,
                     }))
@@ -1506,7 +1731,7 @@ export default function BatchDetail() {
                   className="rounded-sm h-9 bg-white font-mono"
                   placeholder="Quantity used (kg)"
                 />}
-                {completeDialog.spawnType !== "both" && !completeDialog.spawnRef && (
+                {startDialog.spawnType !== "both" && !startDialog.spawnRef && (
                   <p className="text-xs text-amber-600 flex items-center gap-1">
                     <AlertTriangle className="w-3.5 h-3.5" /> Spawn batch
                     reference required
@@ -1514,48 +1739,24 @@ export default function BatchDetail() {
                 )}
               </div>
             )}
-
-            {/* Notes */}
-            <div className="space-y-1.5">
-              <Label className="text-xs uppercase tracking-wider text-muted-foreground">
-                Notes (optional)
-              </Label>
-              <Input
-                value={completeDialog.notes}
-                onChange={(e) =>
-                  setCompleteDialog((p) => ({ ...p, notes: e.target.value }))
-                }
-                className="rounded-sm h-9"
-                placeholder="Any observations for this stage…"
-              />
-            </div>
           </div>
 
           <DialogFooter className="pt-2">
-            <Button
-              variant="outline"
-              className="rounded-sm"
-              onClick={() => {
-                setCompleteDialog((p) => ({ ...p, open: false }));
-                setStageImages([null, null]);
-              }}
-            >
+            <Button variant="outline" className="rounded-sm" onClick={() => setStartDialog(EMPTY_START_DIALOG)}>
               Cancel
             </Button>
             <Button
               className="rounded-sm"
-              disabled={!canSubmit}
-              onClick={handleCompleteStage}
+              disabled={!canSubmitStart}
+              onClick={handleStartStage}
             >
-              {advanceMutation.isPending
+              {stageActionPending
                 ? "Saving…"
                 : !spawnReady
                   ? "Select spawn batch"
                   : !chamberReady
                     ? "Select the required chamber"
-                    : !producedBagsReady
-                      ? "Enter produced bags"
-                      : "Mark Stage Complete ✓"}
+                    : "Start Stage ▶"}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -204,18 +204,19 @@ test("disbursement retry is idempotent and changed retry is rejected", async () 
 
 test("disbursement with bank charges and TDS creates properly balanced journal lines", async () => {
   const {f, body} = await payableFixture();
-  const result = await f.call("post", "/ap/:id/payment", { ...body, amount: 3000, bankCharges: 100, tdsAmount: 50, chargesAccountId: "5150", tdsAccountId: "5160" }, { id: 20 });
+  const result = await f.call("post", "/ap/:id/payment", { ...body, amount: 3000, bankCharges: 100, tdsAmount: 50, tdsAccountId: "5160" }, { id: 20 });
   assert.equal(result.statusCode, 201);
   const lines = f.rows("journalLinesTable").filter(row => row.journalEntryId === result.body.journalEntryId);
-  assert.equal(lines.length, 4);
+  assert.equal(lines.length, 5);
   const apLine = lines.find(l => l.accountId === body.toAccountId);
   const chargeLine = lines.find(l => l.accountCode === "5150");
   const tdsLine = lines.find(l => l.accountCode === "5160");
-  const bankLine = lines.find(l => l.accountId === 100);
+  const bankLines = lines.filter(l => l.accountId === 100);
   assert.equal(apLine.debit, 3000);
   assert.equal(chargeLine.debit, 100);
   assert.equal(tdsLine.credit, 50);
-  assert.equal(bankLine.credit, 3050); // net disbursed: 3000 + 100 - 50 = 3050
+  // Vendor gets 3000 - 50 TDS; the 100 charges leave the same bank as their own line (3050 in all).
+  assert.deepEqual(bankLines.map(l => l.credit), [2950, 100]);
   const totalDebit = lines.reduce((s, l) => s + (l.debit || 0), 0);
   const totalCredit = lines.reduce((s, l) => s + (l.credit || 0), 0);
   assert.equal(totalDebit, 3100);

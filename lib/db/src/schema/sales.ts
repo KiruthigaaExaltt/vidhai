@@ -461,6 +461,12 @@ export const salesPaymentsTable = mongoTable("sales_payments", {
   // Accounts the user chose for TDS and bank charges (no defaults).
   tdsAccountId: integer("tds_account_id"),
   chargesAccountId: integer("charges_account_id"),
+  // Where the bank charges were paid from; empty on older payments, which
+  // netted them off the settlement account.
+  chargesPaidFromAccountId: integer("charges_paid_from_account_id"),
+  // Transaction fees: posted to the system Transaction Fees ledger, paid from
+  // the settlement account.
+  transactionFees: numeric("transaction_fees").default("0"),
   netReceived: numeric("net_received").notNull().default("0"),
   settlementAccountId: integer("settlement_account_id"),
   paymentMethod: text("payment_method").default("Bank Transfer"),

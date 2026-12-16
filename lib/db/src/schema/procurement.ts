@@ -286,6 +286,19 @@ export const vendorPaymentsTable = mongoTable("vendor_payments", {
   payableId: integer("payable_id"),
   amount: numeric("amount", { precision: 12, scale: 2 }).notNull(),
   settlementAccountId: integer("settlement_account_id"),
+  // TDS withheld from the vendor: the bill is settled by the full amount, the
+  // TDS goes to tdsAccountId and only amount - TDS leaves the settlement account.
+  tdsAmount: numeric("tds_amount", { precision: 12, scale: 2 }).default("0"),
+  tdsAccountId: integer("tds_account_id"),
+  // Bank charges paid on top of the amount: debited to the system Bank
+  // Charges ledger (chargesAccountId), credited to chargesPaidFromAccountId
+  // (the settlement account unless the user chose another). Never on the bill.
+  bankCharges: numeric("bank_charges", { precision: 12, scale: 2 }).default("0"),
+  chargesAccountId: integer("charges_account_id"),
+  chargesPaidFromAccountId: integer("charges_paid_from_account_id"),
+  // Transaction fees: posted to the system Transaction Fees ledger, paid from
+  // the settlement account.
+  transactionFees: numeric("transaction_fees", { precision: 12, scale: 2 }).default("0"),
   paymentMode: text("payment_mode").notNull().default("UPI / NetBanking"),
   bankAccount: text("bank_account").default(""),
   transactionReference: text("transaction_reference").default(""),
@@ -310,11 +323,9 @@ export const vendorPaymentsTable = mongoTable("vendor_payments", {
   ),
   rejectedAt: timestamp("rejected_at", { withTimezone: true }),
   journalEntryId: integer("journal_entry_id"),
-  // Bill's share of a bulk payment (shared journal); TDS and bank charges
-  // are that share of the bulk totals.
+  // Bill's share of a bulk payment (shared journal); tdsAmount and
+  // bankCharges (declared above) are then that share of the bulk totals.
   bulkPaymentId: integer("bulk_payment_id"),
-  tdsAmount: numeric("tds_amount").default("0"),
-  bankCharges: numeric("bank_charges").default("0"),
   createdByUserId: integer("created_by_user_id").references(
     () => usersTable.id,
   ),

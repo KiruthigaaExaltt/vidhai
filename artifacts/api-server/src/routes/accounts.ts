@@ -32,12 +32,12 @@ import { effectivePermissions, getAuthUser } from "../lib/access";
 import { normalizePermissionKey } from "../lib/permissionCatalog";
 import { firstExistingPath, resolveUploadPath } from "../lib/uploadStorage";
 import { entryCounterAccountId, GROUP_CLEARING_NAME, GROUP_CLEARING_ROLE, groupMovement, isTransactionGroup, prepareGroupInput, resolveTransactionGroup, STATEMENT_HEADS } from "../lib/accountGroups";
-import { accountNameClash, lockedFieldChange, validateAccountRename } from "../lib/accountNames";
+import { accountNameClash, accountNameKey, lockedFieldChange, validateAccountRename } from "../lib/accountNames";
 import { findNumberClash, invoiceNumberFor, nextInvoiceSequence, normalizeNumber } from "../lib/documentNumbers";
 import { buildBulkJournalLines, buildSetOff, bulkTexts, mirrorLines, nextSequence, payableStatuses, receivableStatus, resolveAllocations, type BulkKind } from "../lib/bulkPayments";
 import { buildFinancialStatements } from "../lib/financialStatements";
 import { buildDocumentReport, buildLineReport, parseTallyFilters, TALLY_REPORTS, tallyReportCsv, tallyReportXml, type TallyReport, type TallyReportKey } from "../lib/tallyReports";
-import { addBankChargeLines, bankCashExportRow, chosenAccount, buildBankChargeJournalLines, paymentDetails, paymentMethods, paymentMoney, prepareBankCash } from "../lib/accountPayments";
+import { addBankChargeLines, BANK_CHARGES_ROLE, bankCashExportRow, bankChargeAccounts, bankChargesLedger, chosenAccount, buildBankChargeJournalLines, TRANSACTION_FEES_NAME, TRANSACTION_FEES_ROLE, transactionFeeLines, paymentDetails, paymentMethods, paymentMoney, prepareBankCash } from "../lib/accountPayments";
 const router = Router(),
   m = (v: any) => {
     const parsed = Number(v?.$numberDecimal ?? v?.toString?.() ?? v ?? 0);
@@ -74,7 +74,7 @@ const systemAccountNames = new Set<string>([
   ...gstSeedAccounts.map(([name]) => norm(name)),
 ]);
 const isSystemAccountRow = (account: any) =>
-  systemAccountCodes.has(String(account?.accountCode || "")) || systemAccountNames.has(norm(account?.accountName));
+  systemAccountCodes.has(String(account?.accountCode || "")) || systemAccountNames.has(norm(account?.accountName)) || Boolean(account?.systemRole);
 const padRef = (value: number) => String(value).padStart(6, "0");
 const refNumber = (reference: any, prefix: string) => {
   const match = String(reference || "").match(new RegExp(`^${prefix}-(\\d+)$`, "i"));
@@ -533,6 +533,33 @@ async function coa(org: number) {
     } catch (error: any) {
       rows = await db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, org));
       if (!(rows as any[]).some((row) => norm(row.accountName) === norm(accountName))) throw error;
+    }
+  }
+  // The system "Transaction Fees" expense ledger: every transaction fee is
+  // debited to it. Found by its role (so a rename keeps working); an existing
+  // expense account already named "Transaction Fees" is adopted.
+  if (!(rows as any[]).some((row) => row.systemRole === TRANSACTION_FEES_ROLE)) {
+    const named = (rows as any[]).find((row) => accountNameKey(row.accountName) === accountNameKey(TRANSACTION_FEES_NAME));
+    if (named && named.accountType === "Expense" && !named.systemRole) {
+      await db.update(chartOfAccountsTable).set({ systemRole: TRANSACTION_FEES_ROLE } as any).where(eq(chartOfAccountsTable.id, named.id));
+    } else {
+      let name = TRANSACTION_FEES_NAME;
+      for (let n = 2; (rows as any[]).some((row) => accountNameKey(row.accountName) === accountNameKey(name)); n++) name = `${TRANSACTION_FEES_NAME} ${n}`;
+      const accountCode = nextAccountCode("Expense");
+      try {
+        const [created] = await db.insert(chartOfAccountsTable).values({
+          organizationId: org, accountCode, accountName: name, accountType: "Expense",
+          normalizedAccountCode: norm(accountCode), normalizedAccountName: norm(name),
+          currentBalance: 0, openingBalance: 0, groupName: "Expense", tallyLedgerName: name, tallyGroupName: "Indirect Expenses",
+          systemRole: TRANSACTION_FEES_ROLE, isActive: true,
+          description: "System ledger: transaction fees on payments, paid from the payment's bank/cash account.",
+        } as any).returning();
+        rows.push(created as any);
+      } catch (error: any) {
+        // A concurrent request created it first.
+        rows = await db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, org));
+        if (!(rows as any[]).some((row) => row.systemRole === TRANSACTION_FEES_ROLE)) throw error;
+      }
     }
   }
   await consolidateDuplicateAccounts(org, rows);
@@ -1072,6 +1099,9 @@ async function post(org: number, b: any, userId?: number) {
           currentBalance: m(Number(a.currentBalance) + l.debit - l.credit),
         })
         .where(eq(chartOfAccountsTable.id, a.id));
+      // An account may appear on more than one line (e.g. a receipt and the
+      // bank charges paid from the same bank): carry the running balance.
+      a.currentBalance = m(Number(a.currentBalance) + l.debit - l.credit);
     }
     return e;
   });
@@ -1893,7 +1923,8 @@ router.post("/bank-cash-transactions/import", async (r: any, s): Promise<any> =>
   if (!rows.length) return s.status(400).json({ error: "No import rows found" });
   if (rows.length > ACCOUNT_IMPORT_LIMIT) return s.status(400).json({ error: `Maximum ${ACCOUNT_IMPORT_LIMIT} rows can be imported at once` });
   const errors: string[] = [];
-  const accounts = (await coa(r.acc.org)).filter((account: any) => account.isActive !== false);
+  const charged = rows.some((row: any) => hasCharges(row.bankCharges));
+  const accounts = (charged ? await chartWithBankChargesLedger(r.acc.org) : await coa(r.acc.org)).filter((account: any) => account.isActive !== false);
   const { bankCashTransactionsTable } = await accountTables();
   const clients = await contactsFor();
   const groups = await transactionGroups(r.acc.org);
@@ -2149,6 +2180,18 @@ async function groupClearingAccount(org: number, create = true) {
   } as any).returning();
   return created;
 }
+// Every new bank charge is debited to the system "Bank Charges" expense ledger
+// (the built-in 5150 account until another is tagged); the user picks only
+// the account the charges are paid from. Returns the chart with that ledger.
+async function chartWithBankChargesLedger(org: number) {
+  const accounts = await coa(org);
+  if ((accounts as any[]).some((account) => account.systemRole === BANK_CHARGES_ROLE)) return accounts;
+  const ledger = bankChargesLedger(accounts as any[]);
+  if (!ledger) return accounts;
+  await db.update(chartOfAccountsTable).set({ systemRole: BANK_CHARGES_ROLE } as any).where(eq(chartOfAccountsTable.id, ledger.id));
+  return (accounts as any[]).map((account) => Number(account.id) === Number(ledger.id) ? { ...account, systemRole: BANK_CHARGES_ROLE } : account);
+}
+const hasCharges = (value: unknown) => Number(value) > 0;
 async function bankCashRows(org: number, query: any = {}) {
   const { bankCashTransactionsTable } = await accountTables();
   const rows = (await db.select().from(bankCashTransactionsTable).where(eq(bankCashTransactionsTable.organizationId, org))).filter(dateRangeFilter(query, "transactionDate"));
@@ -2168,7 +2211,9 @@ async function bankCashRows(org: number, query: any = {}) {
     const client = clients.find((contact: any) => Number(contact.id) === Number(row.clientId)) || creditContact || debitContact;
     return {
       ...row, paymentDate: row.transactionDate, accountName: account?.accountName || "", accountDisplay: account ? accountLabel(account) : "",
-      counterAccountDisplay: counter ? accountLabel(counter) : "", bankChargesAccountDisplay: byId(row.bankChargesAccountId) ? accountLabel(byId(row.bankChargesAccountId)) : "", clientName: client?.name || "", clientDisplay: client ? contactOptionLabel(client) : "",
+      counterAccountDisplay: counter ? accountLabel(counter) : "", // "Bank Charges Account" shows where the charges were paid from (older entries: the bank/cash account).
+      bankChargesAccountDisplay: m(row.bankCharges) > 0 && byId(row.bankChargesPaidFromAccountId || row.bankCashAccountId) ? accountLabel(byId(row.bankChargesPaidFromAccountId || row.bankCashAccountId)) : "",
+      bankChargesExpenseDisplay: byId(row.bankChargesAccountId) ? accountLabel(byId(row.bankChargesAccountId)) : "", clientName: client?.name || "", clientDisplay: client ? contactOptionLabel(client) : "",
       creditContactName: creditContact?.name || "", creditContactDisplay: creditContact ? contactOptionLabel(creditContact) : "",
       debitContactName: debitContact?.name || "", debitContactDisplay: debitContact ? contactOptionLabel(debitContact) : "",
       paymentMethod: row.paymentMethod || "", period: row.period || "", bankCharges: m(row.bankCharges), transactionFees: m(row.transactionFees),
@@ -2182,7 +2227,7 @@ router.get("/bank-cash-transactions/options", async (r: any, s): Promise<any> =>
   const accounts = r.query.clientsOnly === "1" ? [] : (await coa(r.acc.org)).filter((account: any) => account.isActive !== false);
   const clients = await contactsFor();
   s.json({
-    accounts: accounts.map((account: any) => ({ id: account.id, accountCode: account.accountCode, accountName: account.accountName, accountType: account.accountType, isActive: account.isActive, isBankCash: account.isBankCash })),
+    accounts: accounts.map((account: any) => ({ id: account.id, accountCode: account.accountCode, accountName: account.accountName, accountType: account.accountType, isActive: account.isActive, isBankCash: account.isBankCash, systemRole: account.systemRole || "" })),
     // Every contact (any type), for the optional Credit/Debit Name.
     clients: clients.filter((client: any) => client.isActive !== false).map((client: any) => ({ id: client.id, name: client.name, type: client.type || "client", dualRole: client.dualRole === true, contactCode: client.contactCode || "", displayName: contactOptionLabel(client) })), paymentMethods,
     groups: (await transactionGroups(r.acc.org))
@@ -2205,7 +2250,7 @@ router.get("/bank-cash-transactions", async (r: any, s): Promise<any> => {
   }
 });
 async function createBankCash(r: any, s: any, source: "bank-cash" | "opening-balance") {
-  const accounts = await coa(r.acc.org);
+  const accounts = hasCharges(r.body?.bankCharges) ? await chartWithBankChargesLedger(r.acc.org) : await coa(r.acc.org);
   let input: ReturnType<typeof prepareBankCash>;
   const isOpening = source === "opening-balance";
   let groupId: number | null;
@@ -2318,7 +2363,7 @@ async function approveBankCash(r: any, s: any) {
     await post(r.acc.org, {
       entryDate: entry.transactionDate,
       reference: `AUTO:BANKCASH:CHARGES:${r.acc.org}:${entry.id}`,
-      description: `Bank Charges - ${bank.accountName}`,
+      description: `${[m(entry.bankCharges) > 0 ? "Bank Charges" : "", m(entry.transactionFees) > 0 ? "Transaction Fees" : ""].filter(Boolean).join(" & ")} - ${bank.accountName}`,
       sourceType: "Bank Cash Transaction Charges",
       sourceId: entry.id,
       voucherType: "Payment",
@@ -2333,7 +2378,7 @@ async function approveBankCash(r: any, s: any) {
         creditContactName: clients.find((client: any) => Number(client.id) === Number(entry.creditContactId))?.name || "",
         debitContactName: clients.find((client: any) => Number(client.id) === Number(entry.debitContactId))?.name || "",
         paymentMethod: entry.paymentMethod || "",
-        notes: entry.remarks ? `Bank charges for ${entry.remarks}` : `Bank charges for ${entry.reference}`,
+        notes: `${m(entry.bankCharges) > 0 ? "Bank charges" : "Transaction fees"} for ${entry.remarks || entry.reference}`,
         period: entry.period || "",
         bankCharges: m(entry.bankCharges),
         transactionFees: m(entry.transactionFees),
@@ -2424,7 +2469,7 @@ async function reconcileBankCashCharges(org: number) {
       const bankCharges = m(t.bankCharges);
       const chargeLines = [
         { accountId: chargeAccount.id, debit: bankCharges, credit: 0 },
-        { accountId: bank.id, debit: 0, credit: bankCharges },
+        { accountId: Number(t.bankChargesPaidFromAccountId || bank.id), debit: 0, credit: bankCharges },
       ];
       await post(org, {
         entryDate: t.transactionDate,
@@ -3383,17 +3428,21 @@ function prepareArReceipt(body: any, accounts: any[], clients: any[], entry: any
   if (tds < 0 || charges < 0 || net < 0)
     throw new Error("TDS and bank charges must be manually entered, non-negative, and cannot exceed the payment");
   const { settlement: settlementAccount, receivable: receivableAccount } = receiptAccounts(body, accounts);
-  // TDS and bank charges go to the accounts the user chose (no defaults).
+  // TDS goes to the account the user chose (no default). Bank charges go to
+  // the system Bank Charges ledger, paid from the account the user chose
+  // (prefilled with the To Account).
   const tdsAccount = chosenAccount(accounts, body.tdsAccountId, "TDS Account", tds);
-  const chargesAccount = chosenAccount(accounts, body.chargesAccountId ?? body.bankChargesAccountId, "Bank Charges Account", charges);
   if (!settlementAccount)
     throw new Error("To Account: choose a valid active Chart of Accounts account");
   if (!receivableAccount)
     throw new Error("Required receivable account is not configured");
-  return { details, amount, receiptId, tds, charges, net, settlementAccount, receivableAccount, tdsAccount, chargesAccount };
+  const { expense: chargesAccount, paidFrom: chargesPaidFromAccount } = bankChargeAccounts(accounts, body.chargesPaidFromAccountId, settlementAccount.id, charges);
+  // Transaction fees: Dr the Transaction Fees ledger, Cr the To Account.
+  const feeLines = transactionFeeLines(accounts, details.transactionFees, settlementAccount.id);
+  return { details, amount, receiptId, tds, charges, net, settlementAccount, receivableAccount, tdsAccount, chargesAccount, chargesPaidFromAccount, feeLines };
 }
 async function insertArReceipt(tx: any, org: number, entryId: number, prepared: ReturnType<typeof prepareArReceipt>, userId: number) {
-  const { details, amount, receiptId, tds, charges, net, settlementAccount, receivableAccount, tdsAccount, chargesAccount } = prepared;
+  const { details, amount, receiptId, tds, charges, settlementAccount, receivableAccount, tdsAccount, chargesAccount, chargesPaidFromAccount, feeLines } = prepared;
   const autoRef = `AUTO:AR:RECEIPT:${org}:${entryId}:${receiptId}`;
   const docRef = String(details.reference || "").trim();
   const reference = docRef
@@ -3410,7 +3459,7 @@ async function insertArReceipt(tx: any, org: number, entryId: number, prepared: 
     documentReference: details.reference || current.invoiceNumber, paymentMethod: details.paymentMethod,
     paymentDate: details.transactionDate, notes: details.remarks, period: details.period,
     bankCharges: charges, transactionFees: details.transactionFees, amount, tdsAmount: tds, settlementAccountId: settlementAccount.id,
-    tdsAccountId: tdsAccount?.id ?? null, chargesAccountId: chargesAccount?.id ?? null,
+    tdsAccountId: tdsAccount?.id ?? null, chargesAccountId: chargesAccount?.id ?? null, chargesPaidFromAccountId: chargesPaidFromAccount?.id ?? null,
     fromAccountId: receivableAccount.id, toAccountId: settlementAccount.id,
     fromAccountName: receivableAccount.accountName, toAccountName: settlementAccount.accountName
   };
@@ -3422,11 +3471,16 @@ async function insertArReceipt(tx: any, org: number, entryId: number, prepared: 
   }
   const remaining = Math.max(0, m(current.amount) - m(current.receivedAmount) - m(current.adjustedAmount));
   if (amount > remaining + 0.009) throw new Error("Payment cannot exceed the balance");
+  // The customer settles amount - TDS into the To Account; the bank charges
+  // are a separate pair of lines, so the account history shows them apart and
+  // the receivable is untouched by them.
   const lines = [
-    { accountId: settlementAccount.id, debit: net, credit: 0 },
+    { accountId: settlementAccount.id, debit: m(amount - tds), credit: 0 },
     { accountId: tdsAccount?.id, debit: tds, credit: 0 },
-    { accountId: chargesAccount?.id, debit: charges, credit: 0 },
     { accountId: receivableAccount.id, debit: 0, credit: amount },
+    { accountId: chargesAccount?.id, debit: charges, credit: 0 },
+    { accountId: chargesPaidFromAccount?.id, debit: 0, credit: charges },
+    ...feeLines,
   ].filter((line) => line.debit > 0 || line.credit > 0);
   const { totalDebit, totalCredit } = assertJournalBalanced(lines);
   const [journal] = await tx.insert(journalEntriesTable).values({
@@ -3457,7 +3511,8 @@ router.post("/ar/:id/payment", async (r: any, s): Promise<any> => {
     const [entry] = await db.select().from(accountsReceivableTable).where(and(eq(accountsReceivableTable.organizationId, r.acc.org), eq(accountsReceivableTable.id, Number(r.params.id)))).limit(1);
     if (!entry) return s.status(404).json({ error: "AR entry not found" });
     let accounts = await db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, r.acc.org));
-    if (!accounts.some((account: any) => account.accountCode === "1100")) accounts = await coa(r.acc.org);
+    if (hasCharges(r.body?.bankCharges)) accounts = await chartWithBankChargesLedger(r.acc.org);
+    else if (hasCharges(r.body?.transactionFees) || !accounts.some((account: any) => account.accountCode === "1100")) accounts = await coa(r.acc.org);
     const prepared = prepareArReceipt(r.body, accounts, await contactsFor("client"), entry);
     const result = await db.transaction((tx) => insertArReceipt(tx, r.acc.org, entry.id, prepared, r.acc.user.id));
     return s.status(201).json(result);
@@ -3480,17 +3535,21 @@ function prepareApPayment(body: any, accounts: any[], vendors: any[], entry: any
   if (tds < 0 || charges < 0 || net < 0)
     throw new Error("TDS and bank charges must be manually entered, non-negative, and cannot exceed the payment");
   const { settlement: settlementAccount, payable: payableAccount } = disbursementAccounts(body, accounts);
-  // TDS and bank charges go to the accounts the user chose (no defaults).
+  // TDS goes to the account the user chose (no default). Bank charges go to
+  // the system Bank Charges ledger, paid from the account the user chose
+  // (prefilled with the From Account).
   const tdsAccount = chosenAccount(accounts, body.tdsAccountId, "TDS Account", tds);
-  const chargesAccount = chosenAccount(accounts, body.chargesAccountId ?? body.bankChargesAccountId, "Bank Charges Account", charges);
   if (!settlementAccount)
     throw new Error("From Account: choose a valid active Chart of Accounts account");
   if (!payableAccount)
     throw new Error("Required payable account is not configured");
-  return { details, amount, paymentId, tds, charges, net, settlementAccount, payableAccount, tdsAccount, chargesAccount };
+  const { expense: chargesAccount, paidFrom: chargesPaidFromAccount } = bankChargeAccounts(accounts, body.chargesPaidFromAccountId, settlementAccount.id, charges);
+  // Transaction fees: Dr the Transaction Fees ledger, Cr the From Account.
+  const feeLines = transactionFeeLines(accounts, details.transactionFees, settlementAccount.id);
+  return { details, amount, paymentId, tds, charges, net, settlementAccount, payableAccount, tdsAccount, chargesAccount, chargesPaidFromAccount, feeLines };
 }
 async function insertApPayment(tx: any, org: number, entryId: number, prepared: ReturnType<typeof prepareApPayment>, userId: number) {
-  const { details, amount, paymentId, tds, charges, net, settlementAccount, payableAccount, tdsAccount, chargesAccount } = prepared;
+  const { details, amount, paymentId, tds, charges, settlementAccount, payableAccount, tdsAccount, chargesAccount, chargesPaidFromAccount, feeLines } = prepared;
   const autoRef = `AUTO:AP:PAYMENT:${org}:${entryId}:${paymentId}`;
   const docRef = String(details.reference || "").trim();
   const reference = docRef
@@ -3507,7 +3566,7 @@ async function insertApPayment(tx: any, org: number, entryId: number, prepared: 
     documentReference: details.reference || current.billNumber, paymentMethod: details.paymentMethod,
     paymentDate: details.transactionDate, notes: details.remarks, period: details.period,
     bankCharges: charges, transactionFees: details.transactionFees, amount, tdsAmount: tds, settlementAccountId: settlementAccount.id,
-    tdsAccountId: tdsAccount?.id ?? null, chargesAccountId: chargesAccount?.id ?? null,
+    tdsAccountId: tdsAccount?.id ?? null, chargesAccountId: chargesAccount?.id ?? null, chargesPaidFromAccountId: chargesPaidFromAccount?.id ?? null,
     fromAccountId: settlementAccount.id, toAccountId: payableAccount.id,
     fromAccountName: settlementAccount.accountName, toAccountName: payableAccount.accountName
   };
@@ -3519,11 +3578,16 @@ async function insertApPayment(tx: any, org: number, entryId: number, prepared: 
   }
   const remaining = Math.max(0, m(current.amount) - m(current.paidAmount) - m(current.adjustedAmount));
   if (amount > remaining + 0.009) throw new Error("Payment cannot exceed the balance");
+  // The vendor is paid amount - TDS from the From Account; the bank charges
+  // are a separate pair of lines, so the account history shows them apart and
+  // the payable is untouched by them.
   const lines = [
     { accountId: payableAccount.id, debit: amount, credit: 0 },
-    { accountId: chargesAccount?.id, debit: charges, credit: 0 },
     { accountId: tdsAccount?.id, debit: 0, credit: tds },
-    { accountId: settlementAccount.id, debit: 0, credit: net },
+    { accountId: settlementAccount.id, debit: 0, credit: m(amount - tds) },
+    { accountId: chargesAccount?.id, debit: charges, credit: 0 },
+    { accountId: chargesPaidFromAccount?.id, debit: 0, credit: charges },
+    ...feeLines,
   ].filter((line) => line.debit > 0 || line.credit > 0);
   const { totalDebit, totalCredit } = assertJournalBalanced(lines);
   const [journal] = await tx.insert(journalEntriesTable).values({
@@ -3554,7 +3618,8 @@ router.post("/ap/:id/payment", async (r: any, s): Promise<any> => {
     const [entry] = await db.select().from(accountsPayableTable).where(and(eq(accountsPayableTable.organizationId, r.acc.org), eq(accountsPayableTable.id, Number(r.params.id)))).limit(1);
     if (!entry) return s.status(404).json({ error: "AP entry not found" });
     let accounts = await db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, r.acc.org));
-    if (!accounts.some((account: any) => account.accountCode === "2100")) accounts = await coa(r.acc.org);
+    if (hasCharges(r.body?.bankCharges)) accounts = await chartWithBankChargesLedger(r.acc.org);
+    else if (hasCharges(r.body?.transactionFees) || !accounts.some((account: any) => account.accountCode === "2100")) accounts = await coa(r.acc.org);
     const prepared = prepareApPayment(r.body, accounts, await contactsFor("vendor"), entry);
     const result = await db.transaction((tx) => insertApPayment(tx, r.acc.org, entry.id, prepared, r.acc.user.id));
     return s.status(201).json(result);
@@ -4018,7 +4083,7 @@ async function recordBulkPayment(r: any, s: any) {
       .where(and(eq(bulkPaymentsTable.organizationId, org), eq(bulkPaymentsTable.requestId, requestId))).limit(1);
     if (repeat) return s.json(repeat);
 
-    const accounts = await coa(org);
+    const accounts = charges > 0 ? await chartWithBankChargesLedger(org) : await coa(org);
     const control = accounts.find((account: any) => account.accountCode === (isClient ? "1100" : "2100") && account.isActive !== false);
     if (!control) return s.status(409).json({ error: `${isClient ? "Accounts Receivable (1100)" : "Accounts Payable (2100)"} is not configured` });
     if (body.controlAccountId && Number(body.controlAccountId) !== Number(control.id))
@@ -4026,11 +4091,13 @@ async function recordBulkPayment(r: any, s: any) {
     const settlement = accounts.find((account: any) => Number(account.id) === Number(body.settlementAccountId) && account.isActive !== false);
     if (!settlement || Number(settlement.id) === Number(control.id))
       return s.status(400).json({ error: "Choose a valid active bank or cash account" });
-    // TDS and bank charges go to the accounts the user chose (no defaults).
-    let tdsAccount: any, chargesAccount: any;
+    // TDS goes to the account the user chose (no default); bank charges go to
+    // the system Bank Charges ledger, paid from the account the user chose
+    // (prefilled with the settlement account).
+    let tdsAccount: any, chargesAccount: any, chargesPaidFromAccount: any;
     try {
       tdsAccount = chosenAccount(accounts, body.tdsAccountId, "TDS Account", tds);
-      chargesAccount = chosenAccount(accounts, body.chargesAccountId ?? body.bankChargesAccountId, "Bank Charges Account", charges);
+      ({ expense: chargesAccount, paidFrom: chargesPaidFromAccount } = bankChargeAccounts(accounts, body.chargesPaidFromAccountId, settlement.id, charges));
     } catch (error: any) {
       return s.status(400).json({ error: error.message });
     }
@@ -4042,6 +4109,7 @@ async function recordBulkPayment(r: any, s: any) {
     const { lines, totals } = buildBulkJournalLines(kind, {
       settlementAccountId: Number(settlement.id), controlAccountId: Number(control.id),
       tdsAccountId: tdsAccount?.id ?? null, chargesAccountId: chargesAccount?.id ?? null,
+      chargesPaidFromAccountId: chargesPaidFromAccount?.id ?? null,
     }, allocations, advance);
 
     const typedReference = String(details.reference || "").trim();
@@ -4082,6 +4150,7 @@ async function recordBulkPayment(r: any, s: any) {
         allocatedAmount: totals.allocated, advanceAmount: totals.advance, totalAmount: totals.total,
         tdsAmount: totals.tds, bankCharges: totals.charges, netAmount: totals.net,
         tdsAccountId: tdsAccount?.id ?? null, chargesAccountId: chargesAccount?.id ?? null,
+        chargesPaidFromAccountId: chargesPaidFromAccount?.id ?? null,
         reference: texts.reference, userReference: typedReference, notes: texts.notes,
         allocations, status: "Posted", source: String(body.source || "ledger").slice(0, 30), requestId,
         createdByUserId: userId,
@@ -4507,8 +4576,17 @@ router.get("/business-dashboard", async (r: any, s): Promise<any> => {
 });
 router.post("/reconcile", async (r: any, s): Promise<any> => {
   if (!need(r, s, "accounts.finance_dashboard.view")) return;
+  // Every account's stored balance is recalculated from opening + all journal
+  // lines (coa(), again after automate() has posted); report what changed.
+  const before = new Map((await db.select().from(chartOfAccountsTable).where(eq(chartOfAccountsTable.organizationId, r.acc.org)))
+    .map((account: any) => [Number(account.id), m(account.currentBalance)]));
   await automate(r.acc.org);
-  return s.json({ success: true, reconciledAt: new Date().toISOString() });
+  const after = await coa(r.acc.org);
+  const corrected = (after as any[]).filter((account) => before.has(Number(account.id)) && m(account.currentBalance) !== before.get(Number(account.id)));
+  return s.json({
+    success: true, reconciledAt: new Date().toISOString(), balancesRecalculated: corrected.length,
+    corrected: corrected.map((account) => ({ id: account.id, accountCode: account.accountCode, accountName: account.accountName, from: before.get(Number(account.id)), to: m(account.currentBalance) })),
+  });
 });
 async function financialStatementData(org: number, query: any) {
   const dateFrom = String(query?.dateFrom || "").trim();

@@ -28,6 +28,7 @@ import {
 import { Plus, Search, Paperclip, X } from "lucide-react";
 import { toast } from "sonner";
 import { AttachmentActions, AttachmentField, type AttachmentUpload } from "@/components/AttachmentField";
+import { BankChargesAccountSelect, chargeAccountError, chargesPaidFrom } from "@/pages/accounts/ChargeAccountSelect";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -82,6 +83,13 @@ async function fetchOutstandingBills(): Promise<OutstandingBillItem[]> {
   return [];
 }
 
+// Active Chart of Accounts accounts for the payment and its bank charges.
+async function fetchPaymentAccounts() {
+  const res = await fetch(`${BASE}/api/flex/vendor-payments/accounts`, { credentials: "include" });
+  if (!res.ok) throw await responseError(res, "Unable to load accounts");
+  return (await res.json()) as any[];
+}
+
 async function createVendorPayment(payload: any) {
   const res = await fetch(`${BASE}/api/flex/vendor-payments`, {
     method: "POST",
@@ -103,6 +111,16 @@ export default function VendorPayments() {
     queryFn: fetchOutstandingBills,
   });
 
+  const { data: paymentAccounts = [] } = useQuery({
+    queryKey: ["get", "/api/flex/vendor-payments/accounts"],
+    queryFn: fetchPaymentAccounts,
+  });
+  // Bank/cash accounts first, then the rest, by code.
+  const sortedPaymentAccounts = useMemo(
+    () => [...paymentAccounts].sort((a, b) => Number(b.isBankCash === true) - Number(a.isBankCash === true) || String(a.accountCode).localeCompare(String(b.accountCode))),
+    [paymentAccounts],
+  );
+
   const { data: masterData } = useFlexMasterData();
   const vendorsList = masterData?.vendors ?? [];
 
@@ -123,7 +141,12 @@ export default function VendorPayments() {
   );
   const [amount, setAmount] = useState("");
   const [paymentMode, setPaymentMode] = useState("Bank Transfer");
-  const [bankAccount, setBankAccount] = useState("");
+  // The Chart of Accounts account the payment leaves from.
+  const [settlementAccountId, setSettlementAccountId] = useState("");
+  const [bankCharges, setBankCharges] = useState("");
+  // Where the bank charges are paid from; empty = the payment account.
+  const [chargesAccountId, setChargesAccountId] = useState("");
+  const [transactionFees, setTransactionFees] = useState("");
   const [transactionRef, setTransactionRef] = useState("");
   const [notes, setNotes] = useState("");
   const [attachment, setAttachment] = useState<AttachmentUpload>(undefined);
@@ -154,6 +177,9 @@ export default function VendorPayments() {
     setVendor("");
     setOutstandingBill("");
     setAmount("");
+    setBankCharges("");
+    setChargesAccountId("");
+    setTransactionFees("");
     setTransactionRef("");
     setNotes("");
     setAttachment(undefined);
@@ -197,7 +223,7 @@ export default function VendorPayments() {
     if (
       !bill ||
       !vendor ||
-      !bankAccount ||
+      !settlementAccountId ||
       paymentAmount <= 0 ||
       paymentAmount > bill.outstanding
     ) {
@@ -206,6 +232,19 @@ export default function VendorPayments() {
       );
       return;
     }
+    const charges = Number(bankCharges || 0);
+    const fees = Number(transactionFees || 0);
+    if (!Number.isFinite(charges) || charges < 0 || !Number.isFinite(fees) || fees < 0) {
+      toast.error("Bank charges and transaction fees must be zero or more");
+      return;
+    }
+    const chargesFrom = chargesPaidFrom(chargesAccountId, settlementAccountId);
+    const chargesError = chargeAccountError("Bank Charges Account", charges, chargesFrom);
+    if (chargesError) {
+      toast.error(chargesError);
+      return;
+    }
+    const account = paymentAccounts.find((item) => String(item.id) === settlementAccountId);
     createMutation.mutate({
       vendorName: bill.vendor || vendor,
       invoiceReference: bill.billNumber,
@@ -215,7 +254,13 @@ export default function VendorPayments() {
       paymentDate,
       notes,
       transactionReference: transactionRef,
-      bankAccount,
+      settlementAccountId: Number(settlementAccountId),
+      bankAccount: account ? `${account.accountName} (${account.accountCode})` : "",
+      // Charges and fees leave the account(s) on their own lines; the bill is
+      // settled by the amount only.
+      bankCharges: charges,
+      chargesPaidFromAccountId: charges > 0 ? Number(chargesFrom) : null,
+      transactionFees: fees,
       attachment,
     });
   };
@@ -573,19 +618,54 @@ export default function VendorPayments() {
                   <Label className="text-xs font-medium text-muted-foreground mb-1.5 block">
                     {FLEX_TEXT.bankCashAccount}
                   </Label>
-                  <Select value={bankAccount} onValueChange={setBankAccount}>
+                  <Select value={settlementAccountId || undefined} onValueChange={setSettlementAccountId}>
                     <SelectTrigger className="h-10 text-xs bg-background border-border rounded-xl">
-                      <SelectValue placeholder={FLEX_TEXT.bankAccount10201} />
+                      <SelectValue placeholder="Select account" />
                     </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="Bank Account (1020)">
-                        Bank Account (1020)
-                      </SelectItem>
-                      <SelectItem value="Cash Account (1010)">
-                        Cash Account (1010)
-                      </SelectItem>
+                    <SelectContent className="max-h-72">
+                      {sortedPaymentAccounts.map((item) => (
+                        <SelectItem key={item.id} value={String(item.id)}>
+                          {item.accountCode} - {item.accountName}
+                        </SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
+                </div>
+
+                {/* Bank charges and transaction fees: paid on top of the amount */}
+                <div>
+                  <Label className="text-xs font-medium text-muted-foreground mb-1.5 block">
+                    Bank Charges (optional)
+                  </Label>
+                  <Input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={bankCharges}
+                    onChange={(e) => setBankCharges(e.target.value)}
+                    className="h-10 text-xs border-border rounded-xl"
+                  />
+                </div>
+                <BankChargesAccountSelect
+                  coa={paymentAccounts}
+                  amount={Number(bankCharges || 0)}
+                  value={chargesAccountId}
+                  paymentAccountId={settlementAccountId}
+                  onChange={setChargesAccountId}
+                />
+                <div>
+                  <Label className="text-xs font-medium text-muted-foreground mb-1.5 block">
+                    Transaction Fees (optional)
+                  </Label>
+                  <Input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={transactionFees}
+                    onChange={(e) => setTransactionFees(e.target.value)}
+                    className="h-10 text-xs border-border rounded-xl"
+                  />
+                  <span className="text-xs text-muted-foreground">Paid from the Bank / Cash account; posted to the Transaction Fees ledger.</span>
                 </div>
 
                 {/* Transaction reference */}

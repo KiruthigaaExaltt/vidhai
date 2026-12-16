@@ -41,6 +41,18 @@ export interface Batch {
   createdByName: string;
   /** @nullable */
   stageEnteredAt?: string | null;
+  /**
+     * Set while the batch waits for its next stage to be started
+     * @nullable
+     */
+  stageCompletedAt?: string | null;
+  /** @nullable */
+  waitingForStage?: string | null;
+  /** @nullable */
+  qcCompletedAt?: string | null;
+  qcDue?: boolean;
+  /** @nullable */
+  startedAt?: string | null;
   /** @nullable */
   alertLevel?: string | null;
 }

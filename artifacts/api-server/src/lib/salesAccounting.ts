@@ -14,6 +14,7 @@ import {
   postJournal,
   reverseJournal,
 } from "../routes/accounts";
+import { transactionFeeLines } from "./accountPayments";
 
 const money = (value: any) =>
   Math.round(Number(value?.$numberDecimal ?? value ?? 0) * 100) / 100;
@@ -256,14 +257,27 @@ export async function triggerPaymentReceived(
       sourceId: payment.id,
       metadata: { paymentDate: payment.paymentDate, fromAccountId: id("1100"), toAccountId: settlementAccount.id, settlementAccountId: settlementAccount.id, paymentMethod: payment.paymentMethod || "",
         fromAccountName: accounts.find((account: any) => account.accountCode === "1100")?.accountName || "", toAccountName: settlementAccount.accountName },
-      lines: [
-        { accountId: settlementAccount.id, debit: net },
-        // The accounts chosen on the payment; only payments recorded before
-        // the choice was required fall back to the old fixed accounts.
-        { accountId: (payment as any).tdsAccountId || id("5160"), debit: tds },
-        { accountId: (payment as any).chargesAccountId || id("5150"), debit: charges },
-        { accountId: id("1100"), credit: amount },
-      ].filter((line) => money(line.debit ?? line.credit) > 0),
+      // The accounts chosen on the payment; only payments recorded before
+      // the choice was required fall back to the old fixed accounts. Payments
+      // that name where the bank charges were paid from post them as their
+      // own pair of lines (Dr charges ledger, Cr that account); older ones
+      // netted them off the settlement line.
+      lines: ((payment as any).chargesPaidFromAccountId && charges > 0
+        ? [
+          { accountId: settlementAccount.id, debit: money(amount - tds) },
+          { accountId: (payment as any).tdsAccountId || id("5160"), debit: tds },
+          { accountId: id("1100"), credit: amount },
+          { accountId: (payment as any).chargesAccountId || id("5150"), debit: charges },
+          { accountId: Number((payment as any).chargesPaidFromAccountId), credit: charges },
+        ]
+        : [
+          { accountId: settlementAccount.id, debit: net },
+          { accountId: (payment as any).tdsAccountId || id("5160"), debit: tds },
+          { accountId: (payment as any).chargesAccountId || id("5150"), debit: charges },
+          { accountId: id("1100"), credit: amount },
+        // Transaction fees: Dr the Transaction Fees ledger, Cr the settlement account.
+        ]).concat(transactionFeeLines(accounts, money((payment as any).transactionFees), settlementAccount.id) as any[])
+        .filter((line: any) => money(line.debit || line.credit) > 0),
     },
     userId,
   );

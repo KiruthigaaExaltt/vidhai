@@ -28,7 +28,9 @@ export const chambersTable = mongoTable("chambers", {
 export const chamberReadingsTable = mongoTable("chamber_readings", {
   id: serial("id").primaryKey(),
   organizationId: integer("organization_id").notNull().default(1),
-  chamberId: integer("chamber_id").notNull().references(() => chambersTable.id, { onDelete: "cascade" }),
+  // Null for an Annur batch reading taken while the batch has no chamber
+  // (e.g. waiting between Spawn Mixing and Dispatch).
+  chamberId: integer("chamber_id").references(() => chambersTable.id, { onDelete: "cascade" }),
   batchId: integer("batch_id").references(() => batchesTable.id, { onDelete: "cascade" }),
   turnNumber: integer("turn_number"),
   temperatureCelsius: numeric("temperature_celsius", { precision: 6, scale: 2 }),

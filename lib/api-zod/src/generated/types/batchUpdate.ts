@@ -5,18 +5,13 @@
  * Vidhai ERP API — multi-site mushroom farming production orchestration
  * OpenAPI spec version: 0.1.0
  */
-import type { BatchUpdateStatus } from './batchUpdateStatus';
 
+/**
+ * Only descriptive fields. Status, bags and spawn change through the stage actions.
+ */
 export interface BatchUpdate {
-  status?: BatchUpdateStatus;
   /** @nullable */
   targetBags?: number | null;
-  /** @nullable */
-  actualBags?: number | null;
-  /** @nullable */
-  dispatchLocationId?: number | null;
-  /** @nullable */
-  spawnEntryId?: number | null;
   /** @nullable */
   notes?: string | null;
 }

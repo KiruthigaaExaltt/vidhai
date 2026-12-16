@@ -435,6 +435,18 @@ export interface Batch {
   createdByName: string;
   /** @nullable */
   stageEnteredAt?: string | null;
+  /**
+     * Set while the batch waits for its next stage to be started
+     * @nullable
+     */
+  stageCompletedAt?: string | null;
+  /** @nullable */
+  waitingForStage?: string | null;
+  /** @nullable */
+  qcCompletedAt?: string | null;
+  qcDue?: boolean;
+  /** @nullable */
+  startedAt?: string | null;
   /** @nullable */
   alertLevel?: string | null;
 }
@@ -523,6 +535,18 @@ export interface BatchDetail {
   createdByName: string;
   /** @nullable */
   stageEnteredAt?: string | null;
+  /**
+     * Set while the batch waits for its next stage to be started
+     * @nullable
+     */
+  stageCompletedAt?: string | null;
+  /** @nullable */
+  waitingForStage?: string | null;
+  /** @nullable */
+  qcCompletedAt?: string | null;
+  qcDue?: boolean;
+  /** @nullable */
+  startedAt?: string | null;
   /** @nullable */
   alertLevel?: string | null;
   materials: BatchMaterial[];
@@ -548,84 +572,105 @@ export interface BatchInput {
   formulation?: BatchInputFormulationItem[];
 }
 
-export type BatchUpdateStatus = typeof BatchUpdateStatus[keyof typeof BatchUpdateStatus];
-
-
-export const BatchUpdateStatus = {
-  active: 'active',
-  on_hold: 'on_hold',
-  completed: 'completed',
-  failed: 'failed',
-} as const;
-
+/**
+ * Only descriptive fields. Status, bags and spawn change through the stage actions.
+ */
 export interface BatchUpdate {
-  status?: BatchUpdateStatus;
   /** @nullable */
   targetBags?: number | null;
-  /** @nullable */
-  actualBags?: number | null;
-  /** @nullable */
-  dispatchLocationId?: number | null;
-  /** @nullable */
-  spawnEntryId?: number | null;
   /** @nullable */
   notes?: string | null;
 }
 
-export type StageAdvanceInputNextStage = typeof StageAdvanceInputNextStage[keyof typeof StageAdvanceInputNextStage];
+export interface StageCompleteInput {
+  /**
+     * Any past or future time (not future for Dispatch). Defaults to now.
+     * @nullable
+     */
+  completedAt?: string | null;
+  /** @nullable */
+  notes?: string | null;
+  /** @maxItems 2 */
+  verificationImages?: string[];
+  /**
+     * Required when completing Dispatch
+     * @nullable
+     */
+  producedBags?: number | null;
+}
+
+export interface QualityCheckInput {
+  /** @nullable */
+  notes?: string | null;
+  /** @maxItems 2 */
+  verificationImages?: string[];
+}
+
+export type StageStartInputNextStage = typeof StageStartInputNextStage[keyof typeof StageStartInputNextStage];
 
 
-export const StageAdvanceInputNextStage = {
-  PRE_WETTING: 'PRE_WETTING',
+export const StageStartInputNextStage = {
   T1: 'T1',
   T2: 'T2',
   T3: 'T3',
   T4: 'T4',
   BULK_CHAMBER: 'BULK_CHAMBER',
-  QUALITY_CHECK: 'QUALITY_CHECK',
   SPAWN_MIXING: 'SPAWN_MIXING',
   DISPATCH: 'DISPATCH',
-  COMPLETED: 'COMPLETED',
 } as const;
 
-export type StageAdvanceInputSpawnBatchType = typeof StageAdvanceInputSpawnBatchType[keyof typeof StageAdvanceInputSpawnBatchType] | null;
+/**
+ * @nullable
+ */
+export type StageStartInputSpawnBatchType = typeof StageStartInputSpawnBatchType[keyof typeof StageStartInputSpawnBatchType] | null;
 
 
-export const StageAdvanceInputSpawnBatchType = {
+export const StageStartInputSpawnBatchType = {
   internal: 'internal',
   external: 'external',
   both: 'both',
 } as const;
 
-export type StageAdvanceInputSpawnUsagesItem = {
+export type StageStartInputSpawnUsagesItem = {
   spawnEntryId: number;
   /** @exclusiveMinimum 0 */
   quantityUsedKg: number;
 };
 
-export interface StageAdvanceInput {
-  nextStage: StageAdvanceInputNextStage;
-  /** @nullable */
-  notes?: string | null;
-  /** @nullable */
-  nh3Ppm?: number | null;
-  /** @nullable */
-  temperatureCelsius?: number | null;
+export interface StageStartInput {
+  nextStage: StageStartInputNextStage;
+  /**
+     * Any past or future time, not before the previous stage completion. Defaults to now.
+     * @nullable
+     */
+  startedAt?: string | null;
   /** @nullable */
   chamberId?: number | null;
-  verificationImages?: string[];
   /** @nullable */
-  spawnBatchRef?: string | null;
-  spawnBatchType?: StageAdvanceInputSpawnBatchType;
-  /** @nullable */
-  spawnEntryId?: number | null;
-  /** @nullable */
-  spawnQuantityUsed?: number | null;
+  spawnBatchType?: StageStartInputSpawnBatchType;
   /**
      * @minItems 1
      * @maxItems 2
      */
-  spawnUsages?: StageAdvanceInputSpawnUsagesItem[];
+  spawnUsages?: StageStartInputSpawnUsagesItem[];
+}
+
+export interface BatchReadingInput {
+  /** @nullable */
+  temperatureCelsius?: number | null;
+  /** @nullable */
+  nh3Ppm?: number | null;
+  /** @nullable */
+  co2Percent?: number | null;
+  /** @nullable */
+  humidity?: number | null;
+  /** @nullable */
+  notes?: string | null;
+  /**
+     * Defaults to now. Must fall between the batch start and its dispatch.
+     * @nullable
+     */
+  recordedAt?: string | null;
 }
 
 export interface BatchMaterialInput {
@@ -2101,7 +2146,43 @@ stage?: string | null;
  * @nullable
  */
 status?: string | null;
+/**
+ * in_stage (a stage is running), waiting (stage completed, next not started) or qc_due
+ * @nullable
+ */
+progress?: ListBatchesProgress;
+/**
+ * Batch code contains (case-insensitive)
+ * @nullable
+ */
+search?: string | null;
+/**
+ * @nullable
+ */
+from?: string | null;
+/**
+ * @nullable
+ */
+to?: string | null;
+/**
+ * 1-based page. With page/pageSize (or skip/limit) the response is paginated.
+ * @nullable
+ */
+page?: number | null;
+/**
+ * @nullable
+ */
+pageSize?: number | null;
 };
+
+export type ListBatchesProgress = typeof ListBatchesProgress[keyof typeof ListBatchesProgress] | null;
+
+
+export const ListBatchesProgress = {
+  in_stage: 'in_stage',
+  waiting: 'waiting',
+  qc_due: 'qc_due',
+} as const;
 
 export type ListChambersParams = {
 /**

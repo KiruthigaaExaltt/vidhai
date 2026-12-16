@@ -431,6 +431,17 @@ function events(req: Request, body: any): Draft[] {
       ),
     ];
   }
+  if (method === "POST" && /^\/api\/batches\/[^/]+\/advance\/start/.test(p))
+    return [
+      event(
+        "production.batches.notification",
+        "BATCH_STAGE_STARTED",
+        "Batch stage started",
+        `Batch ${label(body, id)} started ${clean(body?.startedStage || req.body?.nextStage || "a stage")} at ${at}.`,
+        `/annur/batches/${id}`,
+        "production",
+      ),
+    ];
   if (method === "POST" && /^\/api\/batches\/[^/]+\/advance/.test(p))
     return [
       event(

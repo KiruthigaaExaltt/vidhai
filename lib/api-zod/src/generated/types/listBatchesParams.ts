@@ -5,6 +5,7 @@
  * Vidhai ERP API — multi-site mushroom farming production orchestration
  * OpenAPI spec version: 0.1.0
  */
+import type { ListBatchesProgress } from './listBatchesProgress';
 
 export type ListBatchesParams = {
 /**
@@ -19,4 +20,31 @@ stage?: string | null;
  * @nullable
  */
 status?: string | null;
+/**
+ * in_stage (a stage is running), waiting (stage completed, next not started) or qc_due
+ * @nullable
+ */
+progress?: ListBatchesProgress;
+/**
+ * Batch code contains (case-insensitive)
+ * @nullable
+ */
+search?: string | null;
+/**
+ * @nullable
+ */
+from?: Date | null;
+/**
+ * @nullable
+ */
+to?: Date | null;
+/**
+ * 1-based page. With page/pageSize (or skip/limit) the response is paginated.
+ * @nullable
+ */
+page?: number | null;
+/**
+ * @nullable
+ */
+pageSize?: number | null;
 };

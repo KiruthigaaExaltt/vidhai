@@ -2,7 +2,7 @@ import { parseReceivableSheet } from "./receivableImport";
 import { parsePayableSheet } from "./payableImport";
 const SYSTEM_ACCOUNT_CODES = new Set(["1030", "1100", "1200", "2100", "2200", "3000", "3100", "4100", "5100", "5140", "5150", "5160"]);
 const SYSTEM_ACCOUNT_NAMES = new Set(["Input CGST", "Input SGST", "Input IGST", "Output CGST", "Output SGST", "Output IGST"]);
-const isSystemAccount = (account: any) => SYSTEM_ACCOUNT_CODES.has(String(account?.accountCode || "")) || SYSTEM_ACCOUNT_NAMES.has(String(account?.accountName || ""));
+const isSystemAccount = (account: any) => SYSTEM_ACCOUNT_CODES.has(String(account?.accountCode || "")) || SYSTEM_ACCOUNT_NAMES.has(String(account?.accountName || "")) || Boolean(account?.systemRole);
 
 import {
   createContext,
@@ -96,7 +96,7 @@ import { GroupsTab } from "./GroupsTab";
 import { TallyExport } from "./TallyExport";
 import { PartyLedgerTab } from "./PartyLedgerTab";
 import { appQueryClient } from "@/lib/queryClient";
-import { ChargeAccountSelect, chargeAccountError } from "./ChargeAccountSelect";
+import { BankChargesAccountSelect, ChargeAccountSelect, chargeAccountError, chargesPaidFrom } from "./ChargeAccountSelect";
 import { BankCashAccountSelect, ContactSelect } from "./BankCashFields";
 const base = import.meta.env.BASE_URL?.replace(/\/$/, "") ?? "",
   api = (p: string, o?: RequestInit) =>
@@ -452,16 +452,10 @@ export default function Accounts() {
     [expandedVendors, setExpandedVendors] = useState<Record<string, boolean>>({}),
     [paymentAmount, setPaymentAmount] = useState(""),
     [paymentApAmount, setPaymentApAmount] = useState(""),
-    [apSettlementAccountId, setApSettlementAccountId] = useState(""),
     [arFromDate, setArFromDate] = useState(""),
     [arToDate, setArToDate] = useState(""),
     [arCustomer, setArCustomer] = useState("All"),
     [submitting, setSubmitting] = useState(false),
-    [settlement, setSettlement] = useState<{
-      kind: "ap" | "ar";
-      row: any;
-    } | null>(null),
-    [settlementAmount, setSettlementAmount] = useState(""),
     [manualType, setManualType] = useState<"account" | "journal" | null>(null),
     [manual, setManual] = useState<any>({});
   // Credit/Debit Name list every contact (any type) from the Bank & Cash options.
@@ -540,14 +534,6 @@ export default function Accounts() {
     }, 350);
     return () => window.clearTimeout(timer);
   }, [search]);
-  const [apPayment, setApPayment] = useState({
-    paymentDate: new Date().toISOString().slice(0, 10),
-    paymentMode: "Bank Transfer",
-    bankAccount: "Cash in Hand (1030)",
-    transactionReference: "",
-    notes: "",
-    attachmentName: "",
-  });
   const [arPayment, setArPayment] = useState({
     paymentDate: new Date().toISOString().slice(0, 10),
     paymentMethod: "Bank Transfer",
@@ -1080,7 +1066,8 @@ export default function Accounts() {
     setLoading(true);
     setError("");
     try {
-      await api("/reconcile", { method: "POST" });
+      const result = await api("/reconcile", { method: "POST" });
+      if (Number(result?.balancesRecalculated) > 0) toast({ title: `Recalculated the balance of ${result.balancesRecalculated} account${Number(result.balancesRecalculated) === 1 ? "" : "s"}` });
       await load();
     } catch (e: any) {
       setError(e.message);
@@ -1213,68 +1200,6 @@ export default function Accounts() {
         </Button>
       </>
     ) : null;
-  const saveSettlement = async () => {
-    if (!settlement) return;
-    const amount = numberValue(settlementAmount);
-    const field = settlement.kind === "ap" ? "paidAmount" : "receivedAmount";
-    const remaining = Math.max(
-      0,
-      numberValue(settlement.row.amount) -
-      numberValue(settlement.row[field]) -
-      numberValue(settlement.row.adjustedAmount),
-    );
-    if (!(amount > 0) || amount > remaining + 0.009) {
-      setError(
-        "Enter an amount greater than zero and not more than the balance.",
-      );
-      return;
-    }
-    setSubmitting(true);
-    setError("");
-    try {
-      if (settlement.kind === "ap") {
-        await flexApi("/vendor-payments", {
-          method: "POST",
-          body: JSON.stringify({
-            vendorName: settlement.row.vendorName,
-            invoiceReference: settlement.row.billNumber,
-            payableId: settlement.row.id,
-            amount,
-            settlementAccountId: Number(apSettlementAccountId),
-            recordImmediately: true,
-            ...apPayment,
-          }),
-        });
-      } else {
-        await api(`/${settlement.kind}/${settlement.row.id}`, {
-          method: "PATCH",
-          body: JSON.stringify({
-            [field]: numberValue(settlement.row[field]) + amount,
-          }),
-        });
-      }
-      setSettlement(null);
-      setSettlementAmount("");
-      await load();
-    } catch (e: any) {
-      setError(e.message);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-  const openSettlement = (kind: "ap" | "ar", row: any) => {
-    const paidField = kind === "ap" ? "paidAmount" : "receivedAmount";
-    const balance = Math.max(
-      0,
-      numberValue(row.amount) -
-      numberValue(row[paidField]) -
-      numberValue(row.adjustedAmount),
-    );
-    setSettlement({ kind, row });
-    setSettlementAmount(balance.toFixed(2));
-    if (kind === "ap") setApSettlementAccountId("");
-    setError("");
-  };
   const reviewAp = async (row: any, action: "approve" | "reject") => {
     const scrollY = window.scrollY;
     const tableKey = apSubTab === "debit-notes" ? "ap-debit-notes" : "ap-bills";
@@ -1341,7 +1266,7 @@ export default function Accounts() {
       setError(missingAp);
       return;
     }
-    const apAccountError = chargeAccountError("TDS Account", numberValue(apPaymentForm.tdsAmount), apPaymentForm.tdsAccountId) || chargeAccountError("Bank Charges Account", numberValue(apPaymentForm.bankCharges), apPaymentForm.chargesAccountId);
+    const apAccountError = chargeAccountError("TDS Account", numberValue(apPaymentForm.tdsAmount), apPaymentForm.tdsAccountId) || chargeAccountError("Bank Charges Account", numberValue(apPaymentForm.bankCharges), chargesPaidFrom(apPaymentForm.chargesAccountId, apPaymentForm.fromAccountId));
     if (apAccountError) { setError(apAccountError); return; }
     const amount = numberValue(paymentApAmount);
     if (!(amount > 0) || amount > payableOutstanding(paymentAp) + 0.009) {
@@ -1369,8 +1294,9 @@ export default function Accounts() {
             transactionReference: apPaymentForm.reference,
             notes: apPaymentForm.notes,
             bankCharges: numberValue(apPaymentForm.bankCharges),
+            transactionFees: numberValue(apPaymentForm.transactionFees),
             tdsAmount: numberValue(apPaymentForm.tdsAmount),
-            chargesAccountId: Number(apPaymentForm.chargesAccountId) || null,
+            chargesPaidFromAccountId: numberValue(apPaymentForm.bankCharges) > 0 ? Number(chargesPaidFrom(apPaymentForm.chargesAccountId, apPaymentForm.fromAccountId)) || null : null,
             tdsAccountId: Number(apPaymentForm.tdsAccountId) || null,
           }),
         });
@@ -1391,7 +1317,7 @@ export default function Accounts() {
             transactionFees: apPaymentForm.transactionFees,
             bankCharges: apPaymentForm.bankCharges,
             tdsAmount: numberValue(apPaymentForm.tdsAmount),
-            chargesAccountId: Number(apPaymentForm.chargesAccountId) || null,
+            chargesPaidFromAccountId: numberValue(apPaymentForm.bankCharges) > 0 ? Number(chargesPaidFrom(apPaymentForm.chargesAccountId, apPaymentForm.fromAccountId)) || null : null,
             tdsAccountId: Number(apPaymentForm.tdsAccountId) || null,
           }),
         });
@@ -1449,7 +1375,7 @@ export default function Accounts() {
     if (!paymentAr) return;
     const missingAr = missingFieldsError([["Payment Date", arPayment.paymentDate], ["From Account", arPayment.fromAccountId], ["To Account", arPayment.settlementAccountId]]);
     if (missingAr) { setError(missingAr); return; }
-    const arAccountError = chargeAccountError("TDS Account", numberValue(arPayment.tdsAmount), arPayment.tdsAccountId) || chargeAccountError("Bank Charges Account", numberValue(arPayment.bankCharges), arPayment.chargesAccountId);
+    const arAccountError = chargeAccountError("TDS Account", numberValue(arPayment.tdsAmount), arPayment.tdsAccountId) || chargeAccountError("Bank Charges Account", numberValue(arPayment.bankCharges), chargesPaidFrom(arPayment.chargesAccountId, arPayment.settlementAccountId));
     if (arAccountError) { setError(arAccountError); return; }
     const amount = numberValue(paymentAmount);
     if (!(amount > 0) || amount > outstanding(paymentAr) + 0.009) {
@@ -1471,7 +1397,7 @@ export default function Accounts() {
             fromAccountId: Number(arPayment.fromAccountId), toAccountId: Number(arPayment.settlementAccountId),
             bankCharges: numberValue(arPayment.bankCharges),
             tdsAmount: numberValue(arPayment.tdsAmount),
-            chargesAccountId: Number(arPayment.chargesAccountId) || null,
+            chargesPaidFromAccountId: numberValue(arPayment.bankCharges) > 0 ? Number(chargesPaidFrom(arPayment.chargesAccountId, arPayment.settlementAccountId)) || null : null,
             tdsAccountId: Number(arPayment.tdsAccountId) || null,
           }),
         });
@@ -1483,7 +1409,7 @@ export default function Accounts() {
             paymentDate: arPayment.paymentDate,
             bankCharges: arPayment.bankCharges,
             tdsAmount: numberValue(arPayment.tdsAmount),
-            chargesAccountId: Number(arPayment.chargesAccountId) || null,
+            chargesPaidFromAccountId: numberValue(arPayment.bankCharges) > 0 ? Number(chargesPaidFrom(arPayment.chargesAccountId, arPayment.settlementAccountId)) || null : null,
             tdsAccountId: Number(arPayment.tdsAccountId) || null,
             settlementAccountId: Number(arPayment.settlementAccountId),
             fromAccountId: Number(arPayment.fromAccountId), toAccountId: Number(arPayment.settlementAccountId),
@@ -1522,7 +1448,7 @@ export default function Accounts() {
       (!(numberValue(bankForm.amount) > 0) ? "Total Payment must be greater than zero." : "") ||
       (bankForm.transactionDate > today ? "Payment Date cannot be a future date." : "") ||
       (bankTransferSameAccount ? "To Account must differ from From Account." : "") ||
-      chargeAccountError("Bank Charges Account", numberValue(bankForm.bankCharges), bankForm.bankChargesAccountId);
+      chargeAccountError("Bank Charges Account", numberValue(bankForm.bankCharges), chargesPaidFrom(bankForm.bankChargesAccountId, bankForm.bankCashAccountId));
     if (formError) {
       setError(formError);
       return;
@@ -1531,7 +1457,7 @@ export default function Accounts() {
     setError("");
     try {
       const type = (masters.transactionTypes || []).find((row: any) => String(row.id) === String(bankForm.transactionTypeId));
-      await api("/bank-cash-transactions", { method: "POST", body: JSON.stringify({ ...bankForm, transactionTypeName: bankForm.transactionTypeName || type?.name || "Bank/Cash Transaction", transactionTypeId: bankForm.transactionTypeId ? Number(bankForm.transactionTypeId) : undefined, bankCashAccountId: Number(bankForm.bankCashAccountId), transferToAccountId: bankForm.transferToAccountId ? Number(bankForm.transferToAccountId) : undefined, counterAccountId: bankForm.counterAccountId ? Number(bankForm.counterAccountId) : undefined, groupId: bankForm.groupId ? Number(bankForm.groupId) : undefined, creditContactId: bankForm.creditContactId ? Number(bankForm.creditContactId) : undefined, debitContactId: bankForm.debitContactId ? Number(bankForm.debitContactId) : undefined, clientId: bankForm.mode === "Credit" ? (bankForm.creditContactId ? Number(bankForm.creditContactId) : undefined) : bankForm.mode === "Debit" ? (bankForm.debitContactId ? Number(bankForm.debitContactId) : undefined) : undefined, amount: numberValue(bankForm.amount), document: accountDocument }) });
+      await api("/bank-cash-transactions", { method: "POST", body: JSON.stringify({ ...bankForm, bankChargesAccountId: undefined, bankChargesPaidFromAccountId: numberValue(bankForm.bankCharges) > 0 ? Number(chargesPaidFrom(bankForm.bankChargesAccountId, bankForm.bankCashAccountId)) || undefined : undefined, transactionTypeName: bankForm.transactionTypeName || type?.name || "Bank/Cash Transaction", transactionTypeId: bankForm.transactionTypeId ? Number(bankForm.transactionTypeId) : undefined, bankCashAccountId: Number(bankForm.bankCashAccountId), transferToAccountId: bankForm.transferToAccountId ? Number(bankForm.transferToAccountId) : undefined, counterAccountId: bankForm.counterAccountId ? Number(bankForm.counterAccountId) : undefined, groupId: bankForm.groupId ? Number(bankForm.groupId) : undefined, creditContactId: bankForm.creditContactId ? Number(bankForm.creditContactId) : undefined, debitContactId: bankForm.debitContactId ? Number(bankForm.debitContactId) : undefined, clientId: bankForm.mode === "Credit" ? (bankForm.creditContactId ? Number(bankForm.creditContactId) : undefined) : bankForm.mode === "Debit" ? (bankForm.debitContactId ? Number(bankForm.debitContactId) : undefined) : undefined, amount: numberValue(bankForm.amount), document: accountDocument }) });
       // Keep the chosen Credit/Debit/Transfer mode for the next entry; clear
       // every account and contact, and remount the selects so none of them
       // keeps showing the previous entry's choice.
@@ -3194,8 +3120,8 @@ export default function Accounts() {
                   <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}>Reference ID / Invoice Number<Input className="h-10 w-full" value={bankForm.reference} onChange={(e) => setBankForm({ ...bankForm, reference: e.target.value })} /></label>
                   <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}>Period (optional)<Input className="h-10 w-full" value={bankForm.period} onChange={(e) => setBankForm({ ...bankForm, period: e.target.value })} /></label>
                   <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}>Bank Charges (optional)<Input type="number" min="0" step="0.01" className="h-10 w-full" value={bankForm.bankCharges} onChange={(e) => setBankForm({ ...bankForm, bankCharges: e.target.value })} /></label>
-                  <div className={`w-full ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}><ChargeAccountSelect label="Bank Charges Account" coa={coa} amount={numberValue(bankForm.bankCharges)} value={bankForm.bankChargesAccountId} exclude={[bankForm.bankCashAccountId, bankForm.transferToAccountId]} onChange={(id) => setBankForm({ ...bankForm, bankChargesAccountId: id })} /></div>
-                  <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}>Transaction Fees (optional)<Input type="number" min="0" step="0.01" className="h-10 w-full" value={bankForm.transactionFees} onChange={(e) => setBankForm({ ...bankForm, transactionFees: e.target.value })} /><span className="text-xs text-muted-foreground block">Informational; does not change the posted amount.</span></label>
+                  <div className={`w-full ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}><BankChargesAccountSelect coa={coa} amount={numberValue(bankForm.bankCharges)} value={bankForm.bankChargesAccountId} paymentAccountId={bankForm.bankCashAccountId} onChange={(id) => setBankForm({ ...bankForm, bankChargesAccountId: id })} /></div>
+                  <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}>Transaction Fees (optional)<Input type="number" min="0" step="0.01" className="h-10 w-full" value={bankForm.transactionFees} onChange={(e) => setBankForm({ ...bankForm, transactionFees: e.target.value })} /><span className="text-xs text-muted-foreground block">Paid from the {bankForm.mode === "Transfer" ? "From Account" : "Account Name"}; posted to the Transaction Fees ledger.</span></label>
                   <label className={`space-y-1 text-sm block w-full ${bankForm.mode === "Transfer" ? "md:col-span-8" : "md:col-span-9"}`}>Notes<Input className="h-10 w-full" value={bankForm.remarks} onChange={(e) => setBankForm({ ...bankForm, remarks: e.target.value })} /></label>
                   <Button
                     className={`h-10 self-end m-0 ${bankForm.mode === "Transfer" ? "md:col-span-4" : "md:col-span-3"}`}
@@ -4204,207 +4130,6 @@ export default function Accounts() {
               </DialogContent>
             </Dialog>
           )}
-          {settlement?.kind === "ap" && (
-            <Dialog
-              open={settlement?.kind === "ap"}
-              onOpenChange={(open) => {
-                if (!open && !submitting) {
-                  setSettlement(null);
-                  setSettlementAmount("");
-                }
-              }}
-            >
-              <DialogContent className="max-w-lg rounded-2xl p-6">
-                <DialogHeader>
-                  <DialogTitle className="flex items-center gap-3">
-                    <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-red-50 text-red-500">
-                      <DollarSign className="h-5 w-5" />
-                    </span>
-                    Record Payment
-                  </DialogTitle>
-                </DialogHeader>
-                {settlement?.kind === "ap" && (
-                  <div className="space-y-5 py-2">
-                    {error && (
-                      <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
-                        {error}
-                      </div>
-                    )}
-                    <div className="grid grid-cols-3 gap-3 rounded-xl bg-muted/45 p-4 text-center">
-                      <div>
-                        <p className="text-[10px] uppercase text-muted-foreground">
-                          Total Amount
-                        </p>
-                        <p className="font-semibold">
-                          {inr(settlement.row.amount)}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[10px] uppercase text-muted-foreground">
-                          Already Paid
-                        </p>
-                        <p className="font-semibold text-emerald-600">
-                          {inr(settlement.row.paidAmount)}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[10px] uppercase text-muted-foreground">
-                          Balance
-                        </p>
-                        <p className="font-semibold text-red-500">
-                          {inr(
-                            Math.max(
-                              0,
-                              numberValue(settlement.row.amount) -
-                              numberValue(settlement.row.paidAmount) -
-                              numberValue(settlement.row.adjustedAmount),
-                            ),
-                          )}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="ap-payment-amount">Payment Amount</Label>
-                      <Input
-                        id="ap-payment-amount"
-                        type="number"
-                        min="0.01"
-                        step="0.01"
-                        value={settlementAmount}
-                        onChange={(event) =>
-                          setSettlementAmount(event.target.value)
-                        }
-                      />
-                    </div>
-                    {numberValue(settlementAmount) > 0 && (
-                      <div className="space-y-3">
-                        {settlement.kind === "ap" ? (
-                          <>
-                            <div className="space-y-1.5">
-                              <Label htmlFor="ap-from-account">From Account *</Label>
-                              <Select
-                                value={apSettlementAccountId || undefined}
-                                onValueChange={(val) => setApSettlementAccountId(val)}
-                              >
-                                <SelectTrigger id="ap-from-account" className="h-10 w-full bg-white font-medium shadow-sm">
-                                  <SelectValue placeholder="Select disbursement account" />
-                                </SelectTrigger>
-                                <SelectContent className="max-h-72">
-                                  {coa.filter((account) => account.isActive !== false && account.accountCode !== "2100").map((account) => (
-                                    <SelectItem key={account.id} value={String(account.id)}>
-                                      <div className="flex items-center gap-2">
-                                        <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold shrink-0 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
-                                          {account.accountCode}
-                                        </span>
-                                        <span className="truncate">{account.accountName}</span>
-                                      </div>
-                                    </SelectItem>
-                                  ))}
-                                </SelectContent>
-                              </Select>
-                            </div>
-                            <div className="space-y-1.5">
-                              <Label htmlFor="ap-to-account">To Account *</Label>
-                              <Select
-                                value={String(coa.find((a) => a.accountCode === "2100" && a.isActive !== false)?.id || "")}
-                                disabled
-                              >
-                                <SelectTrigger id="ap-to-account" className="h-10 w-full bg-white font-medium shadow-sm">
-                                  <SelectValue placeholder="2100 - Accounts Payable" />
-                                </SelectTrigger>
-                                <SelectContent className="max-h-72">
-                                  {coa.filter((account) => account.accountCode === "2100" && account.isActive !== false).map((account) => (
-                                    <SelectItem key={account.id} value={String(account.id)}>
-                                      <div className="flex items-center gap-2">
-                                        <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold shrink-0 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
-                                          {account.accountCode}
-                                        </span>
-                                        <span className="truncate">{account.accountName}</span>
-                                      </div>
-                                    </SelectItem>
-                                  ))}
-                                </SelectContent>
-                              </Select>
-                            </div>
-                          </>
-                        ) : (
-                          <>
-                            <div className="space-y-1.5">
-                              <Label htmlFor="ar-from-account">From Account *</Label>
-                              <Select
-                                value={String(coa.find((a) => a.accountCode === "1100" && a.isActive !== false)?.id || "")}
-                                disabled
-                              >
-                                <SelectTrigger id="ar-from-account" className="h-10 w-full bg-white font-medium shadow-sm">
-                                  <SelectValue placeholder="1100 - Accounts Receivable" />
-                                </SelectTrigger>
-                                <SelectContent className="max-h-72">
-                                  {coa.filter((account) => account.accountCode === "1100" && account.isActive !== false).map((account) => (
-                                    <SelectItem key={account.id} value={String(account.id)}>
-                                      <div className="flex items-center gap-2">
-                                        <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold shrink-0 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
-                                          {account.accountCode}
-                                        </span>
-                                        <span className="truncate">{account.accountName}</span>
-                                      </div>
-                                    </SelectItem>
-                                  ))}
-                                </SelectContent>
-                              </Select>
-                            </div>
-                            <div className="space-y-1.5">
-                              <Label htmlFor="ar-to-account">To Account *</Label>
-                              <Select
-                                value={apSettlementAccountId || undefined}
-                                onValueChange={(val) => setApSettlementAccountId(val)}
-                              >
-                                <SelectTrigger id="ar-to-account" className="h-10 w-full bg-white font-medium shadow-sm">
-                                  <SelectValue placeholder="Select settlement account" />
-                                </SelectTrigger>
-                                <SelectContent className="max-h-72">
-                                  {coa.filter((account) => account.isActive !== false && account.accountCode !== "1100").map((account) => (
-                                    <SelectItem key={account.id} value={String(account.id)}>
-                                      <div className="flex items-center gap-2">
-                                        <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold shrink-0 group-data-[highlighted]:bg-white/25 group-data-[highlighted]:text-white transition-colors">
-                                          {account.accountCode}
-                                        </span>
-                                        <span className="truncate">{account.accountName}</span>
-                                      </div>
-                                    </SelectItem>
-                                  ))}
-                                </SelectContent>
-                              </Select>
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-                <DialogFooter>
-                  <Button
-                    variant="outline"
-                    onClick={() => setSettlement(null)}
-                    disabled={submitting}
-                  >
-                    Cancel
-                  </Button>
-                  <Button
-                    className="bg-red-500 hover:bg-red-600"
-                    onClick={() => void saveSettlement()}
-                    disabled={submitting || !settlementAmount || !apSettlementAccountId}
-                  >
-                    {submitting ? (
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                    ) : (
-                      <Plus className="mr-2 h-4 w-4" />
-                    )}
-                    {submitting ? "Recording..." : "Record Payment"}
-                  </Button>
-                </DialogFooter>
-              </DialogContent>
-            </Dialog>
-          )}
           {Boolean(paymentAr) && (
             <Dialog
               open={Boolean(paymentAr)}
@@ -4576,7 +4301,7 @@ export default function Accounts() {
                       </label>
                       {paymentAr.sourceType !== "Sales Invoice" && <>
                         <label className="space-y-1.5 text-sm">Period (optional)<Input value={arPayment.period} onChange={(e) => setArPayment((value) => ({ ...value, period: e.target.value }))} /></label>
-                        <label className="space-y-1.5 text-sm">Transaction Fees (optional)<Input type="number" min="0" step="0.01" value={arPayment.transactionFees} onChange={(e) => setArPayment((value) => ({ ...value, transactionFees: e.target.value }))} /><span className="text-xs text-muted-foreground">Informational; does not change the posted amount.</span></label>
+                        <label className="space-y-1.5 text-sm">Transaction Fees (optional)<Input type="number" min="0" step="0.01" value={arPayment.transactionFees} onChange={(e) => setArPayment((value) => ({ ...value, transactionFees: e.target.value }))} /><span className="text-xs text-muted-foreground">Paid from the To Account; posted to the Transaction Fees ledger.</span></label>
                       </>}
                       <label className="space-y-1.5 text-sm">
                         <Label>TDS Amount</Label>
@@ -4593,7 +4318,7 @@ export default function Accounts() {
                           }
                         />
                       </label>
-                      <ChargeAccountSelect label="Bank Charges Account" coa={coa} amount={numberValue(arPayment.bankCharges)} value={arPayment.chargesAccountId} exclude={[arPayment.settlementAccountId, arPayment.fromAccountId]} onChange={(id) => setArPayment((value) => ({ ...value, chargesAccountId: id }))} />
+                      <BankChargesAccountSelect coa={coa} amount={numberValue(arPayment.bankCharges)} value={arPayment.chargesAccountId} paymentAccountId={arPayment.settlementAccountId} onChange={(id) => setArPayment((value) => ({ ...value, chargesAccountId: id }))} />
                       <ChargeAccountSelect label="TDS Account" coa={coa} amount={numberValue(arPayment.tdsAmount)} value={arPayment.tdsAccountId} exclude={[arPayment.settlementAccountId, arPayment.fromAccountId]} onChange={(id) => setArPayment((value) => ({ ...value, tdsAccountId: id }))} />
                       <label className="space-y-1.5 text-sm sm:col-span-2">
                         <Label>Reference ID / Invoice Number</Label>
@@ -4818,7 +4543,7 @@ export default function Accounts() {
                       </label>
                       {paymentAp.sourceType !== "Purchase Invoice" && <>
                         <label className="space-y-1.5 text-sm">Period (optional)<Input value={apPaymentForm.period} onChange={(e) => setApPaymentForm((value) => ({ ...value, period: e.target.value }))} /></label>
-                        <label className="space-y-1.5 text-sm">Transaction Fees (optional)<Input type="number" min="0" step="0.01" value={apPaymentForm.transactionFees} onChange={(e) => setApPaymentForm((value) => ({ ...value, transactionFees: e.target.value }))} /><span className="text-xs text-muted-foreground">Informational; does not change the posted amount.</span></label>
+                        <label className="space-y-1.5 text-sm">Transaction Fees (optional)<Input type="number" min="0" step="0.01" value={apPaymentForm.transactionFees} onChange={(e) => setApPaymentForm((value) => ({ ...value, transactionFees: e.target.value }))} /><span className="text-xs text-muted-foreground">Paid from the From Account; posted to the Transaction Fees ledger.</span></label>
                       </>}
                       <label className="space-y-1.5 text-sm">
                         <Label>TDS Amount</Label>
@@ -4835,7 +4560,7 @@ export default function Accounts() {
                           }
                         />
                       </label>
-                      <ChargeAccountSelect label="Bank Charges Account" coa={coa} amount={numberValue(apPaymentForm.bankCharges)} value={apPaymentForm.chargesAccountId} exclude={[apPaymentForm.fromAccountId, apPaymentForm.toAccountId]} onChange={(id) => setApPaymentForm((value) => ({ ...value, chargesAccountId: id }))} />
+                      <BankChargesAccountSelect coa={coa} amount={numberValue(apPaymentForm.bankCharges)} value={apPaymentForm.chargesAccountId} paymentAccountId={apPaymentForm.fromAccountId} onChange={(id) => setApPaymentForm((value) => ({ ...value, chargesAccountId: id }))} />
                       <ChargeAccountSelect label="TDS Account" coa={coa} amount={numberValue(apPaymentForm.tdsAmount)} value={apPaymentForm.tdsAccountId} exclude={[apPaymentForm.fromAccountId, apPaymentForm.toAccountId]} onChange={(id) => setApPaymentForm((value) => ({ ...value, tdsAccountId: id }))} />
                       <label className="space-y-1.5 text-sm sm:col-span-2">
                         <Label>Reference ID / Bill Number</Label>

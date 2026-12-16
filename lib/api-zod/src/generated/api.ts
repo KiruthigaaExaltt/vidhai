@@ -508,7 +508,13 @@ export const CreateSpawnEntryResponse = zod.object({
 export const ListBatchesQueryParams = zod.object({
   "locationId": zod.coerce.number().nullish(),
   "stage": zod.coerce.string().nullish(),
-  "status": zod.coerce.string().nullish()
+  "status": zod.coerce.string().nullish(),
+  "progress": zod.union([zod.literal('in_stage'),zod.literal('waiting'),zod.literal('qc_due'),zod.literal(null)]).nullish().describe('in_stage (a stage is running), waiting (stage completed, next not started) or qc_due'),
+  "search": zod.coerce.string().nullish().describe('Batch code contains (case-insensitive)'),
+  "from": zod.date().nullish(),
+  "to": zod.date().nullish(),
+  "page": zod.coerce.number().nullish().describe('1-based page. With page\/pageSize (or skip\/limit) the response is paginated.'),
+  "pageSize": zod.coerce.number().nullish()
 })
 
 export const ListBatchesResponseItem = zod.object({
@@ -532,6 +538,11 @@ export const ListBatchesResponseItem = zod.object({
   "createdAt": zod.string(),
   "createdByName": zod.string(),
   "stageEnteredAt": zod.string().nullish(),
+  "stageCompletedAt": zod.string().nullish().describe('Set while the batch waits for its next stage to be started'),
+  "waitingForStage": zod.string().nullish(),
+  "qcCompletedAt": zod.string().nullish(),
+  "qcDue": zod.boolean().optional(),
+  "startedAt": zod.string().nullish(),
   "alertLevel": zod.string().nullish()
 })
 export const ListBatchesResponse = zod.array(ListBatchesResponseItem)
@@ -575,6 +586,11 @@ export const CreateBatchResponse = zod.object({
   "createdAt": zod.string(),
   "createdByName": zod.string(),
   "stageEnteredAt": zod.string().nullish(),
+  "stageCompletedAt": zod.string().nullish().describe('Set while the batch waits for its next stage to be started'),
+  "waitingForStage": zod.string().nullish(),
+  "qcCompletedAt": zod.string().nullish(),
+  "qcDue": zod.boolean().optional(),
+  "startedAt": zod.string().nullish(),
   "alertLevel": zod.string().nullish()
 })
 
@@ -602,6 +618,11 @@ export const GetBatchResponse = zod.object({
   "createdAt": zod.string(),
   "createdByName": zod.string(),
   "stageEnteredAt": zod.string().nullish(),
+  "stageCompletedAt": zod.string().nullish().describe('Set while the batch waits for its next stage to be started'),
+  "waitingForStage": zod.string().nullish(),
+  "qcCompletedAt": zod.string().nullish(),
+  "qcDue": zod.boolean().optional(),
+  "startedAt": zod.string().nullish(),
   "alertLevel": zod.string().nullish(),
   "materials": zod.array(zod.object({
   "id": zod.number(),
@@ -634,13 +655,9 @@ export const UpdateBatchParams = zod.object({
 })
 
 export const UpdateBatchBody = zod.object({
-  "status": zod.enum(['active', 'on_hold', 'completed', 'failed']).optional(),
   "targetBags": zod.number().nullish(),
-  "actualBags": zod.number().nullish(),
-  "dispatchLocationId": zod.number().nullish(),
-  "spawnEntryId": zod.number().nullish(),
   "notes": zod.string().nullish()
-})
+}).describe('Only descriptive fields. Status, bags and spawn change through the stage actions.')
 
 export const UpdateBatchResponse = zod.object({
   "id": zod.number(),
@@ -663,41 +680,34 @@ export const UpdateBatchResponse = zod.object({
   "createdAt": zod.string(),
   "createdByName": zod.string(),
   "stageEnteredAt": zod.string().nullish(),
+  "stageCompletedAt": zod.string().nullish().describe('Set while the batch waits for its next stage to be started'),
+  "waitingForStage": zod.string().nullish(),
+  "qcCompletedAt": zod.string().nullish(),
+  "qcDue": zod.boolean().optional(),
+  "startedAt": zod.string().nullish(),
   "alertLevel": zod.string().nullish()
 })
 
 
 /**
- * @summary Advance batch to next stage
+ * @summary Complete the current stage. The next stage is not started; the batch waits until it is started manually. Completing Dispatch finishes the batch.
  */
-export const AdvanceBatchStageParams = zod.object({
+export const CompleteBatchStageParams = zod.object({
   "id": zod.coerce.number()
 })
 
-export const advanceBatchStageBodySpawnUsagesItemQuantityUsedKgExclusiveMin = 0;
-
-export const advanceBatchStageBodySpawnUsagesMax = 2;
+export const completeBatchStageBodyVerificationImagesMax = 2;
 
 
 
-export const AdvanceBatchStageBody = zod.object({
-  "nextStage": zod.enum(['PRE_WETTING', 'T1', 'T2', 'T3', 'T4', 'BULK_CHAMBER', 'QUALITY_CHECK', 'SPAWN_MIXING', 'DISPATCH', 'COMPLETED']),
+export const CompleteBatchStageBody = zod.object({
+  "completedAt": zod.string().nullish().describe('Any past or future time (not future for Dispatch). Defaults to now.'),
   "notes": zod.string().nullish(),
-  "nh3Ppm": zod.number().nullish(),
-  "temperatureCelsius": zod.number().nullish(),
-  "chamberId": zod.number().nullish(),
-  "verificationImages": zod.array(zod.string()).optional(),
-  "spawnBatchRef": zod.string().nullish(),
-  "spawnBatchType": zod.enum(['internal', 'external', 'both']).nullish(),
-  "spawnEntryId": zod.number().nullish(),
-  "spawnQuantityUsed": zod.number().nullish(),
-  "spawnUsages": zod.array(zod.object({
-  "spawnEntryId": zod.number(),
-  "quantityUsedKg": zod.number().gt(advanceBatchStageBodySpawnUsagesItemQuantityUsedKgExclusiveMin)
-})).min(1).max(advanceBatchStageBodySpawnUsagesMax).optional()
+  "verificationImages": zod.array(zod.string()).max(completeBatchStageBodyVerificationImagesMax).optional(),
+  "producedBags": zod.number().nullish().describe('Required when completing Dispatch')
 })
 
-export const AdvanceBatchStageResponse = zod.object({
+export const CompleteBatchStageResponse = zod.object({
   "id": zod.number(),
   "batchCode": zod.string(),
   "locationId": zod.number(),
@@ -718,8 +728,142 @@ export const AdvanceBatchStageResponse = zod.object({
   "createdAt": zod.string(),
   "createdByName": zod.string(),
   "stageEnteredAt": zod.string().nullish(),
+  "stageCompletedAt": zod.string().nullish().describe('Set while the batch waits for its next stage to be started'),
+  "waitingForStage": zod.string().nullish(),
+  "qcCompletedAt": zod.string().nullish(),
+  "qcDue": zod.boolean().optional(),
+  "startedAt": zod.string().nullish(),
   "alertLevel": zod.string().nullish()
 })
+
+
+/**
+ * @summary Record the Quality Check step (note and photos) after Bulk Chamber is completed
+ */
+export const RecordBatchQualityCheckParams = zod.object({
+  "id": zod.coerce.number()
+})
+
+export const recordBatchQualityCheckBodyVerificationImagesMax = 2;
+
+
+
+export const RecordBatchQualityCheckBody = zod.object({
+  "notes": zod.string().nullish(),
+  "verificationImages": zod.array(zod.string()).max(recordBatchQualityCheckBodyVerificationImagesMax).optional()
+})
+
+export const RecordBatchQualityCheckResponse = zod.object({
+  "id": zod.number(),
+  "batchCode": zod.string(),
+  "locationId": zod.number(),
+  "locationCode": zod.string(),
+  "currentStage": zod.enum(['PRE_WETTING', 'T1', 'T2', 'T3', 'T4', 'BULK_CHAMBER', 'QUALITY_CHECK', 'SPAWN_MIXING', 'DISPATCH', 'COMPLETED']),
+  "status": zod.enum(['active', 'on_hold', 'completed', 'failed']),
+  "nitrogenContent": zod.number().nullish(),
+  "targetBags": zod.number().nullish(),
+  "actualBags": zod.number().nullish(),
+  "preWettingChamberId": zod.number().nullish(),
+  "turnChamberId": zod.number().nullish(),
+  "bulkChamberId": zod.number().nullish(),
+  "spawnEntryId": zod.number().nullish(),
+  "spawnBatchRef": zod.string().nullish(),
+  "spawnBatchType": zod.string().nullish(),
+  "dispatchLocationId": zod.number().nullish(),
+  "notes": zod.string().nullish(),
+  "createdAt": zod.string(),
+  "createdByName": zod.string(),
+  "stageEnteredAt": zod.string().nullish(),
+  "stageCompletedAt": zod.string().nullish().describe('Set while the batch waits for its next stage to be started'),
+  "waitingForStage": zod.string().nullish(),
+  "qcCompletedAt": zod.string().nullish(),
+  "qcDue": zod.boolean().optional(),
+  "startedAt": zod.string().nullish(),
+  "alertLevel": zod.string().nullish()
+})
+
+
+/**
+ * @summary Start the next stage of a waiting batch. Spawn Mixing takes the Spawn Vault sources here.
+ */
+export const StartBatchStageParams = zod.object({
+  "id": zod.coerce.number()
+})
+
+export const startBatchStageBodySpawnUsagesItemQuantityUsedKgExclusiveMin = 0;
+
+export const startBatchStageBodySpawnUsagesMax = 2;
+
+
+
+export const StartBatchStageBody = zod.object({
+  "nextStage": zod.enum(['T1', 'T2', 'T3', 'T4', 'BULK_CHAMBER', 'SPAWN_MIXING', 'DISPATCH']),
+  "startedAt": zod.string().nullish().describe('Any past or future time, not before the previous stage completion. Defaults to now.'),
+  "chamberId": zod.number().nullish(),
+  "spawnBatchType": zod.union([zod.literal('internal'),zod.literal('external'),zod.literal('both'),zod.literal(null)]).nullish(),
+  "spawnUsages": zod.array(zod.object({
+  "spawnEntryId": zod.number(),
+  "quantityUsedKg": zod.number().gt(startBatchStageBodySpawnUsagesItemQuantityUsedKgExclusiveMin)
+})).min(1).max(startBatchStageBodySpawnUsagesMax).optional()
+})
+
+export const StartBatchStageResponse = zod.object({
+  "id": zod.number(),
+  "batchCode": zod.string(),
+  "locationId": zod.number(),
+  "locationCode": zod.string(),
+  "currentStage": zod.enum(['PRE_WETTING', 'T1', 'T2', 'T3', 'T4', 'BULK_CHAMBER', 'QUALITY_CHECK', 'SPAWN_MIXING', 'DISPATCH', 'COMPLETED']),
+  "status": zod.enum(['active', 'on_hold', 'completed', 'failed']),
+  "nitrogenContent": zod.number().nullish(),
+  "targetBags": zod.number().nullish(),
+  "actualBags": zod.number().nullish(),
+  "preWettingChamberId": zod.number().nullish(),
+  "turnChamberId": zod.number().nullish(),
+  "bulkChamberId": zod.number().nullish(),
+  "spawnEntryId": zod.number().nullish(),
+  "spawnBatchRef": zod.string().nullish(),
+  "spawnBatchType": zod.string().nullish(),
+  "dispatchLocationId": zod.number().nullish(),
+  "notes": zod.string().nullish(),
+  "createdAt": zod.string(),
+  "createdByName": zod.string(),
+  "stageEnteredAt": zod.string().nullish(),
+  "stageCompletedAt": zod.string().nullish().describe('Set while the batch waits for its next stage to be started'),
+  "waitingForStage": zod.string().nullish(),
+  "qcCompletedAt": zod.string().nullish(),
+  "qcDue": zod.boolean().optional(),
+  "startedAt": zod.string().nullish(),
+  "alertLevel": zod.string().nullish()
+})
+
+
+/**
+ * @summary Log a reading against the batch, filed under the stage and chamber the batch had at the reading's date
+ */
+export const LogBatchReadingParams = zod.object({
+  "id": zod.coerce.number()
+})
+
+export const LogBatchReadingBody = zod.object({
+  "temperatureCelsius": zod.number().nullish(),
+  "nh3Ppm": zod.number().nullish(),
+  "co2Percent": zod.number().nullish(),
+  "humidity": zod.number().nullish(),
+  "notes": zod.string().nullish(),
+  "recordedAt": zod.string().nullish().describe('Defaults to now. Must fall between the batch start and its dispatch.')
+})
+
+export const LogBatchReadingResponse = zod.void()
+
+
+/**
+ * @summary Stock consumed or produced by the batch. Deleting does not return consumed stock; DELETE needs ?confirm=consumed when requiresConfirmation is true.
+ */
+export const GetBatchDeletionImpactParams = zod.object({
+  "id": zod.coerce.number()
+})
+
+export const GetBatchDeletionImpactResponse = zod.unknown()
 
 
 export const GetBatchMaterialsParams = zod.object({

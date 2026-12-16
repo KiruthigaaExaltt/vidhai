@@ -6,18 +6,15 @@
  * OpenAPI spec version: 0.1.0
  */
 
-export type StageAdvanceInputNextStage = typeof StageAdvanceInputNextStage[keyof typeof StageAdvanceInputNextStage];
+export type StageStartInputNextStage = typeof StageStartInputNextStage[keyof typeof StageStartInputNextStage];
 
 
-export const StageAdvanceInputNextStage = {
-  PRE_WETTING: 'PRE_WETTING',
+export const StageStartInputNextStage = {
   T1: 'T1',
   T2: 'T2',
   T3: 'T3',
   T4: 'T4',
   BULK_CHAMBER: 'BULK_CHAMBER',
-  QUALITY_CHECK: 'QUALITY_CHECK',
   SPAWN_MIXING: 'SPAWN_MIXING',
   DISPATCH: 'DISPATCH',
-  COMPLETED: 'COMPLETED',
 } as const;

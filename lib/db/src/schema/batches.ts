@@ -55,6 +55,11 @@ export const batchesTable = mongoTable("batches", {
   stageEnteredAt: timestamp("stage_entered_at", {
     withTimezone: true,
   }).defaultNow(),
+  // Set when the current stage is completed. While set, the batch is waiting
+  // for the user to start the next stage manually; cleared on that start.
+  stageCompletedAt: timestamp("stage_completed_at", { withTimezone: true }),
+  // Set once the Quality Check step is recorded (also guards double submits).
+  qcCompletedAt: timestamp("qc_completed_at", { withTimezone: true }),
   initializedAt: timestamp("initialized_at", { withTimezone: true }),
   alertLevel: text("alert_level"),
   createdAt: timestamp("created_at", { withTimezone: true })

@@ -463,9 +463,36 @@ paths:
           in: query
           required: false
           schema: { type: ["string", "null"] }
+        - name: progress
+          in: query
+          required: false
+          description: in_stage (a stage is running), waiting (stage completed, next not started) or qc_due
+          schema: { type: ["string", "null"], enum: [in_stage, waiting, qc_due, null] }
+        - name: search
+          in: query
+          required: false
+          description: Batch code contains (case-insensitive)
+          schema: { type: ["string", "null"] }
+        - name: from
+          in: query
+          required: false
+          schema: { type: ["string", "null"], format: date }
+        - name: to
+          in: query
+          required: false
+          schema: { type: ["string", "null"], format: date }
+        - name: page
+          in: query
+          required: false
+          description: 1-based page. With page/pageSize (or skip/limit) the response is paginated.
+          schema: { type: ["integer", "null"] }
+        - name: pageSize
+          in: query
+          required: false
+          schema: { type: ["integer", "null"] }
       responses:
         "200":
-          description: Batches
+          description: Batches. An array without paging parameters, otherwise a page ({ data, totalCount, currentPage, pageSize, totalPages }).
           content:
             application/json:
               schema:
@@ -522,11 +549,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/Batch"
 
-  /batches/{id}/advance:
+  /batches/{id}/advance/complete:
     post:
-      operationId: advanceBatchStage
+      operationId: completeBatchStage
       tags: [batches]
-      summary: Advance batch to next stage
+      summary: Complete the current stage. The next stage is not started; the batch waits until it is started manually. Completing Dispatch finishes the batch.
       parameters:
         - { name: id, in: path, required: true, schema: { type: integer } }
       requestBody:
@@ -534,14 +561,84 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/StageAdvanceInput"
+              $ref: "#/components/schemas/StageCompleteInput"
       responses:
         "200":
-          description: Batch with updated stage
+          description: Batch, now waiting for its next stage (or dispatched)
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Batch"
+
+  /batches/{id}/advance/qc:
+    post:
+      operationId: recordBatchQualityCheck
+      tags: [batches]
+      summary: Record the Quality Check step (note and photos) after Bulk Chamber is completed
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QualityCheckInput"
+      responses:
+        "200":
+          description: Batch with Quality Check recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Batch"
+
+  /batches/{id}/advance/start:
+    post:
+      operationId: startBatchStage
+      tags: [batches]
+      summary: Start the next stage of a waiting batch. Spawn Mixing takes the Spawn Vault sources here.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StageStartInput"
+      responses:
+        "200":
+          description: Batch in its new stage
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Batch"
+
+  /batches/{id}/readings:
+    post:
+      operationId: logBatchReading
+      tags: [batches]
+      summary: Log a reading against the batch, filed under the stage and chamber the batch had at the reading's date
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BatchReadingInput"
+      responses:
+        "201":
+          description: Saved reading
+
+  /batches/{id}/deletion-impact:
+    get:
+      operationId: getBatchDeletionImpact
+      tags: [batches]
+      summary: Stock consumed or produced by the batch. Deleting does not return consumed stock; DELETE needs ?confirm=consumed when requiresConfirmation is true.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        "200":
+          description: Consumed and produced quantities
 
   /batches/{id}/materials:
     get:
@@ -2200,6 +2297,13 @@ components:
         createdAt: { type: string }
         createdByName: { type: string }
         stageEnteredAt: { type: ["string", "null"] }
+        stageCompletedAt:
+          type: ["string", "null"]
+          description: Set while the batch waits for its next stage to be started
+        waitingForStage: { type: ["string", "null"] }
+        qcCompletedAt: { type: ["string", "null"] }
+        qcDue: { type: boolean }
+        startedAt: { type: ["string", "null"] }
         alertLevel: { type: ["string", "null"] }
 
     BatchDetail:
@@ -2252,6 +2356,13 @@ components:
         createdAt: { type: string }
         createdByName: { type: string }
         stageEnteredAt: { type: ["string", "null"] }
+        stageCompletedAt:
+          type: ["string", "null"]
+          description: Set while the batch waits for its next stage to be started
+        waitingForStage: { type: ["string", "null"] }
+        qcCompletedAt: { type: ["string", "null"] }
+        qcDue: { type: boolean }
+        startedAt: { type: ["string", "null"] }
         alertLevel: { type: ["string", "null"] }
         materials:
           type: array
@@ -2284,49 +2395,49 @@ components:
 
     BatchUpdate:
       type: object
+      description: Only descriptive fields. Status, bags and spawn change through the stage actions.
       properties:
-        status:
-          type: string
-          enum: [active, on_hold, completed, failed]
         targetBags: { type: ["integer", "null"] }
-        actualBags: { type: ["integer", "null"] }
-        dispatchLocationId: { type: ["integer", "null"] }
-        spawnEntryId: { type: ["integer", "null"] }
         notes: { type: ["string", "null"] }
 
-    StageAdvanceInput:
+    StageCompleteInput:
+      type: object
+      properties:
+        completedAt:
+          type: ["string", "null"]
+          description: Any past or future time (not future for Dispatch). Defaults to now.
+        notes: { type: ["string", "null"] }
+        verificationImages:
+          type: array
+          maxItems: 2
+          items: { type: string }
+        producedBags:
+          type: ["integer", "null"]
+          description: Required when completing Dispatch
+
+    QualityCheckInput:
+      type: object
+      properties:
+        notes: { type: ["string", "null"] }
+        verificationImages:
+          type: array
+          maxItems: 2
+          items: { type: string }
+
+    StageStartInput:
       type: object
       required: [nextStage]
       properties:
         nextStage:
           type: string
-          enum:
-            [
-              PRE_WETTING,
-              T1,
-              T2,
-              T3,
-              T4,
-              BULK_CHAMBER,
-              QUALITY_CHECK,
-              SPAWN_MIXING,
-              DISPATCH,
-              COMPLETED,
-            ]
-        notes: { type: ["string", "null"] }
-        nh3Ppm: { type: ["number", "null"] }
-        temperatureCelsius: { type: ["number", "null"] }
+          enum: [T1, T2, T3, T4, BULK_CHAMBER, SPAWN_MIXING, DISPATCH]
+        startedAt:
+          type: ["string", "null"]
+          description: Any past or future time, not before the previous stage completion. Defaults to now.
         chamberId: { type: ["integer", "null"] }
-        verificationImages:
-          type: array
-          items: { type: string }
-        spawnBatchRef: { type: ["string", "null"] }
         spawnBatchType:
-          type: string
-          enum: [internal, external, both]
-          nullable: true
-        spawnEntryId: { type: ["integer", "null"] }
-        spawnQuantityUsed: { type: ["number", "null"] }
+          type: ["string", "null"]
+          enum: [internal, external, both, null]
         spawnUsages:
           type: array
           minItems: 1
@@ -2337,6 +2448,18 @@ components:
             properties:
               spawnEntryId: { type: integer }
               quantityUsedKg: { type: number, exclusiveMinimum: 0 }
+
+    BatchReadingInput:
+      type: object
+      properties:
+        temperatureCelsius: { type: ["number", "null"] }
+        nh3Ppm: { type: ["number", "null"] }
+        co2Percent: { type: ["number", "null"] }
+        humidity: { type: ["number", "null"] }
+        notes: { type: ["string", "null"] }
+        recordedAt:
+          type: ["string", "null"]
+          description: Defaults to now. Must fall between the batch start and its dispatch.
 
     BatchMaterial:
       type: object

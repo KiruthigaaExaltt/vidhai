@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useToast } from "@/hooks/use-toast";
-import { ChargeAccountSelect, chargeAccountError } from "./ChargeAccountSelect";
+import { BankChargesAccountSelect, ChargeAccountSelect, chargeAccountError, chargesPaidFrom } from "./ChargeAccountSelect";
 
 // settled = received/paid plus credit/debit notes; closing = ledger closing balance.
 export type LedgerPaymentParty = { kind: "customer" | "vendor"; id: number; name: string; settled: number; closing: number };
@@ -185,7 +185,7 @@ export function LedgerPaymentDialog({
     const tds = num(form.tdsAmount);
     const charges = num(form.bankCharges);
     if (tds < 0 || charges < 0) return "TDS and bank charges cannot be negative.";
-    const accountError = chargeAccountError("TDS Account", tds, form.tdsAccountId) || chargeAccountError("Bank Charges Account", charges, form.chargesAccountId);
+    const accountError = chargeAccountError("TDS Account", tds, form.tdsAccountId) || chargeAccountError("Bank Charges Account", charges, chargesPaidFrom(form.chargesAccountId, form.settlementAccountId));
     if (accountError) return accountError;
     // TDS/charges are shared across document settlements; the advance is the
     // plain amount held for the party.
@@ -223,7 +223,7 @@ export function LedgerPaymentDialog({
           tdsAmount: num(form.tdsAmount),
           tdsAccountId: num(form.tdsAmount) > 0 ? Number(form.tdsAccountId) : null,
           bankCharges: num(form.bankCharges),
-          chargesAccountId: num(form.bankCharges) > 0 ? Number(form.chargesAccountId) : null,
+          chargesPaidFromAccountId: num(form.bankCharges) > 0 ? Number(chargesPaidFrom(form.chargesAccountId, form.settlementAccountId)) : null,
           advanceAmount: advance,
           reference: typed,
           notes: form.notes,
@@ -489,12 +489,11 @@ export function LedgerPaymentDialog({
                   <Label>TDS Amount</Label>
                   <Input type="number" min="0" step="0.01" value={form.tdsAmount} onChange={(event) => setForm((f) => ({ ...f, tdsAmount: event.target.value }))} />
                 </div>
-                <ChargeAccountSelect
-                  label="Bank Charges Account"
+                <BankChargesAccountSelect
                   coa={coa}
                   amount={num(form.bankCharges)}
                   value={form.chargesAccountId}
-                  exclude={[form.settlementAccountId, form.controlAccountId]}
+                  paymentAccountId={form.settlementAccountId}
                   onChange={(value) => setForm((f) => ({ ...f, chargesAccountId: value }))}
                 />
                 <ChargeAccountSelect

@@ -33,6 +33,7 @@ import type {
   BatchMaterial,
   BatchMaterialInput,
   BatchMaterialUpdate,
+  BatchReadingInput,
   BatchUpdate,
   CasingSoilTransaction,
   CasingSoilTransactionInput,
@@ -105,6 +106,7 @@ import type {
   PhaseApprovalInput,
   QcDecision,
   QcDecisionInput,
+  QualityCheckInput,
   ReportBatchCosting,
   ReportBatchSummary,
   ReportFuelConsumption,
@@ -123,8 +125,9 @@ import type {
   SpawnEntryInput,
   SpawnTransaction,
   SpawnTransactionInput,
-  StageAdvanceInput,
+  StageCompleteInput,
   StageLog,
+  StageStartInput,
   Task,
   TaskDetail,
   TaskInput,
@@ -2281,37 +2284,37 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
       return useMutation(getUpdateBatchMutationOptions(options));
     }
 
-export const getAdvanceBatchStageUrl = (id: number,) => {
+export const getCompleteBatchStageUrl = (id: number,) => {
 
 
 
 
-  return `/api/batches/${id}/advance`
+  return `/api/batches/${id}/advance/complete`
 }
 
 /**
- * @summary Advance batch to next stage
+ * @summary Complete the current stage. The next stage is not started; the batch waits until it is started manually. Completing Dispatch finishes the batch.
  */
-export const advanceBatchStage = async (id: number,
-    stageAdvanceInput: StageAdvanceInput, options?: RequestInit): Promise<Batch> => {
+export const completeBatchStage = async (id: number,
+    stageCompleteInput: StageCompleteInput, options?: RequestInit): Promise<Batch> => {
 
-  return customFetch<Batch>(getAdvanceBatchStageUrl(id),
+  return customFetch<Batch>(getCompleteBatchStageUrl(id),
   {
     ...options,
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...options?.headers },
-    body: JSON.stringify(stageAdvanceInput)
+    body: JSON.stringify(stageCompleteInput)
   }
 );}
 
 
 
 
-export const getAdvanceBatchStageMutationOptions = <TError = ErrorType<unknown>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof advanceBatchStage>>, TError,{id: number;data: BodyType<StageAdvanceInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
-): UseMutationOptions<Awaited<ReturnType<typeof advanceBatchStage>>, TError,{id: number;data: BodyType<StageAdvanceInput>}, TContext> => {
+export const getCompleteBatchStageMutationOptions = <TError = ErrorType<unknown>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof completeBatchStage>>, TError,{id: number;data: BodyType<StageCompleteInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof completeBatchStage>>, TError,{id: number;data: BodyType<StageCompleteInput>}, TContext> => {
 
-const mutationKey = ['advanceBatchStage'];
+const mutationKey = ['completeBatchStage'];
 const {mutation: mutationOptions, request: requestOptions} = options ?
       options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
       options
@@ -2321,10 +2324,10 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 
 
-      const mutationFn: MutationFunction<Awaited<ReturnType<typeof advanceBatchStage>>, {id: number;data: BodyType<StageAdvanceInput>}> = (props) => {
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof completeBatchStage>>, {id: number;data: BodyType<StageCompleteInput>}> = (props) => {
           const {id,data} = props ?? {};
 
-          return  advanceBatchStage(id,data,requestOptions)
+          return  completeBatchStage(id,data,requestOptions)
         }
 
 
@@ -2334,23 +2337,313 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
   return  { mutationFn, ...mutationOptions }}
 
-    export type AdvanceBatchStageMutationResult = NonNullable<Awaited<ReturnType<typeof advanceBatchStage>>>
-    export type AdvanceBatchStageMutationBody = BodyType<StageAdvanceInput>
-    export type AdvanceBatchStageMutationError = ErrorType<unknown>
+    export type CompleteBatchStageMutationResult = NonNullable<Awaited<ReturnType<typeof completeBatchStage>>>
+    export type CompleteBatchStageMutationBody = BodyType<StageCompleteInput>
+    export type CompleteBatchStageMutationError = ErrorType<unknown>
 
     /**
- * @summary Advance batch to next stage
+ * @summary Complete the current stage. The next stage is not started; the batch waits until it is started manually. Completing Dispatch finishes the batch.
  */
-export const useAdvanceBatchStage = <TError = ErrorType<unknown>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof advanceBatchStage>>, TError,{id: number;data: BodyType<StageAdvanceInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+export const useCompleteBatchStage = <TError = ErrorType<unknown>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof completeBatchStage>>, TError,{id: number;data: BodyType<StageCompleteInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
  ): UseMutationResult<
-        Awaited<ReturnType<typeof advanceBatchStage>>,
+        Awaited<ReturnType<typeof completeBatchStage>>,
         TError,
-        {id: number;data: BodyType<StageAdvanceInput>},
+        {id: number;data: BodyType<StageCompleteInput>},
         TContext
       > => {
-      return useMutation(getAdvanceBatchStageMutationOptions(options));
+      return useMutation(getCompleteBatchStageMutationOptions(options));
     }
+
+export const getRecordBatchQualityCheckUrl = (id: number,) => {
+
+
+
+
+  return `/api/batches/${id}/advance/qc`
+}
+
+/**
+ * @summary Record the Quality Check step (note and photos) after Bulk Chamber is completed
+ */
+export const recordBatchQualityCheck = async (id: number,
+    qualityCheckInput: QualityCheckInput, options?: RequestInit): Promise<Batch> => {
+
+  return customFetch<Batch>(getRecordBatchQualityCheckUrl(id),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(qualityCheckInput)
+  }
+);}
+
+
+
+
+export const getRecordBatchQualityCheckMutationOptions = <TError = ErrorType<unknown>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof recordBatchQualityCheck>>, TError,{id: number;data: BodyType<QualityCheckInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof recordBatchQualityCheck>>, TError,{id: number;data: BodyType<QualityCheckInput>}, TContext> => {
+
+const mutationKey = ['recordBatchQualityCheck'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof recordBatchQualityCheck>>, {id: number;data: BodyType<QualityCheckInput>}> = (props) => {
+          const {id,data} = props ?? {};
+
+          return  recordBatchQualityCheck(id,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RecordBatchQualityCheckMutationResult = NonNullable<Awaited<ReturnType<typeof recordBatchQualityCheck>>>
+    export type RecordBatchQualityCheckMutationBody = BodyType<QualityCheckInput>
+    export type RecordBatchQualityCheckMutationError = ErrorType<unknown>
+
+    /**
+ * @summary Record the Quality Check step (note and photos) after Bulk Chamber is completed
+ */
+export const useRecordBatchQualityCheck = <TError = ErrorType<unknown>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof recordBatchQualityCheck>>, TError,{id: number;data: BodyType<QualityCheckInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof recordBatchQualityCheck>>,
+        TError,
+        {id: number;data: BodyType<QualityCheckInput>},
+        TContext
+      > => {
+      return useMutation(getRecordBatchQualityCheckMutationOptions(options));
+    }
+
+export const getStartBatchStageUrl = (id: number,) => {
+
+
+
+
+  return `/api/batches/${id}/advance/start`
+}
+
+/**
+ * @summary Start the next stage of a waiting batch. Spawn Mixing takes the Spawn Vault sources here.
+ */
+export const startBatchStage = async (id: number,
+    stageStartInput: StageStartInput, options?: RequestInit): Promise<Batch> => {
+
+  return customFetch<Batch>(getStartBatchStageUrl(id),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(stageStartInput)
+  }
+);}
+
+
+
+
+export const getStartBatchStageMutationOptions = <TError = ErrorType<unknown>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof startBatchStage>>, TError,{id: number;data: BodyType<StageStartInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof startBatchStage>>, TError,{id: number;data: BodyType<StageStartInput>}, TContext> => {
+
+const mutationKey = ['startBatchStage'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof startBatchStage>>, {id: number;data: BodyType<StageStartInput>}> = (props) => {
+          const {id,data} = props ?? {};
+
+          return  startBatchStage(id,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type StartBatchStageMutationResult = NonNullable<Awaited<ReturnType<typeof startBatchStage>>>
+    export type StartBatchStageMutationBody = BodyType<StageStartInput>
+    export type StartBatchStageMutationError = ErrorType<unknown>
+
+    /**
+ * @summary Start the next stage of a waiting batch. Spawn Mixing takes the Spawn Vault sources here.
+ */
+export const useStartBatchStage = <TError = ErrorType<unknown>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof startBatchStage>>, TError,{id: number;data: BodyType<StageStartInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof startBatchStage>>,
+        TError,
+        {id: number;data: BodyType<StageStartInput>},
+        TContext
+      > => {
+      return useMutation(getStartBatchStageMutationOptions(options));
+    }
+
+export const getLogBatchReadingUrl = (id: number,) => {
+
+
+
+
+  return `/api/batches/${id}/readings`
+}
+
+/**
+ * @summary Log a reading against the batch, filed under the stage and chamber the batch had at the reading's date
+ */
+export const logBatchReading = async (id: number,
+    batchReadingInput: BatchReadingInput, options?: RequestInit): Promise<void> => {
+
+  return customFetch<void>(getLogBatchReadingUrl(id),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(batchReadingInput)
+  }
+);}
+
+
+
+
+export const getLogBatchReadingMutationOptions = <TError = ErrorType<unknown>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof logBatchReading>>, TError,{id: number;data: BodyType<BatchReadingInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof logBatchReading>>, TError,{id: number;data: BodyType<BatchReadingInput>}, TContext> => {
+
+const mutationKey = ['logBatchReading'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof logBatchReading>>, {id: number;data: BodyType<BatchReadingInput>}> = (props) => {
+          const {id,data} = props ?? {};
+
+          return  logBatchReading(id,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type LogBatchReadingMutationResult = NonNullable<Awaited<ReturnType<typeof logBatchReading>>>
+    export type LogBatchReadingMutationBody = BodyType<BatchReadingInput>
+    export type LogBatchReadingMutationError = ErrorType<unknown>
+
+    /**
+ * @summary Log a reading against the batch, filed under the stage and chamber the batch had at the reading's date
+ */
+export const useLogBatchReading = <TError = ErrorType<unknown>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof logBatchReading>>, TError,{id: number;data: BodyType<BatchReadingInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof logBatchReading>>,
+        TError,
+        {id: number;data: BodyType<BatchReadingInput>},
+        TContext
+      > => {
+      return useMutation(getLogBatchReadingMutationOptions(options));
+    }
+
+export const getGetBatchDeletionImpactUrl = (id: number,) => {
+
+
+
+
+  return `/api/batches/${id}/deletion-impact`
+}
+
+/**
+ * @summary Stock consumed or produced by the batch. Deleting does not return consumed stock; DELETE needs ?confirm=consumed when requiresConfirmation is true.
+ */
+export const getBatchDeletionImpact = async (id: number, options?: RequestInit): Promise<void> => {
+
+  return customFetch<void>(getGetBatchDeletionImpactUrl(id),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getGetBatchDeletionImpactQueryKey = (id: number,) => {
+    return [
+    `/api/batches/${id}/deletion-impact`
+    ] as const;
+    }
+
+
+export const getGetBatchDeletionImpactQueryOptions = <TData = Awaited<ReturnType<typeof getBatchDeletionImpact>>, TError = ErrorType<unknown>>(id: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getBatchDeletionImpact>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetBatchDeletionImpactQueryKey(id);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getBatchDeletionImpact>>> = ({ signal }) => getBatchDeletionImpact(id, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: id !== null && id !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getBatchDeletionImpact>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type GetBatchDeletionImpactQueryResult = NonNullable<Awaited<ReturnType<typeof getBatchDeletionImpact>>>
+export type GetBatchDeletionImpactQueryError = ErrorType<unknown>
+
+
+/**
+ * @summary Stock consumed or produced by the batch. Deleting does not return consumed stock; DELETE needs ?confirm=consumed when requiresConfirmation is true.
+ */
+
+export function useGetBatchDeletionImpact<TData = Awaited<ReturnType<typeof getBatchDeletionImpact>>, TError = ErrorType<unknown>>(
+ id: number, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getBatchDeletionImpact>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getGetBatchDeletionImpactQueryOptions(id,options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
 
 export const getGetBatchMaterialsUrl = (id: number,) => {
 

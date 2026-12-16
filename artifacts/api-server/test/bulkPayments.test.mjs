@@ -203,7 +203,7 @@ test("bulk receipt refuses over-allocation and a duplicate typed reference", asy
   assert.equal(dup.statusCode, 409);
 });
 
-test("bulk vendor payment: Dr Payable per bill, one bank credit for the net, vendor payments approved and linked", async () => {
+test("bulk vendor payment: Dr Payable per bill, bank credit for the amount and a separate one for charges, vendor payments approved and linked", async () => {
   const f = fixture({
     chartOfAccountsTable: structuredClone(accounts),
     contactsTable: contacts,
@@ -223,8 +223,11 @@ test("bulk vendor payment: Dr Payable per bill, one bank credit for the net, ven
   const [journal] = f.rows("journalEntriesTable");
   assert.equal(journal.sourceType, "Vendor Bulk Payment");
   const lines = f.rows("journalLinesTable");
-  assert.equal(lines.filter((line) => line.accountId === 100).length, 1);
-  assert.equal(lines.find((line) => line.accountId === 100).credit, 1085, "1100 + 5 charges - 20 TDS");
+  // The vendor's amount and the bank charges leave the bank as separate lines.
+  assert.deepEqual(lines.filter((line) => line.accountId === 100).map((line) => line.credit), [1080, 5], "1100 - 20 TDS, then 5 charges");
+  assert.deepEqual(lines.filter((line) => line.accountId === 101).map((line) => [line.debit, line.credit]), [[5, 0]]);
+  assert.equal(f.rows("bulkPaymentsTable")[0].chargesPaidFromAccountId, 100);
+  assert.equal(f.rows("accountsPayableTable").find((row) => row.id === 20).paidAmount, 800, "charges do not touch the payable");
   assert.deepEqual(lines.filter((line) => line.accountId === 104).map((line) => line.debit), [800, 300]);
   const bills = Object.fromEntries(f.rows("accountsPayableTable").map((row) => [row.id, row]));
   assert.equal(bills[20].status, "Paid");

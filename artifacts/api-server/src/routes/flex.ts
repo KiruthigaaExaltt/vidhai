@@ -5,6 +5,7 @@ import {
   postMatchedPurchaseInvoice,
 } from "../lib/procurementAutomation";
 import { ensureCanonicalAccounts, postJournal } from "./accounts";
+import { bankChargeAccounts, chosenAccount, paymentMoney, transactionFeeLines } from "../lib/accountPayments";
 import { paginateQuery, paginatedResponse } from "../lib/pagination";
 import { publishNotification } from "../lib/notificationService";
 import { db, eq, desc, and } from "@workspace/db";
@@ -2708,6 +2709,22 @@ async function settleApprovedVendorPayment(
   if (!payableAccount || !settlementAccount)
     throw new Error("Accounts Payable and a valid active payment account must be configured");
   const amount = money(payment.amount);
+  // Bank charges are their own pair of lines: Dr the Bank Charges ledger, Cr
+  // the account they were paid from. The bill is settled by `amount` only.
+  const charges = money((payment as any).bankCharges);
+  const chargesAccountId = Number((payment as any).chargesAccountId || 0);
+  const chargesPaidFromId = Number((payment as any).chargesPaidFromAccountId || settlementAccount.id);
+  if (charges > 0 && !accounts.some((account: any) => Number(account.id) === chargesAccountId))
+    throw new Error("The Bank Charges ledger for this payment is missing");
+  if (charges > 0 && !accounts.some((account: any) => Number(account.id) === chargesPaidFromId && account.isActive !== false))
+    throw new Error("Bank Charges Account: the account the charges were paid from is missing or inactive");
+  const fees = money((payment as any).transactionFees);
+  // TDS: the bill is settled by the full amount; only amount - TDS leaves the bank.
+  const tds = money((payment as any).tdsAmount);
+  const tdsAccountId = Number((payment as any).tdsAccountId || 0);
+  if (tds > 0 && !accounts.some((account: any) => Number(account.id) === tdsAccountId && account.isActive !== false))
+    throw new Error("TDS Account: the account chosen for the TDS is missing or inactive");
+  const feeLines = transactionFeeLines(accounts, fees, settlementAccount.id).map((line) => ({ ...line, memo: `Transaction fees ${payment.paymentNumber}` }));
   const journal = await postJournal(
     org,
     {
@@ -2716,9 +2733,24 @@ async function settleApprovedVendorPayment(
       description: `Vendor payment ${payment.paymentNumber}`,
       sourceType: "Vendor Payment",
       sourceId: payment.id,
+      // amount is what settled the bill: the party ledger shows it, never the
+      // TDS, bank charges or transaction fees lines.
+      metadata: {
+        amount, settlementAccountId: settlementAccount.id,
+        ...(tds > 0 ? { tdsAmount: tds, tdsAccountId } : {}),
+        ...(charges > 0 || fees > 0 ? { bankCharges: charges, chargesAccountId, chargesPaidFromAccountId: chargesPaidFromId, transactionFees: fees } : {}),
+      },
       lines: [
         { accountId: payableAccount.id, debit: amount, memo: payment.paymentNumber },
-        { accountId: settlementAccount.id, credit: amount, memo: payment.paymentNumber },
+        ...(tds > 0 ? [{ accountId: tdsAccountId, credit: tds, memo: `TDS ${payment.paymentNumber}` }] : []),
+        { accountId: settlementAccount.id, credit: money(amount - tds), memo: payment.paymentNumber },
+        ...(charges > 0
+          ? [
+            { accountId: chargesAccountId, debit: charges, memo: `Bank charges ${payment.paymentNumber}` },
+            { accountId: chargesPaidFromId, credit: charges, memo: `Bank charges ${payment.paymentNumber}` },
+          ]
+          : []),
+        ...feeLines,
       ],
     },
     approverUserId,
@@ -3722,6 +3754,15 @@ router.get("/vendor-payments", requireAuth, async (req, res) => {
   );
 });
 
+// Accounts the Record Payment dialog offers (payment account and the account
+// bank charges are paid from).
+router.get("/vendor-payments/accounts", requireAuth, async (req, res) => {
+  const accounts = await ensureCanonicalAccounts(orgId(req));
+  res.json((accounts as any[]).filter((account) => account.isActive !== false).map((account) => ({
+    id: account.id, accountCode: account.accountCode, accountName: account.accountName, accountType: account.accountType,
+    isActive: account.isActive, isBankCash: account.isBankCash === true, systemRole: account.systemRole || "",
+  })));
+});
 router.post("/vendor-payments", requireAuth, async (req, res) => {
   const org = orgId(req),
     userId = currentUserId(req);
@@ -3754,6 +3795,23 @@ router.post("/vendor-payments", requireAuth, async (req, res) => {
   if (!paymentAccounts.some((account: any) =>
     Number(account.id) === settlementAccountId && account.isActive !== false))
     return res.status(400).json({ error: "Choose a valid active Chart of Accounts account" });
+  // Bank charges: posted to the Bank Charges ledger, paid from the account the
+  // user chose (the settlement account when none is given).
+  let bankCharges = 0, transactionFees = 0, tdsAmount = 0, tdsAccount: any = null, charge: ReturnType<typeof bankChargeAccounts>;
+  try {
+    // TDS goes to the account the user chose (no default).
+    tdsAmount = paymentMoney(req.body.tdsAmount, "TDS", true);
+    if (tdsAmount > money(amount)) throw new Error("TDS cannot exceed the payment amount");
+    tdsAccount = chosenAccount(paymentAccounts, req.body.tdsAccountId, "TDS Account", tdsAmount);
+    if (tdsAccount && Number(tdsAccount.id) === settlementAccountId) throw new Error("TDS Account must differ from the payment account");
+    bankCharges = paymentMoney(req.body.bankCharges, "Bank Charges", true);
+    charge = bankChargeAccounts(paymentAccounts, req.body.chargesPaidFromAccountId, settlementAccountId, bankCharges);
+    // Transaction fees: paid from the settlement account (checked here, posted on approval).
+    transactionFees = paymentMoney(req.body.transactionFees, "Transaction Fees", true);
+    transactionFeeLines(paymentAccounts, transactionFees, settlementAccountId);
+  } catch (error: any) {
+    return res.status(400).json({ error: error.message });
+  }
   const billFilter = payableId
     ? and(
       eq(accountsPayableTable.organizationId, org),
@@ -3858,6 +3916,12 @@ router.post("/vendor-payments", requireAuth, async (req, res) => {
       payableId: Number(bill.id),
       amount,
       settlementAccountId,
+      bankCharges: String(bankCharges),
+      chargesAccountId: charge.expense ? Number(charge.expense.id) : null,
+      chargesPaidFromAccountId: charge.paidFrom ? Number(charge.paidFrom.id) : null,
+      transactionFees: String(transactionFees),
+      tdsAmount: String(tdsAmount),
+      tdsAccountId: tdsAccount ? Number(tdsAccount.id) : null,
       paymentMode: String(req.body.paymentMode ?? "Bank Transfer"),
       bankAccount: String(req.body.bankAccount ?? ""),
       transactionReference,

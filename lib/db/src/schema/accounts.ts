@@ -242,8 +242,12 @@ export const bankCashTransactionsTable = mongoTable("bank_cash_transactions", {
   paymentMethod: text("payment_method").default(""),
   period: text("period").default(""),
   bankCharges: numeric("bank_charges").default("0"),
-  // The expense account the user chose for the bank charges (no default).
+  // The expense account debited with the bank charges: the user's choice on
+  // older entries, the system "Bank Charges" ledger on newer ones.
   bankChargesAccountId: integer("bank_charges_account_id"),
+  // The account the bank charges are paid from (credited). Empty on older
+  // entries, which paid them from bankCashAccountId.
+  bankChargesPaidFromAccountId: integer("bank_charges_paid_from_account_id"),
   transactionFees: numeric("transaction_fees").default("0"),
   amount: numeric("amount").notNull(),
   reference: text("reference").notNull(),
@@ -301,6 +305,9 @@ export const bulkPaymentsTable = mongoTable("bulk_payments", {
   // Accounts the user chose for TDS and bank charges (no defaults).
   tdsAccountId: integer("tds_account_id"),
   chargesAccountId: integer("charges_account_id"),
+  // The account the bank charges are paid from (empty on older rows: the
+  // settlement account).
+  chargesPaidFromAccountId: integer("charges_paid_from_account_id"),
   // What actually moved through the bank/cash account.
   netAmount: numeric("net_amount").notNull().default("0"),
   reference: text("reference").notNull().default(""),
