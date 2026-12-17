@@ -58,6 +58,7 @@ import {
   LogOut,
   LayoutDashboard,
   Wallet,
+  Link2,
   ArrowDownLeft,
   ArrowUpRight,
   Users,
@@ -88,6 +89,7 @@ import { FinancialStatements } from "./FinancialStatements";
 import { FinanceDashboard } from "./FinanceDashboard";
 import { OpeningBalanceDialog, type OpeningBalanceParty } from "./OpeningBalanceDialog";
 import { LedgerPaymentDialog, type LedgerPaymentParty } from "./LedgerPaymentDialog";
+import { ApplyAdvanceDialog, type ApplyAdvanceParty } from "./ApplyAdvanceDialog";
 import { AccountHistoryPanel } from "./AccountHistoryPanel";
 import { BulkPartyPicker } from "./BulkPartyPicker";
 import { BulkPaymentsList } from "./BulkPaymentsList";
@@ -584,8 +586,9 @@ export default function Accounts() {
   const [openingParty, setOpeningParty] = useState<OpeningBalanceParty | null>(null);
   const [coaBulkKind, setCoaBulkKind] = useState<"customer" | "vendor" | null>(null);
   const [ledgerPaymentParty, setLedgerPaymentParty] = useState<
-    (LedgerPaymentParty & { preselectIds?: number[]; preselectAll?: boolean; source?: "ledger" | "payables" | "receivables" | "coa" }) | null
+    (LedgerPaymentParty & { preselectIds?: number[]; preselectAll?: boolean; source?: "ledger" | "payables" | "receivables" | "coa"; mode?: "payment" | "advance" }) | null
   >(null);
+  const [applyAdvanceParty, setApplyAdvanceParty] = useState<ApplyAdvanceParty | null>(null);
   const [copiedRef, setCopiedRef] = useState(false);
   const accountTabGroups = [
     {
@@ -2409,6 +2412,7 @@ export default function Accounts() {
                     </div>
                   </div>
                   {can("accounts.accounts_receivable.edit") && <span className="w-8 shrink-0" />}
+                  {can("accounts.accounts_receivable.edit") && <span className="w-[4.5rem] shrink-0" />}
                   {can("accounts.customer_ledger.update") && <span className="w-8 shrink-0" />}
                 </div>
                 {f(customers).map((customer) => {
@@ -2468,6 +2472,45 @@ export default function Accounts() {
                             >
                               <CreditCard className="h-4 w-4" />
                             </Button>
+                          )}
+                        </span>
+                      )}
+                      {can("accounts.accounts_receivable.edit") && (
+                        <span className="flex w-[4.5rem] shrink-0 gap-1">
+                          {customer.clientId && (
+                            <>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="icon"
+                                className="h-8 w-8"
+                                title="Record advance"
+                                aria-label="Record advance"
+                                onClick={() =>
+                                  setLedgerPaymentParty({
+                                    kind: "customer",
+                                    id: Number(customer.clientId),
+                                    name: customer.customerDisplay || customer.clientName,
+                                    settled: numberValue(customer.received) + numberValue(customer.credited),
+                                    closing: numberValue(customer.closingBalance),
+                                    mode: "advance",
+                                  })
+                                }
+                              >
+                                <Wallet className="h-4 w-4" />
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="icon"
+                                className="h-8 w-8"
+                                title="Apply advance to an invoice"
+                                aria-label="Apply advance"
+                                onClick={() => setApplyAdvanceParty({ kind: "customer", id: Number(customer.clientId), name: customer.customerDisplay || customer.clientName })}
+                              >
+                                <Link2 className="h-4 w-4" />
+                              </Button>
+                            </>
                           )}
                         </span>
                       )}
@@ -2551,6 +2594,9 @@ export default function Accounts() {
                                     {/^advance (receipt|payment)$/i.test(String(record.sourceType || "")) && (record.bulkPaymentId
                                       ? can("accounts.accounts_receivable.delete") && <DeleteButton label="Delete bulk" onClick={() => requestDelete("bulk_payment", record.bulkPaymentId)} />
                                       : can("accounts.customer_ledger.delete") && <DeleteButton onClick={() => requestDelete("ledger_advance", record.sourceId)} />)}
+                                    {record.sourceType === "Advance Applied" && can("accounts.customer_ledger.delete") && (
+                                      <DeleteButton label="Undo" onClick={() => requestDelete("advance_application", record.sourceId)} />
+                                    )}
                                   </td>
                                 </tr>
                               ))}
@@ -2602,6 +2648,7 @@ export default function Accounts() {
                     </div>
                   </div>
                   {can("accounts.accounts_payable.edit") && <span className="w-8 shrink-0" />}
+                  {can("accounts.accounts_payable.edit") && <span className="w-[4.5rem] shrink-0" />}
                   {can("accounts.vendor_ledger.update") && <span className="w-8 shrink-0" />}
                 </div>
                 {f(vendors).map((vendor) => {
@@ -2661,6 +2708,45 @@ export default function Accounts() {
                             >
                               <CreditCard className="h-4 w-4" />
                             </Button>
+                          )}
+                        </span>
+                      )}
+                      {can("accounts.accounts_payable.edit") && (
+                        <span className="flex w-[4.5rem] shrink-0 gap-1">
+                          {vendor.vendorId && (
+                            <>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="icon"
+                                className="h-8 w-8"
+                                title="Record advance"
+                                aria-label="Record advance"
+                                onClick={() =>
+                                  setLedgerPaymentParty({
+                                    kind: "vendor",
+                                    id: Number(vendor.vendorId),
+                                    name: vendor.vendorDisplay || vendor.vendorName,
+                                    settled: numberValue(vendor.paid) + numberValue(vendor.credited),
+                                    closing: numberValue(vendor.closingBalance),
+                                    mode: "advance",
+                                  })
+                                }
+                              >
+                                <Wallet className="h-4 w-4" />
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="icon"
+                                className="h-8 w-8"
+                                title="Apply advance to a bill"
+                                aria-label="Apply advance"
+                                onClick={() => setApplyAdvanceParty({ kind: "vendor", id: Number(vendor.vendorId), name: vendor.vendorDisplay || vendor.vendorName })}
+                              >
+                                <Link2 className="h-4 w-4" />
+                              </Button>
+                            </>
                           )}
                         </span>
                       )}
@@ -2744,6 +2830,9 @@ export default function Accounts() {
                                     {/^advance (receipt|payment)$/i.test(String(record.sourceType || "")) && (record.bulkPaymentId
                                       ? can("accounts.accounts_payable.delete") && <DeleteButton label="Delete bulk" onClick={() => requestDelete("bulk_payment", record.bulkPaymentId)} />
                                       : can("accounts.vendor_ledger.delete") && <DeleteButton onClick={() => requestDelete("ledger_advance", record.sourceId)} />)}
+                                    {record.sourceType === "Advance Applied" && can("accounts.vendor_ledger.delete") && (
+                                      <DeleteButton label="Undo" onClick={() => requestDelete("advance_application", record.sourceId)} />
+                                    )}
                                   </td>
                                 </tr>
                               ))}
@@ -4643,6 +4732,17 @@ export default function Accounts() {
               }}
             />
           )}
+          {applyAdvanceParty && (
+            <ApplyAdvanceDialog
+              party={applyAdvanceParty}
+              request={api}
+              onClose={() => setApplyAdvanceParty(null)}
+              onApplied={async () => {
+                setPartyRefresh((value) => value + 1);
+                await load();
+              }}
+            />
+          )}
           {ledgerPaymentParty && (
             <LedgerPaymentDialog
               party={ledgerPaymentParty}
@@ -4651,6 +4751,7 @@ export default function Accounts() {
               preselectIds={ledgerPaymentParty.preselectIds}
               preselectAll={ledgerPaymentParty.preselectAll}
               source={ledgerPaymentParty.source}
+              mode={ledgerPaymentParty.mode}
               onClose={() => setLedgerPaymentParty(null)}
               onPosted={async () => {
                 setBulkSelection(null);

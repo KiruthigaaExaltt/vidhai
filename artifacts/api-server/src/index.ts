@@ -48,7 +48,7 @@ import { ensureDefaultVaultItems } from "./lib/ensureDefaultVaultItems";
 import { ensureDefaultCoimbatoreCasingChambers } from "./lib/ensureDefaultCoimbatoreCasingChambers";
 import { ensureDefaultOotyRooms } from "./lib/ensureDefaultOotyRooms";
 import { ensureGrowBagVaultBackfill } from "./lib/growBagVault";
-import { backfillCustomerAdvanceApplications, backfillInvoiceAdvances } from "./lib/salesAccounting";
+import { backfillInvoiceAdvances } from "./lib/salesAccounting";
 
 const rawPort = process.env["PORT"];
 
@@ -278,11 +278,6 @@ try {
   logger.info(await backfillInvoiceAdvances(), "Invoice advance backfill ready");
 } catch (error) {
   logger.error(error, "Invoice advance backfill failed");
-}
-try {
-  logger.info(await backfillCustomerAdvanceApplications(), "Customer advance application ready");
-} catch (error) {
-  logger.error(error, "Customer advance application failed");
 }
 
 const server = createServer(app);

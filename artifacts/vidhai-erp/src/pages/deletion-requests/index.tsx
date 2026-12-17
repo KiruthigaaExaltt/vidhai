@@ -26,6 +26,7 @@ type DeletionRequest = {
   reviewedByName: string;
   reviewRemarks?: string;
   canApprove: boolean;
+  approveBlockedReason?: string;
   result?: { effects?: string[]; description?: string; details?: string[] };
   error?: string;
 };
@@ -130,6 +131,9 @@ export default function DeletionRequestsPage() {
                           <X className="mr-1 h-4 w-4" /> Reject
                         </Button>
                       </div>
+                    )}
+                    {!row.canApprove && row.approveBlockedReason && (
+                      <p className="max-w-xs text-right text-xs text-muted-foreground">{row.approveBlockedReason}</p>
                     )}
                   </div>
                   <div className="grid gap-1 text-sm sm:grid-cols-2">

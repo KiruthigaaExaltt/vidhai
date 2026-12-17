@@ -5,8 +5,8 @@
 //                                              the document number and gives a reason. A super
 //                                              admin's request executes at once.
 //  GET  /deletion-requests?status=             requests the user may see
-//  POST /deletion-requests/:id/approve         "Delete Approve" permission, not the requester:
-//                                              executes the reversal
+//  POST /deletion-requests/:id/approve         "Delete Approve" permission (the requester too,
+//                                              if they hold it): executes the reversal
 //  POST /deletion-requests/:id/reject          "Delete Approve" permission, remarks required
 //
 // Every step writes a descriptive audit log entry.
@@ -14,6 +14,7 @@ import { Router, type Request, type Response } from "express";
 import { db, deletionRequestsTable, eq, and, desc, usersTable } from "@workspace/db";
 import { effectivePermissions, getAuthUser, organizationId } from "../lib/access";
 import { executeReversal, reversalHandlers } from "../lib/documentReversals";
+import { permissionCatalog } from "../lib/permissionCatalog";
 
 const router = Router();
 const today = () => {
@@ -142,14 +143,22 @@ router.get("/", async (req, res) => {
     .filter((row) => !status || row.status === status)
     .filter((row) => who.isSuperAdmin || Number(row.requestedByUserId) === userId
       || who.has(`${row.permissionScope}.delete_approve`) || who.has(`${row.permissionScope}.delete`))
-    .map((row) => ({
-      ...row,
-      label: reversalHandlers[row.documentType]?.label || row.documentType,
-      requestedByName: names.get(Number(row.requestedByUserId)) || "",
-      reviewedByName: names.get(Number(row.reviewedByUserId)) || "",
-      canApprove: row.status === "Pending Approval" && who.has(`${row.permissionScope}.delete_approve`)
-        && (who.isSuperAdmin || Number(row.requestedByUserId) !== userId),
-    }));
+    .map((row) => {
+      const pending = row.status === "Pending Approval";
+      const hasApprove = who.has(`${row.permissionScope}.delete_approve`);
+      const scopeName = permissionCatalog.find((entry) => entry.key === row.permissionScope)?.module || row.permissionScope;
+      return {
+        ...row,
+        label: reversalHandlers[row.documentType]?.label || row.documentType,
+        requestedByName: names.get(Number(row.requestedByUserId)) || "",
+        reviewedByName: names.get(Number(row.reviewedByUserId)) || "",
+        canApprove: pending && hasApprove,
+        // Why the Approve/Reject buttons are missing, shown on the request.
+        approveBlockedReason: !pending ? ""
+          : !hasApprove ? `Approving needs Delete Approve on ${scopeName}.`
+          : "",
+      };
+    });
   return res.json(visible);
 });
 
@@ -164,10 +173,6 @@ async function reviewable(req: Request, res: Response) {
     return null;
   }
   if (request.status !== "Pending Approval") { res.status(409).json({ error: `This request is already ${request.status}` }); return null; }
-  if (!who.isSuperAdmin && Number(request.requestedByUserId) === Number(who.user.id)) {
-    res.status(409).json({ error: "You cannot approve or reject your own deletion request" });
-    return null;
-  }
   return { who, request };
 }
 

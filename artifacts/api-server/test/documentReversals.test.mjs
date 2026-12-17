@@ -175,9 +175,10 @@ test("bulk receipt deletion: requested, refused to its requester, approved by an
   const again = await f.deletion("post", "/", { user: requester, body: { documentType: "bulk_payment", documentId: bulk.id, confirmation: "BR-000001", reason: "again" } });
   assert.equal(again.statusCode, 409, "one pending request per document");
 
-  const self = await f.deletion("post", "/:id/approve", { user: { ...requester, permissions: [...requester.permissions, "accounts.accounts_receivable.delete_approve"] }, params: { id: String(requested.body.id) } });
-  assert.equal(self.statusCode, 409);
-  assert.match(self.body.error, /own deletion request/);
+  const ownWithout = await f.deletion("get", "/", { user: requester, query: { status: "Pending Approval" } });
+  assert.equal(ownWithout.body[0].canApprove, false, "requesting needs no approval rights");
+  const ownWith = await f.deletion("get", "/", { user: { ...requester, permissions: [...requester.permissions, "accounts.accounts_receivable.delete_approve"] }, query: { status: "Pending Approval" } });
+  assert.equal(ownWith.body[0].canApprove, true, "a requester with Delete Approve may approve their own request");
 
   const listed = await f.deletion("get", "/", { user: approver, query: { status: "Pending Approval" } });
   assert.equal(listed.body.length, 1);

@@ -67,6 +67,7 @@ export function LedgerPaymentDialog({
   preselectIds,
   preselectAll = false,
   source = "ledger",
+  mode = "payment",
   onClose,
   onPosted,
 }: {
@@ -78,6 +79,9 @@ export function LedgerPaymentDialog({
   // Open with every open document selected in full.
   preselectAll?: boolean;
   source?: "ledger" | "payables" | "receivables" | "coa";
+  // "advance": record an advance only (nothing allocated); it is applied to
+  // an invoice/bill later from the ledger.
+  mode?: "payment" | "advance";
   onClose: () => void;
   onPosted: () => Promise<void> | void;
 }) {
@@ -85,6 +89,7 @@ export function LedgerPaymentDialog({
   const isCustomer = party.kind === "customer";
   const controlCode = isCustomer ? "1100" : "2100";
   const docLabel = isCustomer ? "Invoice" : "Bill";
+  const advanceOnly = mode === "advance";
   const [items, setItems] = useState<OpenItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -112,6 +117,10 @@ export function LedgerPaymentDialog({
   }));
 
   const loadItems = async () => {
+    if (advanceOnly) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const rows: OpenItem[] = await request(`/${isCustomer ? "customer" : "vendor"}-ledger/${party.id}/open-items`);
@@ -180,7 +189,7 @@ export function LedgerPaymentDialog({
       if (value > item.outstanding + 0.009) return `${item.documentNumber}: allocation cannot exceed its outstanding ${inr(item.outstanding)}.`;
     }
     if (unallocated < -0.009) return `Allocations exceed the amount by ${inr(-unallocated)}.`;
-    if (advance > 0 && !confirmAdvance)
+    if (advance > 0 && !confirmAdvance && !advanceOnly)
       return `${inr(advance)} is not allocated to any ${docLabel.toLowerCase()}. Allocate it, or tick the box to record it as an advance.`;
     const tds = num(form.tdsAmount);
     const charges = num(form.bankCharges);
@@ -288,7 +297,7 @@ export function LedgerPaymentDialog({
     <Dialog open onOpenChange={(open) => { if (!open && !submitting) onClose(); }}>
       <DialogContent className="grid-cols-[minmax(0,1fr)] max-w-4xl">
         <DialogHeader>
-          <DialogTitle>{isCustomer ? "Receive Payment" : "Make Payment"}</DialogTitle>
+          <DialogTitle>{advanceOnly ? (isCustomer ? "Receive Advance" : "Pay Advance") : isCustomer ? "Receive Payment" : "Make Payment"}</DialogTitle>
           <DialogDescription>{party.name}</DialogDescription>
         </DialogHeader>
         <div className="space-y-5">
@@ -317,7 +326,7 @@ export function LedgerPaymentDialog({
             <>
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
-                  <Label htmlFor="ledger-payment-amount">Paid Amount *</Label>
+                  <Label htmlFor="ledger-payment-amount">{advanceOnly ? "Advance Amount *" : "Paid Amount *"}</Label>
                   <Input
                     id="ledger-payment-amount"
                     type="number"
@@ -327,7 +336,12 @@ export function LedgerPaymentDialog({
                     onChange={(event) => setAmount(event.target.value)}
                   />
                 </div>
-                <div className="space-y-1.5">
+                {advanceOnly ? (
+                  <p className="self-end rounded-md bg-muted/45 p-2.5 text-xs text-muted-foreground">
+                    Posted on the payment date to the selected account. Apply it to {docLabel.toLowerCase()}s later with
+                    "Apply Advance" on the ledger.
+                  </p>
+                ) : <div className="space-y-1.5">
                   <Label>Allocation Method *</Label>
                   <div className="grid grid-cols-2 gap-2">
                     {(["auto", "manual"] as const).map((value) => (
@@ -342,9 +356,9 @@ export function LedgerPaymentDialog({
                       </Button>
                     ))}
                   </div>
-                </div>
+                </div>}
               </div>
-              {!items.length && (
+              {!items.length && !advanceOnly && (
                 <div className="rounded-md border p-4 text-center text-sm text-muted-foreground">
                   No approved outstanding {docLabel.toLowerCase()}s for this {party.kind}. Any amount entered is recorded as an advance.
                 </div>
@@ -428,7 +442,7 @@ export function LedgerPaymentDialog({
                   </tfoot>
                 </table>
               </div>}
-              {advance > 0 && (
+              {advance > 0 && !advanceOnly && (
                 <label className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
                   <input
                     type="checkbox"
@@ -481,6 +495,7 @@ export function LedgerPaymentDialog({
                     </SelectContent>
                   </Select>
                 </div>
+                {!advanceOnly && <>
                 <div className="space-y-1.5 text-sm">
                   <Label>Bank Charges</Label>
                   <Input type="number" min="0" step="0.01" value={form.bankCharges} onChange={(event) => setForm((f) => ({ ...f, bankCharges: event.target.value }))} />
@@ -504,6 +519,7 @@ export function LedgerPaymentDialog({
                   exclude={[form.settlementAccountId, form.controlAccountId]}
                   onChange={(value) => setForm((f) => ({ ...f, tdsAccountId: value }))}
                 />
+                </>}
                 <div className="space-y-1.5 text-sm sm:col-span-2">
                   <Label>Reference ID / {docLabel} Number</Label>
                   <Input
@@ -532,7 +548,7 @@ export function LedgerPaymentDialog({
           <Button variant="outline" onClick={onClose} disabled={submitting}>Cancel</Button>
           <Button onClick={() => void submit()} disabled={!canSubmit}>
             {submitting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <CreditCard className="mr-2 h-4 w-4" />}
-            {submitting ? "Posting..." : isCustomer ? "Receive Payment" : "Make Payment"}
+            {submitting ? "Posting..." : advanceOnly ? "Record Advance" : isCustomer ? "Receive Payment" : "Make Payment"}
           </Button>
         </DialogFooter>
       </DialogContent>

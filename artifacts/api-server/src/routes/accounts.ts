@@ -35,6 +35,7 @@ import { entryCounterAccountId, GROUP_CLEARING_NAME, GROUP_CLEARING_ROLE, groupM
 import { accountNameClash, accountNameKey, lockedFieldChange, validateAccountRename } from "../lib/accountNames";
 import { findNumberClash, invoiceNumberFor, nextInvoiceSequence, normalizeNumber } from "../lib/documentNumbers";
 import { buildBulkJournalLines, buildSetOff, bulkTexts, mirrorLines, nextSequence, payableStatuses, receivableStatus, resolveAllocations, type BulkKind } from "../lib/bulkPayments";
+import { ADVANCE_ADJUSTMENT_SOURCE, planAdvanceApplication, type AdvanceKind, type OpenAdvance } from "../lib/advanceApplications";
 import { buildFinancialStatements } from "../lib/financialStatements";
 import { buildDocumentReport, buildLineReport, parseTallyFilters, TALLY_REPORTS, tallyReportCsv, tallyReportXml, type TallyReport, type TallyReportKey } from "../lib/tallyReports";
 import { addBankChargeLines, BANK_CHARGES_ROLE, bankCashExportRow, bankChargeAccounts, bankChargesLedger, chosenAccount, buildBankChargeJournalLines, TRANSACTION_FEES_NAME, TRANSACTION_FEES_ROLE, transactionFeeLines, paymentDetails, paymentMethods, paymentMoney, prepareBankCash } from "../lib/accountPayments";
@@ -1538,10 +1539,15 @@ function bulkAllocationPayments(row: any, journals: any[], accounts: any[], kind
         });
     });
 }
+// An advance applied to this manual receivable/payable (its sales/purchase
+// invoice counterparts are found through their payment records instead).
+const isAdvanceAdjustmentFor = (journal: any, kind: "customer" | "vendor", row: any) =>
+  journal.sourceType === ADVANCE_ADJUSTMENT_SOURCE && journal.metadata?.kind === kind && Number(journal.metadata?.documentRowId) === Number(row.id);
 function manualArPayments(row: any, journals: any[], accounts: any[]) {
   return [...journals.filter((journal: any) => !journal.reversedByEntryId).filter((journal: any) =>
     (journal.sourceType === "Manual AR Receipt" && Number(journal.metadata?.arId) === Number(row.id)) ||
-    (journal.sourceType === "Customer Payment" && String(journal.reference).startsWith("AUTO:AR:PAYMENT:") && Number(journal.sourceId) === Number(row.id))
+    (journal.sourceType === "Customer Payment" && String(journal.reference).startsWith("AUTO:AR:PAYMENT:") && Number(journal.sourceId) === Number(row.id)) ||
+    isAdvanceAdjustmentFor(journal, "customer", row)
   ).map((journal: any) => {
     const metadata = journal.metadata || {};
     const from = accounts.find((account: any) => Number(account.id) === Number(metadata.fromAccountId));
@@ -1559,7 +1565,8 @@ function manualArPayments(row: any, journals: any[], accounts: any[]) {
 function manualApPayments(row: any, journals: any[], accounts: any[], vendorPayments: any[], sharedBills: Set<string>) {
   return [...journals.filter((journal: any) => !journal.reversedByEntryId).filter((journal: any) =>
     (journal.sourceType === "Manual AP Payment" && Number(journal.metadata?.apId) === Number(row.id)) ||
-    vendorPaymentJournalTargetsBill(journal, row, vendorPayments, sharedBills)
+    vendorPaymentJournalTargetsBill(journal, row, vendorPayments, sharedBills) ||
+    isAdvanceAdjustmentFor(journal, "vendor", row)
   ).map((journal: any) => {
     const metadata = journal.metadata || {};
     // A Flex vendor payment keeps its bank/cash account and reference on the
@@ -4778,6 +4785,23 @@ function ledgerPeriod(query: any) {
     return "in";
   };
 }
+// Advances the user applied to documents (lib/advanceApplications). The ledger
+// counts an advance once, when it was paid/received, so these stay listed on
+// their own date and the document's settled amount leaves them out. Older
+// automatic customer applications (no applied journal) keep their old form.
+function appliedAdvanceTotals(partyEntries: any[], kind: "customer" | "vendor") {
+  const field = kind === "customer" ? "linkedArId" : "linkedApId";
+  const totals = new Map<number, number>();
+  for (const row of partyEntries)
+    if (String(row.partyType || "").toLowerCase() === kind && row.appliedJournalEntryId && row[field])
+      totals.set(Number(row[field]), m((totals.get(Number(row[field])) || 0) + m(row.amount)));
+  return totals;
+}
+// Whether a sales/vendor payment record is one of those applications (its
+// journal is an "Advance Adjustment"), as opposed to money received/paid.
+function advanceAdjustmentJournalIds(journals: any[]) {
+  return new Set((journals as any[]).filter((row) => row.sourceType === ADVANCE_ADJUSTMENT_SOURCE).map((row) => Number(row.id)));
+}
 function finishLedgerGroups(groups: Map<string, any>, contacts: any[], keyPrefix: string, blank: (contact: any) => any, dateField: string) {
   for (const contact of [...contacts].sort((a: any, b: any) => String(a.name || "").localeCompare(String(b.name || ""))))
     if (!groups.has(`${keyPrefix}:${contact.id}`)) groups.set(`${keyPrefix}:${contact.id}`, blank(contact));
@@ -4818,6 +4842,9 @@ async function customerLedgerData(r: any): Promise<any[]> {
     ]);
     const enriched = await enrichReceivables(receivableRows as any[]);
     const receivableAccountName = (accounts as any[]).find((account) => account.accountCode === "1100")?.accountName || "Accounts Receivable";
+    const appliedToInvoice = appliedAdvanceTotals(partyEntries as any[], "customer");
+    const adjustmentJournals = advanceAdjustmentJournalIds(journals as any[]);
+    const invoiceNumbers = new Map((receivableRows as any[]).map((row) => [Number(row.id), row.invoiceNumber]));
     const openingRows = enriched.filter(isOpeningRow);
     const receivables = enriched.filter((row: any) => !isOpeningRow(row) && period(row.invoiceDate) === "in");
     const priorReceivables = enriched.filter((row: any) => !isOpeningRow(row) && period(row.invoiceDate) === "before");
@@ -4858,7 +4885,7 @@ async function customerLedgerData(r: any): Promise<any[]> {
         group.openingDirection = "receivable";
         group.openingNotes = row.notes || "";
       }
-      group.received += received;
+      group.received += m(received - (appliedToInvoice.get(Number(row.id)) || 0));
       group.credited += credited;
       group.outstanding += outstanding;
       group.records.push({
@@ -4879,6 +4906,7 @@ async function customerLedgerData(r: any): Promise<any[]> {
           fromAccountId: payment.fromAccountId, toAccountId: payment.toAccountId,
           fromAccountName: payment.fromAccountName || receivableAccountName, toAccountName: payment.toAccountName,
           paymentMethod: payment.paymentMethod || "",
+          advanceAdjustment: adjustmentJournals.has(Number(payment.journalEntryId)),
           amount: m(payment.amount), reference: payment.reference || "",
         })),
         creditNotes: [],
@@ -4904,9 +4932,9 @@ async function customerLedgerData(r: any): Promise<any[]> {
       const group = ensureGroup(row);
       group.broughtForward += row.entryType === "Credit Note"
         ? (priorReceivables.some((invoice: any) => invoice.entryType !== "Credit Note" && norm(invoice.invoiceNumber) === norm(row.linkedInvoiceNumber)) ? 0 : -m(row.amount))
-        : m(row.amount) - m(row.receivedAmount) - m(row.adjustedAmount);
+        : m(row.amount) - m(row.receivedAmount) - m(row.adjustedAmount) + (appliedToInvoice.get(Number(row.id)) || 0);
     }
-    for (const row of (partyEntries as any[]).filter((x) => String(x.partyType || "").toLowerCase() === "customer" && !x.linkedArId && !isOpeningAdvance(x) && period(x.entryDate) === "before")) {
+    for (const row of (partyEntries as any[]).filter((x) => String(x.partyType || "").toLowerCase() === "customer" && (!x.linkedArId || isAppliedAdvance(x)) && !isOpeningAdvance(x) && period(x.entryDate) === "before")) {
       const group = ensureGroup({ clientId: row.clientId, clientName: row.clientName || "Unassigned Customer" });
       group.broughtForward += String(row.drCr || "").toLowerCase() === "debit" ? m(row.amount) : -m(row.amount);
     }
@@ -4921,7 +4949,7 @@ async function customerLedgerData(r: any): Promise<any[]> {
       const latestPaymentDate = invoicePayments.map((payment) => String(payment.paymentDate || "").slice(0, 10)).filter(Boolean).sort().pop() || "";
       group.sources.add("accounts_receivable");
       group.invoiced += m(row.amount);
-      group.received += received;
+      group.received += m(received - (appliedToInvoice.get(Number(row.id)) || 0));
       group.credited += credited;
       group.outstanding += outstanding;
       group.records.push({
@@ -4944,6 +4972,7 @@ async function customerLedgerData(r: any): Promise<any[]> {
           fromAccountName: payment.fromAccountName || receivableAccountName,
           toAccountName: payment.toAccountName || accounts.find((account: any) => Number(account.id) === Number(payment.settlementAccountId))?.accountName || "",
           paymentMethod: payment.paymentMethod || "",
+          advanceAdjustment: adjustmentJournals.has(Number(payment.journalEntryId)),
           amount: m(payment.amount),
           reference: payment.reference || payment.paymentNumber || "",
         })),
@@ -4977,7 +5006,7 @@ async function customerLedgerData(r: any): Promise<any[]> {
         payments: [],
       });
     }
-    for (const row of (partyEntries as any[]).filter((x) => String(x.partyType || "").toLowerCase() === "customer" && !x.linkedArId && !isOpeningAdvance(x) && period(x.entryDate) === "in")) {
+    for (const row of (partyEntries as any[]).filter((x) => String(x.partyType || "").toLowerCase() === "customer" && (!x.linkedArId || isAppliedAdvance(x)) && !isOpeningAdvance(x) && period(x.entryDate) === "in")) {
       const group = ensureGroup({ clientId: row.clientId, clientName: row.clientName || "Unassigned Customer" });
       const value = m(row.amount);
       const drCr = String(row.drCr || "").toLowerCase();
@@ -4987,13 +5016,16 @@ async function customerLedgerData(r: any): Promise<any[]> {
       else if (entryType.includes("credit")) group.credited += value;
       else group.received += value;
       group.outstanding = Math.max(0, group.invoiced - group.received - group.credited);
-      if (row.entryType === LEDGER_ADVANCE.client)
+      if (row.entryType === LEDGER_ADVANCE.client) {
+        const appliedTo = isAppliedAdvance(row) ? invoiceNumbers.get(Number(row.linkedArId)) || "an invoice" : "";
         group.records.push({
           id: `advance-${row.id}`, invoiceNumber: row.reference, invoiceDate: row.entryDate,
           invoicedAmount: 0, receivedAmount: value, credits: 0, outstanding: 0,
-          paidDate: String(row.entryDate || "").slice(0, 10), status: LEDGER_ADVANCE.client,
-          sourceType: LEDGER_ADVANCE.client, sourceId: row.id, bulkPaymentId: row.bulkPaymentId ?? null, payments: [], creditNotes: [],
+          paidDate: String(row.entryDate || "").slice(0, 10), status: appliedTo ? `Advance applied to ${appliedTo}` : LEDGER_ADVANCE.client,
+          sourceType: appliedTo ? APPLIED_ADVANCE : LEDGER_ADVANCE.client, sourceId: row.id, appliedTo: appliedTo || null,
+          bulkPaymentId: row.bulkPaymentId ?? null, payments: [], creditNotes: [],
         });
+      }
     }
     return finishLedgerGroups(groups, clients, "client", (contact) => ensureGroup({ clientId: contact.id, clientCode: contact.contactCode, clientName: contact.name, customerDisplay: contactLabel(contact) }), "invoiceDate");
   }
@@ -5020,6 +5052,9 @@ async function vendorLedgerData(r: any): Promise<any[]> {
     const enriched = await enrichPayables(payableRows as any[]);
     const sharedBills = sharedBillNumbers(payableRows as any[]);
     const payableAccountName = (accounts as any[]).find((account) => account.accountCode === "2100")?.accountName || "Accounts Payable";
+    const appliedToBill = appliedAdvanceTotals(partyEntries as any[], "vendor");
+    const adjustmentJournals = advanceAdjustmentJournalIds(journals as any[]);
+    const billNumbers = new Map((payableRows as any[]).map((row) => [Number(row.id), row.billNumber]));
     const openingRows = enriched.filter(isOpeningRow);
     const payables = enriched.filter((row: any) => !isOpeningRow(row) && period(row.billDate) === "in");
     const priorPayables = enriched.filter((row: any) => !isOpeningRow(row) && period(row.billDate) === "before");
@@ -5060,7 +5095,7 @@ async function vendorLedgerData(r: any): Promise<any[]> {
         group.openingDirection = "payable";
         group.openingNotes = row.notes || "";
       }
-      group.paid += paid;
+      group.paid += m(paid - (appliedToBill.get(Number(row.id)) || 0));
       group.credited += credited;
       group.outstanding += outstanding;
       group.records.push({
@@ -5081,6 +5116,7 @@ async function vendorLedgerData(r: any): Promise<any[]> {
           // What the Payment Events popup needs to offer Delete.
           sourceType: payment.sourceType, journalEntryId: payment.journalEntryId ?? null,
           vendorPaymentId: payment.vendorPaymentId ?? null, bulkPaymentId: payment.bulkPaymentId ?? null, bulkNumber: payment.bulkNumber || "",
+          advanceAdjustment: adjustmentJournals.has(Number(payment.journalEntryId)),
           fromAccountId: payment.fromAccountId, toAccountId: payment.toAccountId,
           fromAccountName: payment.fromAccountName, toAccountName: payment.toAccountName || payableAccountName,
           paymentMethod: payment.paymentMethod || "",
@@ -5109,9 +5145,9 @@ async function vendorLedgerData(r: any): Promise<any[]> {
       const group = ensureGroup(row);
       group.broughtForward += row.entryType === "Debit Note"
         ? (priorPayables.some((bill: any) => bill.entryType !== "Debit Note" && norm(bill.billNumber) === norm(row.againstBillNumber)) ? 0 : -m(row.amount))
-        : m(row.amount) - m(row.paidAmount) - m(row.adjustedAmount);
+        : m(row.amount) - m(row.paidAmount) - m(row.adjustedAmount) + (appliedToBill.get(Number(row.id)) || 0);
     }
-    for (const row of (partyEntries as any[]).filter((x) => String(x.partyType || "").toLowerCase() === "vendor" && !x.linkedApId && !isOpeningAdvance(x) && period(x.entryDate) === "before")) {
+    for (const row of (partyEntries as any[]).filter((x) => String(x.partyType || "").toLowerCase() === "vendor" && (!x.linkedApId || isAppliedAdvance(x)) && !isOpeningAdvance(x) && period(x.entryDate) === "before")) {
       const group = ensureGroup({ vendorId: row.vendorId, vendorName: row.vendorName || "Unassigned Vendor" });
       group.broughtForward += String(row.drCr || "").toLowerCase() === "credit" ? m(row.amount) : -m(row.amount);
     }
@@ -5126,7 +5162,7 @@ async function vendorLedgerData(r: any): Promise<any[]> {
       const latestPaymentDate = billPayments.map((payment) => String(payment.paymentDate || "").slice(0, 10)).filter(Boolean).sort().pop() || "";
       group.sources.add("accounts_payable");
       group.billed += m(row.amount);
-      group.paid += paid;
+      group.paid += m(paid - (appliedToBill.get(Number(row.id)) || 0));
       group.credited += credited;
       group.outstanding += outstanding;
       group.records.push({
@@ -5150,6 +5186,7 @@ async function vendorLedgerData(r: any): Promise<any[]> {
           // Procurement vendor payments don't store a "to" account; they always debit Payable.
           toAccountName: payment.toAccountName || payableAccountName,
           paymentMethod: payment.paymentMethod || payment.paymentMode || "",
+          advanceAdjustment: adjustmentJournals.has(Number(payment.journalEntryId)),
           amount: m(payment.amount),
           reference: payment.reference || payment.transactionReference || payment.paymentNumber || "",
         })),
@@ -5183,7 +5220,7 @@ async function vendorLedgerData(r: any): Promise<any[]> {
         payments: [],
       });
     }
-    for (const row of (partyEntries as any[]).filter((x) => String(x.partyType || "").toLowerCase() === "vendor" && !x.linkedApId && !isOpeningAdvance(x) && period(x.entryDate) === "in")) {
+    for (const row of (partyEntries as any[]).filter((x) => String(x.partyType || "").toLowerCase() === "vendor" && (!x.linkedApId || isAppliedAdvance(x)) && !isOpeningAdvance(x) && period(x.entryDate) === "in")) {
       const group = ensureGroup({ vendorId: row.vendorId, vendorName: row.vendorName || "Unassigned Vendor" });
       const value = m(row.amount);
       const drCr = String(row.drCr || "").toLowerCase();
@@ -5193,13 +5230,16 @@ async function vendorLedgerData(r: any): Promise<any[]> {
       else if (entryType.includes("debit") || entryType.includes("credit")) group.credited += value;
       else group.paid += value;
       group.outstanding = Math.max(0, group.billed - group.paid - group.credited);
-      if (row.entryType === LEDGER_ADVANCE.vendor)
+      if (row.entryType === LEDGER_ADVANCE.vendor) {
+        const appliedTo = isAppliedAdvance(row) ? billNumbers.get(Number(row.linkedApId)) || "a bill" : "";
         group.records.push({
           id: `advance-${row.id}`, billNumber: row.reference, billedDate: row.entryDate,
           billedAmount: 0, paidAmount: value, debitNote: 0, outstanding: 0,
-          paidDate: String(row.entryDate || "").slice(0, 10), status: LEDGER_ADVANCE.vendor,
-          sourceType: LEDGER_ADVANCE.vendor, sourceId: row.id, bulkPaymentId: row.bulkPaymentId ?? null, payments: [], debitNotes: [],
+          paidDate: String(row.entryDate || "").slice(0, 10), status: appliedTo ? `Advance applied to ${appliedTo}` : LEDGER_ADVANCE.vendor,
+          sourceType: appliedTo ? APPLIED_ADVANCE : LEDGER_ADVANCE.vendor, sourceId: row.id, appliedTo: appliedTo || null,
+          bulkPaymentId: row.bulkPaymentId ?? null, payments: [], debitNotes: [],
         });
+      }
     }
     return finishLedgerGroups(groups, vendors, "vendor", (contact) => ensureGroup({ vendorId: contact.id, vendorCode: contact.contactCode, vendorName: contact.name, vendorDisplay: contactLabel(contact) }), "billedDate");
   }
@@ -5344,6 +5384,159 @@ async function recordLedgerAdvance(r: any, s: any, kind: "client" | "vendor") {
 }
 router.post("/customer-ledger/:id/advance", (r: any, s) => recordLedgerAdvance(r, s, "client"));
 router.post("/vendor-ledger/:id/advance", (r: any, s) => recordLedgerAdvance(r, s, "vendor"));
+
+// ── Applying advances to invoices / bills ───────────────────────────────────
+// The user picks the document and how much of each of the party's advances to
+// apply. Each application posts an "Advance Adjustment" journal (see
+// lib/advanceApplications), settles that much of the document like a part
+// payment, and links that much of the advance to it. Opening advances are not
+// applied here: they live in the party's opening balance.
+const advanceEntryType = (kind: AdvanceKind) => LEDGER_ADVANCE[kind === "customer" ? "client" : "vendor"];
+const APPLIED_ADVANCE = "Advance Applied";
+const isAppliedAdvance = (row: any) => Boolean(row?.appliedJournalEntryId) && Boolean(row?.linkedArId || row?.linkedApId);
+async function openAdvances(org: number, kind: AdvanceKind, partyId: number, database: any = db): Promise<OpenAdvance[]> {
+  const idField = kind === "customer" ? "clientId" : "vendorId";
+  const rows = await database.select().from(partyLedgerEntriesTable).where(eq(partyLedgerEntriesTable.organizationId, org));
+  return (rows as any[])
+    .filter((row) => String(row.partyType || "").toLowerCase() === kind && Number(row[idField]) === partyId
+      && row.entryType === advanceEntryType(kind) && !row.linkedArId && !row.linkedApId && m(row.amount) > 0.009)
+    .map((row) => ({ id: Number(row.id), entryDate: String(row.entryDate || "").slice(0, 10), reference: String(row.reference || ""), amount: m(row.amount), journalEntryId: row.journalEntryId ? Number(row.journalEntryId) : null }))
+    .sort((a, b) => a.entryDate.localeCompare(b.entryDate) || a.id - b.id);
+}
+router.get("/customer-ledger/:id/advances", async (r: any, s): Promise<any> => {
+  if (!need(r, s, "accounts.accounts_receivable.view")) return;
+  s.json(await openAdvances(Number(r.acc.org), "customer", Number(r.params.id)));
+});
+router.get("/vendor-ledger/:id/advances", async (r: any, s): Promise<any> => {
+  if (!need(r, s, "accounts.accounts_payable.view")) return;
+  s.json(await openAdvances(Number(r.acc.org), "vendor", Number(r.params.id)));
+});
+
+router.post("/advance-applications", async (r: any, s): Promise<any> => {
+  const body = r.body || {};
+  const kind: AdvanceKind = body.partyType === "vendor" ? "vendor" : "customer";
+  const isClient = kind === "customer";
+  if (!need(r, s, isClient ? "accounts.accounts_receivable.edit" : "accounts.accounts_payable.edit")) return;
+  try {
+    const org = Number(r.acc.org);
+    const userId = Number(r.acc.user.id);
+    const requestId = String(body.requestId || "");
+    if (!/^[a-zA-Z0-9-]{1,80}$/.test(requestId)) return s.status(400).json({ error: "Request identity is required for retry protection" });
+    const requestRef = `AUTO:ADVADJ:${org}:${requestId}`;
+    const earlier = (await db.select().from(journalEntriesTable).where(eq(journalEntriesTable.organizationId, org)) as any[])
+      .filter((row) => row.sourceType === ADVANCE_ADJUSTMENT_SOURCE && row.metadata?.requestRef === requestRef);
+    if (earlier.length)
+      return s.json({ applied: m(earlier.reduce((sum, row) => sum + m(row.metadata?.amount), 0)), journalEntryIds: earlier.map((row) => row.id), repeated: true });
+    const contact = await resolveContact(isClient ? "client" : "vendor", body.partyId);
+    if (!contact) return s.status(404).json({ error: isClient ? "CRM Client not found" : "CRM Vendor not found" });
+    const accounts = await coa(org);
+    const control = accounts.find((account: any) => account.accountCode === (isClient ? "1100" : "2100") && account.isActive !== false);
+    if (!control) return s.status(409).json({ error: `${isClient ? "Accounts Receivable (1100)" : "Accounts Payable (2100)"} is not configured` });
+    const documentId = Number(body.documentId);
+    const expected = body.expectedOutstanding === undefined || body.expectedOutstanding === null ? undefined : Number(body.expectedOutstanding);
+
+    const result = await db.transaction(async (tx: any) => {
+      // Everything is re-read inside the transaction: the advance and the
+      // document must still be open for exactly what the user saw.
+      const openItems = isClient ? await customerOpenItems(org, Number(contact.id), tx) : await vendorOpenItems(org, Number(contact.id), tx);
+      const document = (openItems as any[]).find((item) => Number(item.id) === documentId);
+      const plan = planAdvanceApplication(kind, Number(control.id), document, await openAdvances(org, kind, Number(contact.id), tx), body.applications, expected);
+      const journals = await tx.select().from(journalEntriesTable).where(eq(journalEntriesTable.organizationId, org));
+      const taken = (journals as any[]).filter((row) => row.sourceType === ADVANCE_ADJUSTMENT_SOURCE).map((row) => row.reference);
+      const created: any[] = [];
+      for (const item of plan.items) {
+        const number = nextSequence(taken, "AA");
+        taken.push(number);
+        const journal = await insertImportJournal(tx, org, {
+          entryDate: item.entryDate,
+          reference: number,
+          description: `Advance ${item.advance.reference} adjusted against ${document.documentNumber} – ${contact.name}`,
+          voucherType: "Journal",
+          sourceType: ADVANCE_ADJUSTMENT_SOURCE,
+          sourceId: item.advance.id,
+          // Document ids stay on the document line only: entry metadata is
+          // shared by every line of the journal in the account history.
+          metadata: {
+            applicationNumber: number, requestRef, amount: item.amount, kind,
+            [isClient ? "clientId" : "vendorId"]: contact.id, [isClient ? "clientName" : "vendorName"]: contact.name,
+            documentNumber: document.documentNumber, documentRowId: document.id, documentSourceType: document.sourceType, documentSourceId: document.sourceId,
+            advanceEntryId: item.advance.id, advanceReference: item.advance.reference, advanceDate: item.advance.entryDate, advanceJournalEntryId: item.advance.journalEntryId,
+            paymentDate: item.entryDate, paymentMethod: ADVANCE_ADJUSTMENT_SOURCE,
+          },
+          lines: item.lines,
+        }, userId);
+        await settleDocumentWithAdvance(tx, org, userId, kind, document, item.amount, item.entryDate, journal, number, Number(control.id));
+        // The applied part of the advance is linked to the document; any rest
+        // stays open on the original entry.
+        const [piece] = await tx.select().from(partyLedgerEntriesTable).where(eq(partyLedgerEntriesTable.id, item.advance.id)).limit(1);
+        const link = { [isClient ? "linkedArId" : "linkedApId"]: document.id, appliedJournalEntryId: journal.id, updatedAt: new Date() };
+        if (item.remaining <= 0.009) {
+          await tx.update(partyLedgerEntriesTable).set(link).where(eq(partyLedgerEntriesTable.id, piece.id));
+        } else {
+          await tx.update(partyLedgerEntriesTable).set({ amount: String(item.remaining), updatedAt: new Date() }).where(eq(partyLedgerEntriesTable.id, piece.id));
+          const { id: _id, createdAt: _created, updatedAt: _updated, ...copy } = piece;
+          await tx.insert(partyLedgerEntriesTable).values({ ...copy, ...link, amount: String(item.amount) });
+        }
+        document.outstanding = m(document.outstanding - item.amount);
+        created.push({ journalEntryId: journal.id, applicationNumber: number, advanceReference: item.advance.reference, amount: item.amount, entryDate: item.entryDate });
+      }
+      return { applied: plan.total, documentNumber: document.documentNumber, outstanding: document.outstanding, applications: created };
+    });
+    r.res.locals.auditDescription = `applied ${isClient ? "customer" : "vendor"} advance ${result.applications.map((row: any) => `${row.advanceReference} (${row.amount})`).join(", ")} to ${result.documentNumber} for ${contact.name}`;
+    r.res.locals.auditAction = "create";
+    return s.status(201).json(result);
+  } catch (error: any) {
+    return s.status(error?.status || 400).json({ error: error?.message || "Unable to apply the advance" });
+  }
+});
+
+// Settles `amount` of the document through the same records a payment uses,
+// so the invoice/bill shows it as received/paid: a sales payment for a sales
+// invoice (its balance is recalculated from those), a vendor payment for a
+// purchase invoice bill, or the received/paid amount of a manual entry. These
+// records point at the adjustment journal and carry no bank/cash account.
+async function settleDocumentWithAdvance(tx: any, org: number, userId: number, kind: AdvanceKind, document: any, amount: number, entryDate: string, journal: any, number: string, controlAccountId: number) {
+  const memo = `${number} / Advance`;
+  const notes = `Advance applied to ${document.documentNumber}`;
+  if (kind === "customer") {
+    if (document.sourceType === "Sales Invoice" && document.sourceId) {
+      const salesPayments = await tx.select().from(salesPaymentsTable);
+      const taken = new Set<string>((salesPayments as any[]).map((row) => String(row.paymentNumber).toLowerCase()));
+      await tx.insert(salesPaymentsTable).values({
+        invoiceId: Number(document.sourceId), paymentNumber: nextFreeCode(taken, salesReceiptCode, salesPayments.length + 1),
+        paymentDate: entryDate, amount: String(amount), tdsAmount: "0", bankCharges: "0", netReceived: String(amount),
+        settlementAccountId: controlAccountId, paymentMethod: ADVANCE_ADJUSTMENT_SOURCE, reference: memo, notes,
+        journalEntryId: journal.id, createdByUserId: userId,
+      });
+      // Loaded on use (see recordBulkPayment): a static import deadlocks the bundle.
+      const { recalculateInvoiceAccounting } = await import("../lib/salesAccounting");
+      await recalculateInvoiceAccounting(Number(document.sourceId), org, tx);
+    } else {
+      const [ar] = await tx.select().from(accountsReceivableTable).where(eq(accountsReceivableTable.id, document.id)).limit(1);
+      const receivedAmount = m(m(ar.receivedAmount) + amount);
+      await tx.update(accountsReceivableTable).set({ receivedAmount, status: receivableStatus(ar, receivedAmount) }).where(eq(accountsReceivableTable.id, ar.id));
+    }
+    return;
+  }
+  const [bill] = await tx.select().from(accountsPayableTable).where(eq(accountsPayableTable.id, document.id)).limit(1);
+  const paidAmount = m(m(bill.paidAmount) + amount);
+  const statuses = payableStatuses(bill, paidAmount, day());
+  await tx.update(accountsPayableTable).set({ paidAmount, status: statuses.billStatus }).where(eq(accountsPayableTable.id, bill.id));
+  if (document.sourceType === "Purchase Invoice" && document.sourceId) {
+    const [invoice] = await tx.select().from(purchaseInvoicesTable).where(eq(purchaseInvoicesTable.id, Number(document.sourceId))).limit(1);
+    if (invoice) await tx.update(purchaseInvoicesTable).set({ status: statuses.invoiceStatus }).where(eq(purchaseInvoicesTable.id, invoice.id));
+    const vendorPayments = await tx.select().from(vendorPaymentsTable).where(eq(vendorPaymentsTable.organizationId, org));
+    const taken = new Set<string>((vendorPayments as any[]).map((row) => String(row.paymentNumber).toLowerCase()));
+    await tx.insert(vendorPaymentsTable).values({
+      organizationId: org, paymentNumber: nextFreeCode(taken, vendorPaymentCode, vendorPayments.length + 1),
+      vendorName: invoice?.vendorName || bill.vendorName, invoiceReference: bill.billNumber, payableId: Number(bill.id),
+      amount, settlementAccountId: controlAccountId, paymentMode: ADVANCE_ADJUSTMENT_SOURCE, transactionReference: memo,
+      notes, paymentDate: entryDate, status: "Approved", requiredApprovals: 1, approvalLevel: 1,
+      approvalRemarks: `Advance adjustment ${number}`, approvedByUserIds: [userId], approvedByUserId: userId, approvedAt: new Date(),
+      journalEntryId: journal.id, tdsAmount: 0, bankCharges: 0, createdByUserId: userId,
+    });
+  }
+}
 router.get("/business-dashboard", async (r: any, s): Promise<any> => {
   if (need(r, s, "accounts.finance_dashboard.view"))
     s.redirect(307, "./dashboard-summary");

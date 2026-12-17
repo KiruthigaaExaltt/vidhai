@@ -160,6 +160,10 @@ export const partyLedgerEntriesTable = mongoTable("party_ledger_entries", {
   journalEntryId: integer("journal_entry_id"),
   linkedArId: integer("linked_ar_id"),
   linkedApId: integer("linked_ap_id"),
+  // Set on the part of an advance applied to an invoice/bill by the user: the
+  // "Advance Adjustment" journal that moved it onto that document. Older
+  // automatic customer applications have linkedArId without it.
+  appliedJournalEntryId: integer("applied_journal_entry_id"),
   bulkPaymentId: integer("bulk_payment_id"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),

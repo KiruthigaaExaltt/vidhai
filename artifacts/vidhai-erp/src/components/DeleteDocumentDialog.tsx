@@ -1,6 +1,6 @@
 // "Delete" for posted documents. Deleting posts the reverse of the document
 // (reversing journal, stock moved back, linked records reopened) after a
-// second user with "Delete Approve" approves it; a super admin's delete runs
+// user with "Delete Approve" (the requester too) approves it; a super admin's delete runs
 // at once. The user retypes the document number and gives a reason.
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, Loader2, Trash2 } from "lucide-react";
@@ -25,6 +25,7 @@ export type DeletableDocumentType =
   | "ar_entry"
   | "ap_entry"
   | "ledger_advance"
+  | "advance_application"
   | "bank_cash"
   | "sales_invoice"
   | "sales_payment"

@@ -47,13 +47,19 @@ export function partyStatement(party: any): StatementLine[] {
   const push = (line: Omit<StatementLine, "balance">) => {
     if (round2(line.debit) > 0 || round2(line.credit) > 0) raw.push({ ...line, debit: round2(line.debit), credit: round2(line.credit) });
   };
+  // An advance applied to a document was already counted on the date it was
+  // paid (its own "Advance applied to ..." line); the document shows it as a
+  // note so the history reads clearly without counting it twice.
+  const adjustmentNote = (payment: any, doc: string, side: "Customer" | "Vendor") =>
+    raw.push({ date: day(payment.paymentDate), document: doc, particulars: `Advance of ${inr(num(payment.amount))} adjusted${payment.reference ? ` (${payment.reference})` : ""}`, side, debit: 0, credit: 0 });
   for (const record of party.customer?.records || []) {
     const doc = String(record.invoiceNumber || "");
     if (!record.isOpening && num(record.invoicedAmount) > 0)
       push({ date: day(record.invoiceDate), document: doc, particulars: "Sales invoice", side: "Customer", debit: num(record.invoicedAmount), credit: 0 });
     const payments: any[] = record.payments || [];
     for (const payment of payments)
-      push({ date: day(payment.paymentDate), document: doc, particulars: `Receipt${payment.toAccountName ? ` to ${payment.toAccountName}` : ""}${payment.reference ? ` (${payment.reference})` : ""}`, side: "Customer", debit: 0, credit: num(payment.amount) });
+      if (payment.advanceAdjustment) adjustmentNote(payment, doc, "Customer");
+      else push({ date: day(payment.paymentDate), document: doc, particulars: `Receipt${payment.toAccountName ? ` to ${payment.toAccountName}` : ""}${payment.reference ? ` (${payment.reference})` : ""}`, side: "Customer", debit: 0, credit: num(payment.amount) });
     const unlisted = num(record.receivedAmount) - payments.reduce((sum, payment) => sum + num(payment.amount), 0);
     if (unlisted > 0.009)
       push({ date: day(record.paidDate && record.paidDate !== "Partial" ? record.paidDate : record.invoiceDate), document: doc, particulars: String(record.status || "Receipt"), side: "Customer", debit: 0, credit: unlisted });
@@ -67,7 +73,8 @@ export function partyStatement(party: any): StatementLine[] {
       push({ date: day(record.billedDate), document: doc, particulars: "Purchase bill", side: "Vendor", debit: 0, credit: num(record.billedAmount) });
     const payments: any[] = record.payments || [];
     for (const payment of payments)
-      push({ date: day(payment.paymentDate), document: doc, particulars: `Payment${payment.fromAccountName ? ` from ${payment.fromAccountName}` : ""}${payment.reference ? ` (${payment.reference})` : ""}`, side: "Vendor", debit: num(payment.amount), credit: 0 });
+      if (payment.advanceAdjustment) adjustmentNote(payment, doc, "Vendor");
+      else push({ date: day(payment.paymentDate), document: doc, particulars: `Payment${payment.fromAccountName ? ` from ${payment.fromAccountName}` : ""}${payment.reference ? ` (${payment.reference})` : ""}`, side: "Vendor", debit: num(payment.amount), credit: 0 });
     const unlisted = num(record.paidAmount) - payments.reduce((sum, payment) => sum + num(payment.amount), 0);
     if (unlisted > 0.009)
       push({ date: day(record.paidDate && record.paidDate !== "Partial" ? record.paidDate : record.billedDate), document: doc, particulars: String(record.status || "Payment"), side: "Vendor", debit: unlisted, credit: 0 });

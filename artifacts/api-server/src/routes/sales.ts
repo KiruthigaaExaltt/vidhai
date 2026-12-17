@@ -45,7 +45,6 @@ import {
   triggerInvoiceApproved,
   triggerPaymentReceived,
   postInvoiceAdvance,
-  applyCustomerAdvances,
   triggerReceivableAdjustment,
   triggerSalesReturnCredited,
 } from "../lib/salesAccounting";
@@ -2761,9 +2760,6 @@ router.post(
         );
         // Only the balance after the invoice's advance stays outstanding.
         await postInvoiceAdvance(id, context.organizationId, context.userId);
-        // Money already held for this customer settles the new invoice too.
-        if (updated.clientId)
-          await applyCustomerAdvances(context.organizationId, Number(updated.clientId));
         if (accounting?.ar)
           await publishAccountsReceivableEntryNotification(req, accounting.ar);
         await publishNotification({

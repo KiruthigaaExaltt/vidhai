@@ -110,6 +110,100 @@ async function journalLabel(database: any, org: number, journalId: unknown) {
   return entry.reversedByEntryId ? "" : entry.reference;
 }
 
+// ── Advances applied to invoices / bills ────────────────────────────────────
+const ADVANCE_ADJUSTMENT = "Advance Adjustment";
+const appliedPiecesFor = async (database: any, org: number, kind: "ar" | "ap", documentRowIds: number[]) => {
+  const ids = new Set(documentRowIds.map(Number));
+  return (await all(database, partyLedgerEntriesTable, org))
+    .filter((row) => row.appliedJournalEntryId && ids.has(Number(kind === "ar" ? row.linkedArId : row.linkedApId)));
+};
+const appliedTotal = (pieces: any[]) => m(pieces.reduce((sum, row) => sum + m(row.amount), 0));
+
+// Undoes advances the user applied to documents: reverses each "Advance
+// Adjustment" journal (dated the deletion date), removes the receipt/payment
+// record it created, reopens the document by that amount and makes the
+// advance available again (merged back into what is left of it).
+async function releaseAppliedAdvances(tx: any, ctx: ReversalContext, pieces: any[], out: ReversalResult) {
+  for (const piece of pieces) {
+    const journalId = Number(piece.appliedJournalEntryId || 0);
+    if (!journalId) continue;
+    const amount = m(piece.amount);
+    const isClient = norm(piece.partyType) !== "vendor";
+    const journal = await first(tx.select().from(journalEntriesTable)
+      .where(and(eq(journalEntriesTable.organizationId, ctx.org), eq(journalEntriesTable.id, journalId))));
+    const documentNumber = journal?.metadata?.documentNumber || "the document";
+    await reverseJournal(tx, ctx, journalId, `advance application ${journal?.reference || ""}`.trim(), out);
+    if (isClient) {
+      const payments = (await tx.select().from(salesPaymentsTable)).filter((row: any) => Number(row.journalEntryId) === journalId);
+      for (const payment of payments) await tx.delete(salesPaymentsTable).where(eq(salesPaymentsTable.id, payment.id));
+      for (const invoiceId of new Set<number>(payments.map((row: any) => Number(row.invoiceId)))) await recalculateInvoiceAccounting(invoiceId, ctx.org, tx);
+      if (!payments.length) {
+        const [ar] = await tx.select().from(accountsReceivableTable).where(eq(accountsReceivableTable.id, Number(piece.linkedArId))).limit(1);
+        if (ar) {
+          const receivedAmount = Math.max(0, m(m(ar.receivedAmount) - amount));
+          await tx.update(accountsReceivableTable).set({ receivedAmount, status: receivableStatus(ar, receivedAmount) }).where(eq(accountsReceivableTable.id, ar.id));
+        }
+      }
+    } else {
+      const [bill] = await tx.select().from(accountsPayableTable).where(eq(accountsPayableTable.id, Number(piece.linkedApId))).limit(1);
+      if (bill) {
+        const paidAmount = Math.max(0, m(m(bill.paidAmount) - amount));
+        const statuses = payableStatuses(bill, paidAmount, ctx.date);
+        await tx.update(accountsPayableTable).set({ paidAmount, status: statuses.billStatus }).where(eq(accountsPayableTable.id, bill.id));
+        if (bill.sourceType === "Purchase Invoice" && bill.sourceId)
+          await tx.update(purchaseInvoicesTable).set({ status: statuses.invoiceStatus }).where(eq(purchaseInvoicesTable.id, Number(bill.sourceId)));
+      }
+      const payments = (await tx.select().from(vendorPaymentsTable).where(eq(vendorPaymentsTable.organizationId, ctx.org)))
+        .filter((row: any) => Number(row.journalEntryId) === journalId);
+      for (const payment of payments) await tx.delete(vendorPaymentsTable).where(eq(vendorPaymentsTable.id, payment.id));
+    }
+    const rest = (await tx.select().from(partyLedgerEntriesTable).where(eq(partyLedgerEntriesTable.organizationId, ctx.org)))
+      .find((row: any) => Number(row.id) !== Number(piece.id) && row.entryType === piece.entryType && !row.linkedArId && !row.linkedApId
+        && Number(row.journalEntryId || 0) === Number(piece.journalEntryId || 0) && Number(row.bulkPaymentId || 0) === Number(piece.bulkPaymentId || 0));
+    if (rest) {
+      await tx.update(partyLedgerEntriesTable).set({ amount: String(m(m(rest.amount) + amount)), updatedAt: new Date() }).where(eq(partyLedgerEntriesTable.id, rest.id));
+      await tx.delete(partyLedgerEntriesTable).where(eq(partyLedgerEntriesTable.id, piece.id));
+    } else {
+      await tx.update(partyLedgerEntriesTable).set({ linkedArId: null, linkedApId: null, appliedJournalEntryId: null, updatedAt: new Date() }).where(eq(partyLedgerEntriesTable.id, piece.id));
+    }
+    out.details.push(`${documentNumber} reopened by ${formatMoney(amount)}; advance ${piece.reference} available again`);
+  }
+}
+
+// "Undo" on an applied advance in the Customer / Vendor Ledger.
+const advanceApplication: ReversalHandler = {
+  label: "Advance Application",
+  moduleName: "Accounts",
+  scope: (doc) => (norm(doc?.partyType) === "vendor" ? "accounts.vendor_ledger" : "accounts.customer_ledger"),
+  load: (database, org, id) => first(database.select().from(partyLedgerEntriesTable)
+    .where(and(eq(partyLedgerEntriesTable.organizationId, org), eq(partyLedgerEntriesTable.id, id)))),
+  async preview(database, org, doc) {
+    const blockers: string[] = [];
+    if (!doc.appliedJournalEntryId) blockers.push("This advance is not applied to an invoice or bill");
+    const journal = doc.appliedJournalEntryId
+      ? await first(database.select().from(journalEntriesTable).where(and(eq(journalEntriesTable.organizationId, org), eq(journalEntriesTable.id, Number(doc.appliedJournalEntryId)))))
+      : null;
+    if (journal?.reversedByEntryId) blockers.push(`${journal.reference} is already undone`);
+    const documentNumber = journal?.metadata?.documentNumber || "the document";
+    return {
+      documentNumber: journal?.metadata?.applicationNumber || journal?.reference || `ADVANCE-${doc.id}`,
+      summary: `${formatMoney(doc.amount)} of advance ${doc.reference} applied to ${documentNumber} – ${doc.clientName || doc.vendorName} on ${journal?.entryDate || ""}`,
+      blockers,
+      effects: [
+        ...(journal ? [`Post a reversing journal for ${journal.reference}, dated the deletion date`] : []),
+        `${documentNumber}: ${formatMoney(doc.amount)} becomes outstanding again`,
+        `${formatMoney(doc.amount)} of advance ${doc.reference} becomes available to apply again`,
+      ],
+    };
+  },
+  async execute(tx, ctx, doc) {
+    const out: ReversalResult = { description: "", reversalJournalIds: [], details: [] };
+    await releaseAppliedAdvances(tx, ctx, [doc], out);
+    out.description = `application of advance ${doc.reference} (${formatMoney(doc.amount)}, ${doc.clientName || doc.vendorName})`;
+    return out;
+  },
+};
+
 // ── Stock helpers ───────────────────────────────────────────────────────────
 async function stockRow(database: any, materialId: number, locationId: number | null) {
   const rows = (await database.select().from(inventoryTable).where(eq(inventoryTable.materialId, materialId))) as any[];
@@ -355,8 +449,9 @@ function manualEntryHandler(kind: "ar" | "ap"): ReversalHandler {
       if (doc.sourceType === "Opening Balance") blockers.push(`Opening balances are cleared from the ${kind === "ar" ? "Customer" : "Vendor"} Ledger`);
       else if (doc.sourceType && doc.sourceType !== "Manual")
         blockers.push(`${numberOf(doc)} was created by ${doc.sourceType}. Delete that ${doc.sourceType} instead.`);
+      const applied = isNote(doc) ? [] : await appliedPiecesFor(database, org, kind, [Number(doc.id)]);
       if (!isNote(doc)) {
-        const paid = m(kind === "ar" ? doc.receivedAmount : doc.paidAmount);
+        const paid = m(m(kind === "ar" ? doc.receivedAmount : doc.paidAmount) - appliedTotal(applied));
         if (paid > 0.009) blockers.push(`${formatMoney(paid)} has been ${kind === "ar" ? "received" : "paid"} against ${numberOf(doc)}. Delete those ${kind === "ar" ? "receipts" : "payments"} first.`);
         if (m(doc.adjustedAmount) > 0.009) blockers.push(`${formatMoney(doc.adjustedAmount)} of ${kind === "ar" ? "credit notes" : "debit notes"} is adjusted against ${numberOf(doc)}. Delete those first.`);
       }
@@ -371,12 +466,14 @@ function manualEntryHandler(kind: "ar" | "ap"): ReversalHandler {
         effects: [
           ...(journal ? [`Post a reversing journal for ${journal}, dated the deletion date`] : []),
           ...(isNote(doc) && linkedNumber ? [`${linkedNumber}: the ${formatMoney(kind === "ar" ? doc.adjustedAmount || doc.amount : doc.appliedAmount)} adjusted by this note becomes outstanding again`] : []),
+          ...(applied.length ? [`Release ${formatMoney(appliedTotal(applied))} of advance applied to it (it becomes available to apply again)`] : []),
           `Remove ${numberOf(doc)} from ${kind === "ar" ? "Accounts Receivable" : "Accounts Payable"}`,
         ],
       };
     },
     async execute(tx, ctx, doc) {
       const out: ReversalResult = { description: "", reversalJournalIds: [], details: [] };
+      if (!isNote(doc)) await releaseAppliedAdvances(tx, ctx, await appliedPiecesFor(tx, ctx.org, kind, [Number(doc.id)]), out);
       await reverseJournal(tx, ctx, doc.journalEntryId, `${doc.entryType || "entry"} ${numberOf(doc)}`, out);
       if (isNote(doc)) {
         const linkedNumber = norm(kind === "ar" ? doc.linkedInvoiceNumber : doc.againstBillNumber);
@@ -423,6 +520,7 @@ function ledgerAdvanceHandler(): ReversalHandler {
       const applied = pieces.filter((row) => row.linkedArId || row.linkedApId);
       const appliedTotal = m(applied.reduce((sum, row) => sum + m(row.amount), 0));
       if (!isClient && applied.length) blockers.push(`This advance has been applied to bills. Reverse those applications first.`);
+      else if (applied.some((row) => row.appliedJournalEntryId)) blockers.push(`This advance has been applied to invoices. Undo those applications first.`);
       const journal = await journalLabel(database, org, doc.journalEntryId);
       return {
         documentNumber: doc.reference,
@@ -520,8 +618,12 @@ const salesPayment: ReversalHandler = {
       const bulk = await first(database.select().from(bulkPaymentsTable).where(eq(bulkPaymentsTable.id, Number(doc.bulkPaymentId))));
       blockers.push(`This receipt is part of bulk receipt ${bulk?.bulkNumber || doc.bulkPaymentId}. Delete the bulk receipt instead.`);
     }
-    if (doc.paymentMethod === "Advance Adjustment")
-      blockers.push("This is a customer advance applied automatically. Delete the advance from the Customer Ledger instead.");
+    if (doc.paymentMethod === ADVANCE_ADJUSTMENT) {
+      const applied = doc.journalEntryId && (await first(database.select().from(journalEntriesTable).where(eq(journalEntriesTable.id, Number(doc.journalEntryId)))))?.sourceType === ADVANCE_ADJUSTMENT;
+      blockers.push(applied
+        ? "This is a customer advance applied to the invoice. Undo it from the Customer Ledger (Undo on the applied advance) instead."
+        : "This is a customer advance applied automatically. Delete the advance from the Customer Ledger instead.");
+    }
     if (invoice && isInvoiceAdvance(doc, invoice))
       blockers.push(`This advance was recorded automatically when ${invoice.invoiceNumber} was approved. Delete the invoice instead.`);
     const journal = await journalLabel(database, org, doc.journalEntryId);
@@ -608,6 +710,7 @@ const salesInvoice: ReversalHandler = {
         ...(journal ? [`Post a reversing journal for ${journal} (Dr Sales / Cr Receivable), dated the deletion date`] : []),
         ...(advance ? [`Reverse the advance ${advance.paymentNumber} of ${formatMoney(advance.amount)} recorded on approval`] : []),
         ...(applied.length ? [`Release ${formatMoney(applied.reduce((sum, row) => sum + m(row.amount), 0))} of customer advance applied to it (it becomes available for other invoices)`] : []),
+        ...(applied.length ? ["Reverse the advance adjustment journals of those applications, dated the deletion date"] : []),
         `Remove ${doc.invoiceNumber} from Accounts Receivable and mark the invoice Cancelled`,
         "Delivery challans linked to the invoice stay dispatched (delete them separately to restore stock)",
       ],
@@ -615,9 +718,11 @@ const salesInvoice: ReversalHandler = {
   },
   async execute(tx, ctx, doc) {
     const out: ReversalResult = { description: "", reversalJournalIds: [], details: [] };
-    const payments = (await tx.select().from(salesPaymentsTable)).filter((row: any) => Number(row.invoiceId) === Number(doc.id));
     const [ar] = (await tx.select().from(accountsReceivableTable).where(eq(accountsReceivableTable.organizationId, ctx.org)))
       .filter((row: any) => row.sourceType === "Sales Invoice" && Number(row.sourceId) === Number(doc.id));
+    // Advances the user applied: reverse their adjustment journals and free them.
+    if (ar) await releaseAppliedAdvances(tx, ctx, await appliedPiecesFor(tx, ctx.org, "ar", [Number(ar.id)]), out);
+    const payments = (await tx.select().from(salesPaymentsTable)).filter((row: any) => Number(row.invoiceId) === Number(doc.id));
     for (const payment of payments) {
       if (isInvoiceAdvance(payment, doc)) {
         await reverseJournal(tx, ctx, payment.journalEntryId, `invoice advance ${payment.paymentNumber}`, out);
@@ -972,8 +1077,9 @@ const purchaseInvoice: ReversalHandler = {
     const bulkIds = new Set(payments.filter((row) => row.bulkPaymentId).map((row) => Number(row.bulkPaymentId)));
     for (const bulk of (await all(database, bulkPaymentsTable, org)).filter((row) => bulkIds.has(Number(row.id))))
       blockers.push(`Paid through bulk payment ${bulk.bulkNumber}. Delete it first.`);
-    for (const payment of payments.filter((row) => !row.bulkPaymentId))
+    for (const payment of payments.filter((row) => !row.bulkPaymentId && row.paymentMode !== ADVANCE_ADJUSTMENT))
       blockers.push(`Vendor payment ${payment.paymentNumber} (${payment.status}) is recorded against it. Delete or reject it first.`);
+    const appliedAdvances = await appliedPiecesFor(database, org, "ap", [...billIds]);
     for (const bill of bills) {
       const manualPaid = m(bill.paidAmount) - payments.reduce((sum, row) => sum + (row.status === "Approved" ? m(row.amount) : 0), 0);
       if (manualPaid > 0.009 && !payments.length) blockers.push(`${formatMoney(bill.paidAmount)} has been paid against ${bill.billNumber}. Delete those payments first.`);
@@ -990,6 +1096,7 @@ const purchaseInvoice: ReversalHandler = {
       blockers,
       effects: [
         ...journals.map((row) => `Post a reversing journal for ${row.reference}, dated the deletion date`),
+        ...(appliedAdvances.length ? [`Release ${formatMoney(appliedTotal(appliedAdvances))} of vendor advance applied to it (it becomes available for other bills), reversing those adjustment journals`] : []),
         ...bills.map((row) => `Remove bill ${row.billNumber} from Accounts Payable`),
         "Mark the invoice Cancelled (the goods receipt stays; delete it separately to take the stock back out)",
       ],
@@ -1001,7 +1108,9 @@ const purchaseInvoice: ReversalHandler = {
       !row.reversedByEntryId && !row.reversalOfEntryId
       && (Number(row.id) === Number(doc.journalEntryId) || (row.sourceType === "Purchase Invoice" && Number(row.sourceId) === Number(doc.id))));
     for (const journal of journals) await reverseJournal(tx, ctx, journal.id, `purchase invoice ${doc.invoiceNumber}`, out);
-    for (const bill of await payableForInvoice(tx, ctx.org, doc)) {
+    const invoiceBills = await payableForInvoice(tx, ctx.org, doc);
+    await releaseAppliedAdvances(tx, ctx, await appliedPiecesFor(tx, ctx.org, "ap", invoiceBills.map((row: any) => Number(row.id))), out);
+    for (const bill of invoiceBills) {
       await tx.delete(accountsPayableTable).where(eq(accountsPayableTable.id, bill.id));
       out.details.push(`removed bill ${bill.billNumber} from Accounts Payable`);
     }
@@ -1024,6 +1133,8 @@ const vendorPayment: ReversalHandler = {
       blockers.push(`This payment is part of bulk payment ${bulk?.bulkNumber || doc.bulkPaymentId}. Delete the bulk payment instead.`);
     }
     if (doc.status !== "Approved" || !doc.journalEntryId) blockers.push(`${doc.paymentNumber} is not posted (status ${doc.status}). Use the normal delete or reject instead.`);
+    if (doc.paymentMode === ADVANCE_ADJUSTMENT)
+      blockers.push(`This is a vendor advance applied to ${doc.invoiceReference}. Undo it from the Vendor Ledger (Undo on the applied advance) instead.`);
     const journal = await journalLabel(database, org, doc.journalEntryId);
     return {
       documentNumber: doc.paymentNumber,
@@ -1235,6 +1346,7 @@ export const reversalHandlers: Record<string, ReversalHandler> = {
   ar_entry: manualEntryHandler("ar"),
   ap_entry: manualEntryHandler("ap"),
   ledger_advance: ledgerAdvanceHandler(),
+  advance_application: advanceApplication,
   bank_cash: bankCash,
   sales_invoice: salesInvoice,
   sales_payment: salesPayment,

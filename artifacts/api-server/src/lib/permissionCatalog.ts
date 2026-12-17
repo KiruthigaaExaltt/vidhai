@@ -333,8 +333,8 @@ const notificationScopes = new Set([
 for (const row of permissionCatalog)
   if (notificationScopes.has(row.key) && !row.actions.includes("notification"))
     row.actions.push("notification");
-// Posted documents in these submodules are deleted by reversal, which needs a
-// second user's approval ("Delete Approve"); super admin bypasses it.
+// Posted documents in these submodules are deleted by reversal, which needs
+// Delete Approve (the requester's own counts); super admin bypasses it.
 export const deleteApprovalScopes = [
   "sales.delivery_challans",
   "sales.invoices",
