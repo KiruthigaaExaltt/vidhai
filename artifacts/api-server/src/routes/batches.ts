@@ -484,9 +484,7 @@ router.get("/:id", async (req, res) => {
     chamberId: sl.chamberId,
     chamberName: sl.chamberNameSnapshot,
     chamberType: sl.chamberTypeSnapshot,
-    nh3Ppm: sl.nh3Ppm != null ? Number(sl.nh3Ppm) : null,
-    temperatureCelsius:
-      sl.temperatureCelsius != null ? Number(sl.temperatureCelsius) : null,
+    ...formatStageLogReadings(sl),
     verificationImages: sl.verificationImages
       ? JSON.parse(sl.verificationImages)
       : [],
@@ -828,6 +826,42 @@ async function findQualityCheckLog(batchId: number) {
   return logs.find((log) => log.exitedAt != null) ?? logs[0] ?? null;
 }
 
+/**
+ * The optional readings recorded with the Quality Check. Each value may be
+ * left blank; an entered value must be a number inside its range.
+ */
+function parseQualityCheckReadings(body: Record<string, unknown>) {
+  const values: Record<"temperatureCelsius" | "nh3Ppm" | "co2Percent" | "moisturePercent", number | null> = {
+    temperatureCelsius: null,
+    nh3Ppm: null,
+    co2Percent: null,
+    moisturePercent: null,
+  };
+  for (const [field, label, min, max] of [
+    ["temperatureCelsius", "Temperature", -50, 150],
+    ["nh3Ppm", "NH3", 0, 100000],
+    ["co2Percent", "CO2", 0, 100],
+    ["moisturePercent", "Moisture", 0, 100],
+  ] as const) {
+    const value = body[field];
+    if (value === "" || value === null || value === undefined) continue;
+    const number = Number(value);
+    if (!Number.isFinite(number))
+      return { error: `${label} must be a valid number when entered` } as const;
+    if (number < min || number > max)
+      return { error: `${label} must be between ${min} and ${max}` } as const;
+    values[field] = number;
+  }
+  return { values } as const;
+}
+
+const formatStageLogReadings = (sl: typeof stageLogsTable.$inferSelect) => ({
+  nh3Ppm: sl.nh3Ppm != null ? Number(sl.nh3Ppm) : null,
+  temperatureCelsius: sl.temperatureCelsius != null ? Number(sl.temperatureCelsius) : null,
+  co2Percent: sl.co2Percent != null ? Number(sl.co2Percent) : null,
+  moisturePercent: sl.moisturePercent != null ? Number(sl.moisturePercent) : null,
+});
+
 // ── Complete the current stage ────────────────────────────────────────────────
 router.post("/:id/advance/complete", requireAuth, async (req, res) => {
   const batchId = Number(req.params.id);
@@ -867,6 +901,12 @@ router.post("/:id/advance/complete", requireAuth, async (req, res) => {
   const produced = isDispatchCompletion ? validateProducedBags(producedBags) : null;
   if (produced && !produced.ok)
     return res.status(400).json({ error: produced.error });
+  // Batches created before QC became a step complete it as a stage; it takes
+  // the same readings as the QC step.
+  const qcReadings =
+    batch.currentStage === "QUALITY_CHECK" ? parseQualityCheckReadings(req.body ?? {}) : null;
+  if (qcReadings && "error" in qcReadings)
+    return res.status(400).json({ error: qcReadings.error });
 
   let storedVerificationImages: string[];
   try {
@@ -901,6 +941,7 @@ router.post("/:id/advance/complete", requireAuth, async (req, res) => {
           exitedAt,
           completedByUserId: userId,
           notes: notes ?? null,
+          ...(qcReadings?.values ?? {}),
           verificationImages: JSON.stringify(storedVerificationImages),
         })
         .where(
@@ -947,11 +988,13 @@ router.post("/:id/advance/complete", requireAuth, async (req, res) => {
   return respondWithBatch(res, updated, userId, { completedStage: batch.currentStage });
 });
 
-// ── Quality Check: a quick step after Bulk Chamber (note + photos only) ───────
+// ── Quality Check: a quick step after Bulk Chamber (note, readings, photos) ───
 router.post("/:id/advance/qc", requireAuth, async (req, res) => {
   const batchId = Number(req.params.id);
   const { notes, verificationImages } = req.body;
   const userId = (req.session as any).userId;
+  const qcReadings = parseQualityCheckReadings(req.body ?? {});
+  if ("error" in qcReadings) return res.status(400).json({ error: qcReadings.error });
 
   const [batch] = await db
     .select()
@@ -1003,6 +1046,7 @@ router.post("/:id/advance/qc", requireAuth, async (req, res) => {
         enteredByUserId: userId,
         completedByUserId: userId,
         notes: typeof notes === "string" && notes.trim() ? notes.trim() : null,
+        ...qcReadings.values,
         verificationImages: JSON.stringify(storedVerificationImages),
       });
       return claimed;
@@ -1801,9 +1845,7 @@ router.get("/:id/stage-logs", async (req, res) => {
       exitedAt: sl.exitedAt,
       enteredByName: enteredByName ?? "System",
       notes: sl.notes,
-      nh3Ppm: sl.nh3Ppm != null ? Number(sl.nh3Ppm) : null,
-      temperatureCelsius:
-        sl.temperatureCelsius != null ? Number(sl.temperatureCelsius) : null,
+      ...formatStageLogReadings(sl),
       verificationImages: sl.verificationImages
         ? JSON.parse(sl.verificationImages)
         : [],

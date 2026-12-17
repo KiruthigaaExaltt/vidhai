@@ -21,4 +21,28 @@ export interface StageCompleteInput {
      * @nullable
      */
   producedBags?: number | null;
+  /**
+     * @minimum -50
+     * @maximum 150
+     * @nullable
+     */
+  temperatureCelsius?: number | null;
+  /**
+     * @minimum 0
+     * @maximum 100000
+     * @nullable
+     */
+  nh3Ppm?: number | null;
+  /**
+     * @minimum 0
+     * @maximum 100
+     * @nullable
+     */
+  co2Percent?: number | null;
+  /**
+     * @minimum 0
+     * @maximum 100
+     * @nullable
+     */
+  moisturePercent?: number | null;
 }

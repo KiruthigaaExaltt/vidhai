@@ -84,6 +84,21 @@ const NEXT_CHAMBER_TYPE: Record<string, string> = {
   BULK_CHAMBER: "bulk",
 };
 
+/** Readings recorded with the Quality Check; each is optional. */
+const QC_READING_FIELDS = [
+  ["temperatureCelsius", "Temperature (°C)", "0.1"],
+  ["nh3Ppm", "NH3 (ppm)", "0.01"],
+  ["co2Percent", "CO2 (%)", "0.01"],
+  ["moisturePercent", "Moisture (%)", "0.1"],
+] as const;
+type QcReadingField = (typeof QC_READING_FIELDS)[number][0];
+const EMPTY_QC_READINGS: Record<QcReadingField, string> = {
+  temperatureCelsius: "",
+  nh3Ppm: "",
+  co2Percent: "",
+  moisturePercent: "",
+};
+
 const EMPTY_START_DIALOG = {
   open: false,
   stageKey: "",
@@ -370,6 +385,7 @@ export default function BatchDetail() {
     notes: "",
     producedBags: "",
     completedAt: "",
+    qcReadings: EMPTY_QC_READINGS,
   });
   const [startDialog, setStartDialog] = useState(EMPTY_START_DIALOG);
 
@@ -382,6 +398,7 @@ export default function BatchDetail() {
       notes: "",
       producedBags: "",
       completedAt: "",
+      qcReadings: EMPTY_QC_READINGS,
     });
   };
   const closeCompleteDialog = () => {
@@ -430,6 +447,13 @@ export default function BatchDetail() {
       ...(isCompletingDispatch && {
         producedBags: Number(completeDialog.producedBags),
       }),
+      ...(isQcStep &&
+        Object.fromEntries(
+          QC_READING_FIELDS.map(([field]) => {
+            const value = completeDialog.qcReadings[field].trim();
+            return [field, value === "" ? null : Number(value)];
+          }),
+        )),
     };
     const saved =
       completeDialog.mode === "qc"
@@ -1043,6 +1067,16 @@ export default function BatchDetail() {
                                         {qcLog.notes}
                                       </p>
                                     )}
+                                    {QC_READING_FIELDS.some(([field]) => qcLog[field] != null) && (
+                                      <div className="mt-1 text-[10px] text-muted-foreground space-y-0.5">
+                                        {QC_READING_FIELDS.filter(([field]) => qcLog[field] != null).map(([field, label]) => (
+                                          <p key={field} className="flex justify-between gap-1">
+                                            <span>{label}</span>
+                                            <span className="font-mono text-foreground">{qcLog[field]}</span>
+                                          </p>
+                                        ))}
+                                      </div>
+                                    )}
                                     {qcLog.verificationImages?.length > 0 && (
                                       <div className="flex gap-1 mt-1.5">
                                         {qcLog.verificationImages.slice(0, 2).map((img: string, i: number) => (
@@ -1219,10 +1253,12 @@ export default function BatchDetail() {
                             </Badge>
                           )}
                         </td>
-                        <td className="px-4 font-mono text-right">{reading?.temperatureCelsius ?? "-"}</td>
-                        <td className="px-4 font-mono text-right">{reading?.nh3Ppm ?? "-"}</td>
-                        <td className="px-4 font-mono text-right">{reading?.co2Percent ?? "-"}</td>
-                        <td className="px-4 font-mono text-right">{reading?.moisturePercent ?? "-"}</td>
+                        {/* A Quality Check row shows the readings recorded with it. */}
+                        {QC_READING_FIELDS.map(([field]) => (
+                          <td key={field} className="px-4 font-mono text-right">
+                            {(reading ? reading[field] : log?.stage === "QUALITY_CHECK" ? log[field] : null) ?? "-"}
+                          </td>
+                        ))}
                         <td className="px-4 text-xs text-muted-foreground">{reading?.recordedByName || "-"}</td>
                         <td className="px-4 text-xs text-muted-foreground max-w-[180px] truncate">{reading?.notes || "-"}</td>
                       </tr>
@@ -1362,7 +1398,7 @@ export default function BatchDetail() {
             </DialogTitle>
             <p className="text-sm text-muted-foreground">
               {isQcStep
-                ? "Add a note and verification photos for the quality check."
+                ? "Add a note, readings and verification photos for the quality check."
                 : isCompletingDispatch
                   ? "Verification photos are optional for this stage."
                   : "The next stage will not start automatically. Start it from the batch page when the batch is ready."}
@@ -1370,6 +1406,31 @@ export default function BatchDetail() {
           </DialogHeader>
 
           <div className="space-y-4 pt-1">
+            {isQcStep && (
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-2">
+                  Readings (optional)
+                </p>
+                <div className="grid grid-cols-2 gap-3">
+                  {QC_READING_FIELDS.map(([field, label, step]) => (
+                    <div key={field} className="space-y-1.5">
+                      <Label>{label}</Label>
+                      <Input
+                        type="number"
+                        step={step}
+                        value={completeDialog.qcReadings[field]}
+                        onChange={(event) =>
+                          setCompleteDialog((current) => ({
+                            ...current,
+                            qcReadings: { ...current.qcReadings, [field]: event.target.value },
+                          }))
+                        }
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             {!isQcStep && (
               <div className="space-y-1.5">
                 <Label>Stage Completion Date & Time (Optional)</Label>

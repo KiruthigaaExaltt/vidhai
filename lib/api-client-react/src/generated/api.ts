@@ -2364,7 +2364,7 @@ export const getRecordBatchQualityCheckUrl = (id: number,) => {
 }
 
 /**
- * @summary Record the Quality Check step (note and photos) after Bulk Chamber is completed
+ * @summary Record the Quality Check step (note, readings and photos) after Bulk Chamber is completed
  */
 export const recordBatchQualityCheck = async (id: number,
     qualityCheckInput: QualityCheckInput, options?: RequestInit): Promise<Batch> => {
@@ -2413,7 +2413,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type RecordBatchQualityCheckMutationError = ErrorType<unknown>
 
     /**
- * @summary Record the Quality Check step (note and photos) after Bulk Chamber is completed
+ * @summary Record the Quality Check step (note, readings and photos) after Bulk Chamber is completed
  */
 export const useRecordBatchQualityCheck = <TError = ErrorType<unknown>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof recordBatchQualityCheck>>, TError,{id: number;data: BodyType<QualityCheckInput>}, TContext>, request?: SecondParameter<typeof customFetch>}

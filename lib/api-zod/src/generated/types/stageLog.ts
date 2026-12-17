@@ -20,4 +20,8 @@ export interface StageLog {
   nh3Ppm?: number | null;
   /** @nullable */
   temperatureCelsius?: number | null;
+  /** @nullable */
+  co2Percent?: number | null;
+  /** @nullable */
+  moisturePercent?: number | null;
 }

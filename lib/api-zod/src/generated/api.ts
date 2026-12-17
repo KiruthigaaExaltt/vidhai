@@ -645,7 +645,9 @@ export const GetBatchResponse = zod.object({
   "enteredByName": zod.string(),
   "notes": zod.string().nullish(),
   "nh3Ppm": zod.number().nullish(),
-  "temperatureCelsius": zod.number().nullish()
+  "temperatureCelsius": zod.number().nullish(),
+  "co2Percent": zod.number().nullish(),
+  "moisturePercent": zod.number().nullish()
 }))
 })
 
@@ -698,13 +700,29 @@ export const CompleteBatchStageParams = zod.object({
 
 export const completeBatchStageBodyVerificationImagesMax = 2;
 
+export const completeBatchStageBodyTemperatureCelsiusMin = -50;
+export const completeBatchStageBodyTemperatureCelsiusMax = 150;
+
+export const completeBatchStageBodyNh3PpmMin = 0;
+export const completeBatchStageBodyNh3PpmMax = 100000;
+
+export const completeBatchStageBodyCo2PercentMin = 0;
+export const completeBatchStageBodyCo2PercentMax = 100;
+
+export const completeBatchStageBodyMoisturePercentMin = 0;
+export const completeBatchStageBodyMoisturePercentMax = 100;
+
 
 
 export const CompleteBatchStageBody = zod.object({
   "completedAt": zod.string().nullish().describe('Any past or future time (not future for Dispatch). Defaults to now.'),
   "notes": zod.string().nullish(),
   "verificationImages": zod.array(zod.string()).max(completeBatchStageBodyVerificationImagesMax).optional(),
-  "producedBags": zod.number().nullish().describe('Required when completing Dispatch')
+  "producedBags": zod.number().nullish().describe('Required when completing Dispatch'),
+  "temperatureCelsius": zod.number().min(completeBatchStageBodyTemperatureCelsiusMin).max(completeBatchStageBodyTemperatureCelsiusMax).nullish(),
+  "nh3Ppm": zod.number().min(completeBatchStageBodyNh3PpmMin).max(completeBatchStageBodyNh3PpmMax).nullish(),
+  "co2Percent": zod.number().min(completeBatchStageBodyCo2PercentMin).max(completeBatchStageBodyCo2PercentMax).nullish(),
+  "moisturePercent": zod.number().min(completeBatchStageBodyMoisturePercentMin).max(completeBatchStageBodyMoisturePercentMax).nullish()
 })
 
 export const CompleteBatchStageResponse = zod.object({
@@ -738,11 +756,23 @@ export const CompleteBatchStageResponse = zod.object({
 
 
 /**
- * @summary Record the Quality Check step (note and photos) after Bulk Chamber is completed
+ * @summary Record the Quality Check step (note, readings and photos) after Bulk Chamber is completed
  */
 export const RecordBatchQualityCheckParams = zod.object({
   "id": zod.coerce.number()
 })
+
+export const recordBatchQualityCheckBodyTemperatureCelsiusMin = -50;
+export const recordBatchQualityCheckBodyTemperatureCelsiusMax = 150;
+
+export const recordBatchQualityCheckBodyNh3PpmMin = 0;
+export const recordBatchQualityCheckBodyNh3PpmMax = 100000;
+
+export const recordBatchQualityCheckBodyCo2PercentMin = 0;
+export const recordBatchQualityCheckBodyCo2PercentMax = 100;
+
+export const recordBatchQualityCheckBodyMoisturePercentMin = 0;
+export const recordBatchQualityCheckBodyMoisturePercentMax = 100;
 
 export const recordBatchQualityCheckBodyVerificationImagesMax = 2;
 
@@ -750,6 +780,10 @@ export const recordBatchQualityCheckBodyVerificationImagesMax = 2;
 
 export const RecordBatchQualityCheckBody = zod.object({
   "notes": zod.string().nullish(),
+  "temperatureCelsius": zod.number().min(recordBatchQualityCheckBodyTemperatureCelsiusMin).max(recordBatchQualityCheckBodyTemperatureCelsiusMax).nullish(),
+  "nh3Ppm": zod.number().min(recordBatchQualityCheckBodyNh3PpmMin).max(recordBatchQualityCheckBodyNh3PpmMax).nullish(),
+  "co2Percent": zod.number().min(recordBatchQualityCheckBodyCo2PercentMin).max(recordBatchQualityCheckBodyCo2PercentMax).nullish(),
+  "moisturePercent": zod.number().min(recordBatchQualityCheckBodyMoisturePercentMin).max(recordBatchQualityCheckBodyMoisturePercentMax).nullish(),
   "verificationImages": zod.array(zod.string()).max(recordBatchQualityCheckBodyVerificationImagesMax).optional()
 })
 
@@ -956,7 +990,9 @@ export const GetBatchStageLogsResponseItem = zod.object({
   "enteredByName": zod.string(),
   "notes": zod.string().nullish(),
   "nh3Ppm": zod.number().nullish(),
-  "temperatureCelsius": zod.number().nullish()
+  "temperatureCelsius": zod.number().nullish(),
+  "co2Percent": zod.number().nullish(),
+  "moisturePercent": zod.number().nullish()
 })
 export const GetBatchStageLogsResponse = zod.array(GetBatchStageLogsResponseItem)
 
@@ -1465,7 +1501,9 @@ export const GetLabBatchResponse = zod.object({
   "enteredByName": zod.string(),
   "notes": zod.string().nullish(),
   "nh3Ppm": zod.number().nullish(),
-  "temperatureCelsius": zod.number().nullish()
+  "temperatureCelsius": zod.number().nullish(),
+  "co2Percent": zod.number().nullish(),
+  "moisturePercent": zod.number().nullish()
 })),
   "spawnOutputs": zod.array(zod.object({
   "id": zod.number(),
