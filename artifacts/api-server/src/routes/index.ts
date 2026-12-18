@@ -116,12 +116,16 @@ const crewPayScope = (req: any) =>
     ? "crewpay.payroll"
     : "crewpay.salary_slip";
 // Party Ledger and the ledger sub-routes it uses (open items, advances,
-// opening balances) check their permissions inside the route, so the Party
-// Ledger works for roles holding only accounts.party_ledger.
+// opening balances, applying an advance to an invoice/bill) check their
+// permissions inside the route, so the Party Ledger works for roles holding
+// only accounts.party_ledger. The generic check cannot be used for these: a
+// path containing "/advance" maps to the "approve" action, which these scopes
+// do not define ("Permission configuration error").
 const ledgerSubRoute = (req: any) =>
   segment(req.path) === "party-ledger" ||
+  segment(req.path) === "advance-applications" ||
   (["customer-ledger", "vendor-ledger"].includes(segment(req.path)) &&
-    ["open-items", "advance", "initial-balance"].includes(segment(req.path, 2)));
+    ["open-items", "advance", "advances", "initial-balance"].includes(segment(req.path, 2)));
 const accountsScope = (req: any) =>
   ledgerSubRoute(req) ? null : ({
     "payment-accounts": req.query.context === "ap" ? "accounts.accounts_payable" : req.query.context === "ar" ? "accounts.accounts_receivable" : "accounts.finance_dashboard",
