@@ -3441,6 +3441,30 @@ export default function Accounts() {
                                     <CreditCard className="h-4 w-4" />
                                   </Button>
                                 )}
+                              {balance > 0 &&
+                                row.approvalStatus === "Approved" &&
+                                row.entryType !== "Debit Note" &&
+                                row.vendorId &&
+                                can("accounts.accounts_payable.edit") && (
+                                  <Button
+                                    size="icon"
+                                    variant="outline"
+                                    className="h-8 w-8"
+                                    title="Link a previously paid advance to this bill"
+                                    aria-label={`Link advance to ${row.billNumber}`}
+                                    onClick={() =>
+                                      setApplyAdvanceParty({
+                                        kind: "vendor",
+                                        id: Number(row.vendorId),
+                                        name: row.vendorDisplay || row.vendorName,
+                                        documentId: Number(row.id),
+                                      })
+                                    }
+                                    disabled={submitting}
+                                  >
+                                    <Link2 className="h-4 w-4" />
+                                  </Button>
+                                )}
                               {entryDeleteButton(row, "ap")}
                               {row.approvalStatus === "Pending Approval" && (() => {
                                 const isApproving = actionLoadingId === `ap-approve-${row.id}`;
@@ -3700,7 +3724,9 @@ export default function Accounts() {
                 refreshKey={`${deletionRefresh}:${partyRefresh}`}
                 onDelete={(id) => requestDelete("bulk_payment", id)}
                 onOpening={(party) => setOpeningParty(party)}
-                onPayment={(party) => setLedgerPaymentParty({ ...party, source: "ledger" })}
+                onPayment={(party, mode) => setLedgerPaymentParty({ ...party, source: "ledger", mode })}
+                onApplyAdvance={(party) => setApplyAdvanceParty(party)}
+                onUndoAdvance={(id) => requestDelete("advance_application", id)}
               />
               <div className="grid gap-3 xl:grid-cols-2">
                 {can("accounts.accounts_receivable.view") && (

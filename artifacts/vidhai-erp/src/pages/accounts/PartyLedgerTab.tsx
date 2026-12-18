@@ -5,9 +5,10 @@
 // customers, all vendors or both. Paged on the server; exports cover every
 // party that matches the filters, not just the page shown.
 import { Fragment, useEffect, useState } from "react";
-import { ArrowLeftRight, ChevronDown, ChevronRight, CreditCard, FileSpreadsheet, FileText, Loader2, PencilLine, RefreshCw } from "lucide-react";
+import { ArrowLeftRight, ChevronDown, ChevronRight, CreditCard, FileSpreadsheet, FileText, Link2, Loader2, PencilLine, RefreshCw, Wallet } from "lucide-react";
 import type { OpeningBalanceParty } from "./OpeningBalanceDialog";
 import type { LedgerPaymentParty } from "./LedgerPaymentDialog";
+import type { ApplyAdvanceParty } from "./ApplyAdvanceDialog";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -142,6 +143,28 @@ function partyReport(parties: any[], dateFrom: string, dateTo: string, role: Par
   } as ReportDocument;
 }
 
+const customerParty = (party: any): LedgerPaymentParty => ({
+  kind: "customer",
+  id: Number(party.contactId),
+  name: party.display,
+  settled: num(party.customer?.received) + num(party.customer?.credited),
+  closing: num(party.customer?.closingBalance),
+});
+// Advances already applied to an invoice/bill, from both sides of the party.
+const appliedAdvances = (party: any) => [
+  ...(party.customer?.records || []).filter((record: any) => record.sourceType === "Advance Applied")
+    .map((record: any) => ({ kind: "customer" as const, id: Number(record.sourceId), reference: String(record.invoiceNumber || ""), date: day(record.invoiceDate), status: String(record.status || ""), amount: num(record.receivedAmount) })),
+  ...(party.vendor?.records || []).filter((record: any) => record.sourceType === "Advance Applied")
+    .map((record: any) => ({ kind: "vendor" as const, id: Number(record.sourceId), reference: String(record.billNumber || ""), date: day(record.billedDate), status: String(record.status || ""), amount: num(record.paidAmount) })),
+];
+const vendorParty = (party: any): LedgerPaymentParty => ({
+  kind: "vendor",
+  id: Number(party.contactId),
+  name: party.display,
+  settled: num(party.vendor?.paid) + num(party.vendor?.credited),
+  closing: num(party.vendor?.closingBalance),
+});
+
 export function PartyLedgerTab({
   request,
   can,
@@ -150,6 +173,8 @@ export function PartyLedgerTab({
   onDelete,
   onOpening,
   onPayment,
+  onApplyAdvance,
+  onUndoAdvance,
   refreshKey,
 }: {
   request: Request;
@@ -158,7 +183,11 @@ export function PartyLedgerTab({
   canEditOpening: boolean;
   onDelete: (bulkId: number) => void;
   onOpening: (party: OpeningBalanceParty) => void;
-  onPayment: (party: LedgerPaymentParty) => void;
+  // mode "advance" records an advance only; it is applied to a document later.
+  onPayment: (party: LedgerPaymentParty, mode?: "payment" | "advance") => void;
+  onApplyAdvance?: (party: ApplyAdvanceParty) => void;
+  // Undo an advance application (the advance's ledger entry id).
+  onUndoAdvance?: (entryId: number) => void;
   refreshKey?: unknown;
 }) {
   const [rows, setRows] = useState<any[]>([]);
@@ -337,14 +366,38 @@ export function PartyLedgerTab({
                         )}
                         {party.isCustomer && can("accounts.accounts_receivable.edit") && (
                           <Button size="sm" variant="ghost" className="ml-1 h-7" title="Receive payment from this customer" aria-label="Receive payment"
-                            onClick={() => onPayment({ kind: "customer", id: Number(party.contactId), name: party.display, settled: num(party.customer?.received) + num(party.customer?.credited), closing: num(party.customer?.closingBalance) })}>
+                            onClick={() => onPayment(customerParty(party))}>
                             <CreditCard className="h-3.5 w-3.5 text-emerald-700" />
+                          </Button>
+                        )}
+                        {party.isCustomer && can("accounts.accounts_receivable.edit") && (
+                          <Button size="sm" variant="ghost" className="h-7" title="Record advance received from this customer" aria-label="Record customer advance"
+                            onClick={() => onPayment(customerParty(party), "advance")}>
+                            <Wallet className="h-3.5 w-3.5 text-emerald-700" />
+                          </Button>
+                        )}
+                        {party.isCustomer && onApplyAdvance && can("accounts.accounts_receivable.edit") && (
+                          <Button size="sm" variant="ghost" className="h-7" title="Apply this customer's advance to an invoice" aria-label="Apply customer advance"
+                            onClick={() => onApplyAdvance({ kind: "customer", id: Number(party.contactId), name: party.display })}>
+                            <Link2 className="h-3.5 w-3.5 text-emerald-700" />
                           </Button>
                         )}
                         {party.isVendor && can("accounts.accounts_payable.edit") && (
                           <Button size="sm" variant="ghost" className="h-7" title="Pay this vendor" aria-label="Pay vendor"
-                            onClick={() => onPayment({ kind: "vendor", id: Number(party.contactId), name: party.display, settled: num(party.vendor?.paid) + num(party.vendor?.credited), closing: num(party.vendor?.closingBalance) })}>
+                            onClick={() => onPayment(vendorParty(party))}>
                             <CreditCard className="h-3.5 w-3.5 text-rose-700" />
+                          </Button>
+                        )}
+                        {party.isVendor && can("accounts.accounts_payable.edit") && (
+                          <Button size="sm" variant="ghost" className="h-7" title="Record advance paid to this vendor" aria-label="Record vendor advance"
+                            onClick={() => onPayment(vendorParty(party), "advance")}>
+                            <Wallet className="h-3.5 w-3.5 text-rose-700" />
+                          </Button>
+                        )}
+                        {party.isVendor && onApplyAdvance && can("accounts.accounts_payable.edit") && (
+                          <Button size="sm" variant="ghost" className="h-7" title="Apply this vendor's advance to a bill" aria-label="Apply vendor advance"
+                            onClick={() => onApplyAdvance({ kind: "vendor", id: Number(party.contactId), name: party.display })}>
+                            <Link2 className="h-3.5 w-3.5 text-rose-700" />
                           </Button>
                         )}
                         {canExport && <>
@@ -420,6 +473,29 @@ export function PartyLedgerTab({
                                 </tbody>
                               </table>
                               {!liveSetOffs.length && <p className="mt-1 text-[11px] text-muted-foreground">All set-offs for this party are deleted.</p>}
+                            </div>
+                          )}
+                          {appliedAdvances(party).length > 0 && (
+                            <div className="mt-3">
+                              <div className="mb-1 text-xs font-semibold">Applied advances</div>
+                              <table className="w-full text-xs">
+                                <tbody>
+                                  {appliedAdvances(party).map((row) => (
+                                    <tr key={`${row.kind}-${row.id}`} className="border-t border-slate-200">
+                                      <td className="py-1 font-medium">{row.reference || `Advance #${row.id}`}</td>
+                                      <td className="py-1">{row.date}</td>
+                                      <td className="py-1">{row.status}</td>
+                                      <td className="py-1">{row.kind === "customer" ? "Customer" : "Vendor"}</td>
+                                      <td className="py-1 text-right">{inr(row.amount)}</td>
+                                      <td className="py-1 text-right">
+                                        {onUndoAdvance && can(row.kind === "customer" ? "accounts.customer_ledger.delete" : "accounts.vendor_ledger.delete") && (
+                                          <DeleteButton label="Undo" onClick={() => onUndoAdvance(row.id)} />
+                                        )}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
                             </div>
                           )}
                         </td>

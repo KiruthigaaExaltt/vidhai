@@ -7,12 +7,25 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useToast } from "@/hooks/use-toast";
 
-export type ApplyAdvanceParty = { kind: "customer" | "vendor"; id: number; name: string };
+// documentId: open with this invoice/bill (its AR/AP row id) already selected.
+export type ApplyAdvanceParty = { kind: "customer" | "vendor"; id: number; name: string; documentId?: number };
 type Request = (path: string, options?: RequestInit) => Promise<any>;
 type Advance = { id: number; entryDate: string; reference: string; amount: number };
 type OpenItem = { id: number; documentNumber: string; documentDate: string; amount: number; outstanding: number; isOpening?: boolean };
 
 const round2 = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
+// Oldest advance first, up to the document's outstanding.
+function oldestFirst(advances: Advance[], outstanding: number) {
+  let remaining = outstanding;
+  const next: Record<number, string> = {};
+  for (const row of advances) {
+    if (remaining <= 0.009) break;
+    const share = round2(Math.min(row.amount, remaining));
+    next[row.id] = String(share);
+    remaining = round2(remaining - share);
+  }
+  return next;
+}
 const num = (value: any) => {
   const parsed = Number(value ?? 0);
   return Number.isFinite(parsed) ? parsed : 0;
@@ -54,8 +67,10 @@ export function ApplyAdvanceDialog({
       const [advanceRows, itemRows] = await Promise.all([request(`${base}/advances`), request(`${base}/open-items`)]);
       setAdvances(advanceRows);
       setItems(itemRows);
-      setAmounts({});
-      setDocumentId((current) => (itemRows.some((item: OpenItem) => String(item.id) === current) ? current : ""));
+      // Opened from a bill/invoice: select it and fill from the oldest advance.
+      const wanted = itemRows.find((item: OpenItem) => party.documentId !== undefined && Number(item.id) === Number(party.documentId));
+      setAmounts(wanted ? oldestFirst(advanceRows, wanted.outstanding) : {});
+      setDocumentId((current) => (wanted ? String(wanted.id) : itemRows.some((item: OpenItem) => String(item.id) === current) ? current : ""));
     } catch (e: any) {
       setError(e.message);
     } finally {
@@ -64,24 +79,15 @@ export function ApplyAdvanceDialog({
   };
   useEffect(() => {
     void load();
-  }, [party.kind, party.id]);
+  }, [party.kind, party.id, party.documentId]);
 
   const document = items.find((item) => String(item.id) === documentId);
   const total = useMemo(() => round2(advances.reduce((sum, row) => sum + num(amounts[row.id]), 0)), [advances, amounts]);
   const available = round2(advances.reduce((sum, row) => sum + row.amount, 0));
 
-  // Oldest advance first, up to the document's outstanding.
-  const fillOldestFirst = (target: OpenItem | undefined = document) => {
+    const fillOldestFirst = (target: OpenItem | undefined = document) => {
     if (!target) return;
-    let remaining = target.outstanding;
-    const next: Record<number, string> = {};
-    for (const row of advances) {
-      if (remaining <= 0.009) break;
-      const share = round2(Math.min(row.amount, remaining));
-      next[row.id] = String(share);
-      remaining = round2(remaining - share);
-    }
-    setAmounts(next);
+    setAmounts(oldestFirst(advances, target.outstanding));
   };
 
   const validationError = (() => {
