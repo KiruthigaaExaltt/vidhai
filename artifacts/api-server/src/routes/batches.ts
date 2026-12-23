@@ -831,11 +831,25 @@ async function findQualityCheckLog(batchId: number) {
  * left blank; an entered value must be a number inside its range.
  */
 function parseQualityCheckReadings(body: Record<string, unknown>) {
-  const values: Record<"temperatureCelsius" | "nh3Ppm" | "co2Percent" | "moisturePercent", number | null> = {
+  const values: Record<
+    | "temperatureCelsius"
+    | "nh3Ppm"
+    | "co2Percent"
+    | "moisturePercent"
+    | "h2oPercent"
+    | "ph"
+    | "n2Percent"
+    | "ashPercent",
+    number | null
+  > = {
     temperatureCelsius: null,
     nh3Ppm: null,
     co2Percent: null,
     moisturePercent: null,
+    h2oPercent: null,
+    ph: null,
+    n2Percent: null,
+    ashPercent: null,
   };
   for (const [field, label, min, max] of [
     ["temperatureCelsius", "Temperature", -50, 150],
@@ -852,6 +866,20 @@ function parseQualityCheckReadings(body: Record<string, unknown>) {
       return { error: `${label} must be between ${min} and ${max}` } as const;
     values[field] = number;
   }
+  // Compost analysis values: optional, any number (no range limits).
+  for (const [field, label] of [
+    ["h2oPercent", "H2O"],
+    ["ph", "pH"],
+    ["n2Percent", "N2"],
+    ["ashPercent", "Ash"],
+  ] as const) {
+    const value = body[field];
+    if (value === "" || value === null || value === undefined) continue;
+    const number = Number(value);
+    if (!Number.isFinite(number))
+      return { error: `${label} must be a valid number when entered` } as const;
+    values[field] = number;
+  }
   return { values } as const;
 }
 
@@ -860,6 +888,10 @@ const formatStageLogReadings = (sl: typeof stageLogsTable.$inferSelect) => ({
   temperatureCelsius: sl.temperatureCelsius != null ? Number(sl.temperatureCelsius) : null,
   co2Percent: sl.co2Percent != null ? Number(sl.co2Percent) : null,
   moisturePercent: sl.moisturePercent != null ? Number(sl.moisturePercent) : null,
+  h2oPercent: sl.h2oPercent != null ? Number(sl.h2oPercent) : null,
+  ph: sl.ph != null ? Number(sl.ph) : null,
+  n2Percent: sl.n2Percent != null ? Number(sl.n2Percent) : null,
+  ashPercent: sl.ashPercent != null ? Number(sl.ashPercent) : null,
 });
 
 // ── Complete the current stage ────────────────────────────────────────────────

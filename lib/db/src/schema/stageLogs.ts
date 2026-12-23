@@ -40,6 +40,11 @@ export const stageLogsTable = mongoTable("stage_logs", {
   // Recorded with the Quality Check step, alongside nh3Ppm and temperatureCelsius.
   co2Percent: numeric("co2_percent", { precision: 6, scale: 3 }),
   moisturePercent: numeric("moisture_percent", { precision: 6, scale: 2 }),
+  // Optional compost analysis, also recorded with the Quality Check step.
+  h2oPercent: numeric("h2o_percent", { precision: 8, scale: 4 }),
+  ph: numeric("ph", { precision: 6, scale: 3 }),
+  n2Percent: numeric("n2_percent", { precision: 8, scale: 4 }),
+  ashPercent: numeric("ash_percent", { precision: 8, scale: 4 }),
   verificationImages: text("verification_images"), // JSON array of stored file URLs
 });
 

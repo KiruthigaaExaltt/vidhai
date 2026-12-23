@@ -508,6 +508,14 @@ export interface StageLog {
   co2Percent?: number | null;
   /** @nullable */
   moisturePercent?: number | null;
+  /** @nullable */
+  h2oPercent?: number | null;
+  /** @nullable */
+  ph?: number | null;
+  /** @nullable */
+  n2Percent?: number | null;
+  /** @nullable */
+  ashPercent?: number | null;
 }
 
 export interface BatchDetail {
@@ -625,6 +633,14 @@ export interface StageCompleteInput {
      * @nullable
      */
   moisturePercent?: number | null;
+  /** @nullable */
+  h2oPercent?: number | null;
+  /** @nullable */
+  ph?: number | null;
+  /** @nullable */
+  n2Percent?: number | null;
+  /** @nullable */
+  ashPercent?: number | null;
 }
 
 export interface QualityCheckInput {
@@ -654,6 +670,14 @@ export interface QualityCheckInput {
      * @nullable
      */
   moisturePercent?: number | null;
+  /** @nullable */
+  h2oPercent?: number | null;
+  /** @nullable */
+  ph?: number | null;
+  /** @nullable */
+  n2Percent?: number | null;
+  /** @nullable */
+  ashPercent?: number | null;
   /** @maxItems 2 */
   verificationImages?: string[];
 }

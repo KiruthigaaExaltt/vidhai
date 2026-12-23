@@ -91,12 +91,27 @@ const QC_READING_FIELDS = [
   ["co2Percent", "CO2 (%)", "0.01"],
   ["moisturePercent", "Moisture (%)", "0.1"],
 ] as const;
-type QcReadingField = (typeof QC_READING_FIELDS)[number][0];
+/** Optional compost analysis, also recorded with the Quality Check. */
+const QC_ANALYSIS_FIELDS = [
+  ["h2oPercent", "H2O (%)", "any"],
+  ["ph", "pH", "any"],
+  ["n2Percent", "N2 (%)", "any"],
+  ["ashPercent", "Ash (%)", "any"],
+] as const;
+/** Dialog order: the analysis fields sit above the existing readings. */
+const QC_INPUT_FIELDS = [...QC_ANALYSIS_FIELDS, ...QC_READING_FIELDS] as const;
+/** Display order (QC card): the existing readings, then the analysis. */
+const QC_DISPLAY_FIELDS = [...QC_READING_FIELDS, ...QC_ANALYSIS_FIELDS] as const;
+type QcReadingField = (typeof QC_INPUT_FIELDS)[number][0];
 const EMPTY_QC_READINGS: Record<QcReadingField, string> = {
   temperatureCelsius: "",
   nh3Ppm: "",
   co2Percent: "",
   moisturePercent: "",
+  h2oPercent: "",
+  ph: "",
+  n2Percent: "",
+  ashPercent: "",
 };
 
 const EMPTY_START_DIALOG = {
@@ -449,7 +464,7 @@ export default function BatchDetail() {
       }),
       ...(isQcStep &&
         Object.fromEntries(
-          QC_READING_FIELDS.map(([field]) => {
+          QC_INPUT_FIELDS.map(([field]) => {
             const value = completeDialog.qcReadings[field].trim();
             return [field, value === "" ? null : Number(value)];
           }),
@@ -1067,9 +1082,9 @@ export default function BatchDetail() {
                                         {qcLog.notes}
                                       </p>
                                     )}
-                                    {QC_READING_FIELDS.some(([field]) => qcLog[field] != null) && (
+                                    {QC_DISPLAY_FIELDS.some(([field]) => qcLog[field] != null) && (
                                       <div className="mt-1 text-[10px] text-muted-foreground space-y-0.5">
-                                        {QC_READING_FIELDS.filter(([field]) => qcLog[field] != null).map(([field, label]) => (
+                                        {QC_DISPLAY_FIELDS.filter(([field]) => qcLog[field] != null).map(([field, label]) => (
                                           <p key={field} className="flex justify-between gap-1">
                                             <span>{label}</span>
                                             <span className="font-mono text-foreground">{qcLog[field]}</span>
@@ -1225,6 +1240,10 @@ export default function BatchDetail() {
                       <th className="px-4 py-2.5 font-medium text-right">NH3 ppm</th>
                       <th className="px-4 py-2.5 font-medium text-right">CO2 %</th>
                       <th className="px-4 py-2.5 font-medium text-right">Moisture %</th>
+                      <th className="px-4 py-2.5 font-medium text-right">H2O %</th>
+                      <th className="px-4 py-2.5 font-medium text-right">pH</th>
+                      <th className="px-4 py-2.5 font-medium text-right">N2 %</th>
+                      <th className="px-4 py-2.5 font-medium text-right">Ash %</th>
                       <th className="px-4 py-2.5 font-medium">Logged By</th>
                       <th className="px-4 py-2.5 font-medium">Reading Notes</th>
                     </tr>
@@ -1259,12 +1278,18 @@ export default function BatchDetail() {
                             {(reading ? reading[field] : log?.stage === "QUALITY_CHECK" ? log[field] : null) ?? "-"}
                           </td>
                         ))}
+                        {/* Compost analysis is recorded only with the Quality Check. */}
+                        {QC_ANALYSIS_FIELDS.map(([field]) => (
+                          <td key={field} className="px-4 font-mono text-right">
+                            {(!reading && log?.stage === "QUALITY_CHECK" ? log[field] : null) ?? "-"}
+                          </td>
+                        ))}
                         <td className="px-4 text-xs text-muted-foreground">{reading?.recordedByName || "-"}</td>
                         <td className="px-4 text-xs text-muted-foreground max-w-[180px] truncate">{reading?.notes || "-"}</td>
                       </tr>
                     ))}
                     {combinedHistoryRows.length === 0 && (
-                      <tr><td colSpan={14} className="px-4 py-6 text-center text-muted-foreground">No production history recorded yet.</td></tr>
+                      <tr><td colSpan={18} className="px-4 py-6 text-center text-muted-foreground">No production history recorded yet.</td></tr>
                     )}
                   </tbody>
                 </table>
@@ -1412,7 +1437,7 @@ export default function BatchDetail() {
                   Readings (optional)
                 </p>
                 <div className="grid grid-cols-2 gap-3">
-                  {QC_READING_FIELDS.map(([field, label, step]) => (
+                  {QC_INPUT_FIELDS.map(([field, label, step]) => (
                     <div key={field} className="space-y-1.5">
                       <Label>{label}</Label>
                       <Input

@@ -24,4 +24,12 @@ export interface StageLog {
   co2Percent?: number | null;
   /** @nullable */
   moisturePercent?: number | null;
+  /** @nullable */
+  h2oPercent?: number | null;
+  /** @nullable */
+  ph?: number | null;
+  /** @nullable */
+  n2Percent?: number | null;
+  /** @nullable */
+  ashPercent?: number | null;
 }

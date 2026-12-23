@@ -33,6 +33,14 @@ export interface QualityCheckInput {
      * @nullable
      */
   moisturePercent?: number | null;
+  /** @nullable */
+  h2oPercent?: number | null;
+  /** @nullable */
+  ph?: number | null;
+  /** @nullable */
+  n2Percent?: number | null;
+  /** @nullable */
+  ashPercent?: number | null;
   /** @maxItems 2 */
   verificationImages?: string[];
 }

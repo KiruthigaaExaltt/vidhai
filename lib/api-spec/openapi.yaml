@@ -2419,6 +2419,10 @@ components:
         nh3Ppm: { type: ["number", "null"], minimum: 0, maximum: 100000 }
         co2Percent: { type: ["number", "null"], minimum: 0, maximum: 100 }
         moisturePercent: { type: ["number", "null"], minimum: 0, maximum: 100 }
+        h2oPercent: { type: ["number", "null"] }
+        ph: { type: ["number", "null"] }
+        n2Percent: { type: ["number", "null"] }
+        ashPercent: { type: ["number", "null"] }
 
     QualityCheckInput:
       type: object
@@ -2428,6 +2432,10 @@ components:
         nh3Ppm: { type: ["number", "null"], minimum: 0, maximum: 100000 }
         co2Percent: { type: ["number", "null"], minimum: 0, maximum: 100 }
         moisturePercent: { type: ["number", "null"], minimum: 0, maximum: 100 }
+        h2oPercent: { type: ["number", "null"] }
+        ph: { type: ["number", "null"] }
+        n2Percent: { type: ["number", "null"] }
+        ashPercent: { type: ["number", "null"] }
         verificationImages:
           type: array
           maxItems: 2
@@ -2526,6 +2534,10 @@ components:
         temperatureCelsius: { type: ["number", "null"] }
         co2Percent: { type: ["number", "null"] }
         moisturePercent: { type: ["number", "null"] }
+        h2oPercent: { type: ["number", "null"] }
+        ph: { type: ["number", "null"] }
+        n2Percent: { type: ["number", "null"] }
+        ashPercent: { type: ["number", "null"] }
 
     Chamber:
       type: object
