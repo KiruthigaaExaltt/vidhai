@@ -787,7 +787,38 @@ test("a grouped entry needs only its bank/cash account: the balancing line goes 
   assert.match(noGroup.body.error, /group/);
 });
 
-test("an account with transactions can be renamed (not re-coded); names are unique ignoring case, spaces and punctuation", async () => {
+test("an account with transactions can change its opening, code and type; closing and running balances follow the new opening", async () => {
+  const f = fixture();
+  await f.call("get", "/coa");
+  const created = await f.call("post", "/coa", { accountCode: "6100", accountName: "Office Rent", accountType: "Expense", openingBalance: 1000, openingBalanceSide: "Dr" });
+  assert.equal(created.statusCode, 201);
+  const id = created.body.id;
+  f.rows("journalEntriesTable").push({ id: 1, organizationId: 1, sourceType: "Manual", reference: "J-1", entryDate: "2026-09-01", metadata: {} });
+  f.rows("journalEntriesTable").push({ id: 2, organizationId: 1, sourceType: "Manual", reference: "J-2", entryDate: "2026-09-02", metadata: {} });
+  f.rows("journalLinesTable").push({ id: 1, organizationId: 1, journalEntryId: 1, accountId: id, accountCode: "6100", accountName: "Office Rent", debit: 500, credit: 0 });
+  f.rows("journalLinesTable").push({ id: 2, organizationId: 1, journalEntryId: 2, accountId: id, accountCode: "6100", accountName: "Office Rent", debit: 0, credit: 200 });
+  const before = (await f.call("get", "/coa")).body.find((account) => account.id === id);
+  assert.equal(before.hasTransactions, true);
+  assert.equal(Number(before.currentBalance), 1300);
+
+  const patched = await f.call("patch", "/coa/:id", { accountCode: "6110", accountName: "Office Rent", accountType: "Liability", openingBalance: 400, openingBalanceSide: "Cr" }, { id });
+  assert.equal(patched.statusCode, 200);
+  assert.equal(Number(patched.body.openingBalance), -400);
+  assert.equal(Number(patched.body.currentBalance), -100);
+  assert.equal(patched.body.accountCode, "6110");
+  assert.equal(patched.body.accountType, "Liability");
+  assert.ok(f.rows("journalLinesTable").every((line) => line.accountCode === "6110"));
+
+  const after = (await f.call("get", "/coa")).body.find((account) => account.id === id);
+  assert.equal(Number(after.currentBalance), -100);
+  assert.deepEqual(after.lines.map((line) => line.runningBalance), [100, -100]);
+
+  const clash = await f.call("patch", "/coa/:id", { accountCode: "1030" }, { id });
+  assert.equal(clash.statusCode, 409);
+  assert.match(clash.body.error, /already exists/);
+});
+
+test("an account with transactions can be renamed (a system account is not re-coded); names are unique ignoring case, spaces and punctuation", async () => {
   const f = fixture();
   await f.call("get", "/coa");
   const cash = f.rows("chartOfAccountsTable").find((account) => account.accountCode === "1030");
@@ -798,7 +829,14 @@ test("an account with transactions can be renamed (not re-coded); names are uniq
 
   const recoded = await f.call("patch", "/coa/:id", { accountCode: "1031", accountName: "Cash Annur", accountType: "Asset" }, { id: cash.id });
   assert.equal(recoded.statusCode, 409);
-  assert.match(recoded.body.error, /Account Code/);
+  assert.match(recoded.body.error, /system account/);
+  const retyped = await f.call("patch", "/coa/:id", { accountCode: "1030", accountName: cash.accountName, accountType: "Liability" }, { id: cash.id });
+  assert.equal(retyped.statusCode, 409);
+  assert.match(retyped.body.error, /type cannot be changed/);
+  // A system account's opening can still change.
+  const reopened = await f.call("patch", "/coa/:id", { openingBalance: 250, openingBalanceSide: "Dr" }, { id: cash.id });
+  assert.equal(reopened.statusCode, 200);
+  assert.equal(Number(reopened.body.openingBalance), 250);
 
   const renamed = await f.call("patch", "/coa/:id", { accountCode: "1030", accountName: "Cash  Annur ", accountType: "Asset", isBankCash: true }, { id: cash.id });
   assert.equal(renamed.statusCode, 200);

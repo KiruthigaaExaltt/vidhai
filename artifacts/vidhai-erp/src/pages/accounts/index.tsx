@@ -671,10 +671,28 @@ export default function Accounts() {
       // The form takes a positive amount and a Dr/Cr side.
       openingBalance: seed.openingBalance !== undefined || seed.currentBalance !== undefined ? Math.abs(numberValue(seed.openingBalance ?? seed.currentBalance)) : "",
       openingBalanceSide: numberValue(seed.openingBalance ?? seed.currentBalance) < 0 ? "Cr" : seed.id ? "Dr" : ["Liability", "Equity", "Revenue"].includes(String(seed.accountType)) ? "Cr" : "Dr",
+      // Saved values (debit positive), to show what an opening change does.
+      originalOpening: seed.id ? numberValue(seed.openingBalance) : 0,
+      originalBalance: seed.id ? numberValue(seed.currentBalance) : 0,
+      originalCode: seed.id ? String(seed.accountCode || "") : "",
+      originalSystem: seed.id ? isSystemAccount(seed) : false,
+      confirmOpening: false,
     });
   };
   const setManualField = (key: string, value: any) =>
-    setManual((current: any) => ({ ...current, [key]: value }));
+    setManual((current: any) => ({
+      ...current,
+      [key]: value,
+      // A changed opening needs a fresh confirmation.
+      ...(key === "openingBalance" || key === "openingBalanceSide" ? { confirmOpening: false } : {}),
+    }));
+  // The opening as saved: debit positive, a Cr opening negative.
+  const signedManualOpening = (form: any) => {
+    const amount = Math.abs(numberValue(form.openingBalance ?? form.currentBalance));
+    return form.openingBalanceSide === "Cr" ? -amount : amount;
+  };
+  const openingChangeOnUsedAccount = (form: any) =>
+    Boolean(form.id && form.hasTransactions) && Math.round(signedManualOpening(form) * 100) !== Math.round(numberValue(form.originalOpening) * 100);
   const setPartyEntryField = (key: string, value: any) =>
     setPartyEntry((current: any) => ({ ...current, [key]: value }));
   const loadPartyEntryCandidates = async (kind: ManualPartyEntryKind, partyId: string) => {
@@ -821,6 +839,12 @@ export default function Accounts() {
       if (manualType === "account") {
         const missing = missingFieldsError([["Account Code", manual.accountCode], ["Account Name", manual.accountName]]);
         if (missing) throw Error(missing);
+        // Changing the opening of an account with transactions moves its
+        // closing and every running balance: confirm first.
+        if (openingChangeOnUsedAccount(manual) && !manual.confirmOpening) {
+          setManual((current: any) => ({ ...current, confirmOpening: true }));
+          return;
+        }
         await api(manual.id ? `/coa/${manual.id}` : "/coa", {
           method: manual.id ? "PATCH" : "POST",
           body: JSON.stringify({
@@ -3775,7 +3799,9 @@ export default function Accounts() {
                         <div className="space-y-1.5">
                           <Label>Account Code *</Label>
                           <Input
-                            disabled={Boolean(manual.id && manual.hasTransactions)}
+                            // Postings find system accounts by code.
+                            disabled={Boolean(manual.id && manual.hasTransactions && SYSTEM_ACCOUNT_CODES.has(manual.originalCode))}
+                            title={manual.id && manual.hasTransactions && SYSTEM_ACCOUNT_CODES.has(manual.originalCode) ? "System account: the code cannot be changed" : undefined}
                             value={manual.accountCode || ""}
                             onChange={(e) =>
                               setManualField("accountCode", e.target.value)
@@ -3795,7 +3821,8 @@ export default function Accounts() {
                         <div className="space-y-1.5">
                           <Label>Account Type *</Label>
                           <Select
-                            disabled={Boolean(manual.id && manual.hasTransactions)}
+                            // System accounts keep their built-in type.
+                            disabled={Boolean(manual.id && manual.hasTransactions && manual.originalSystem)}
                             value={manual.accountType || "Asset"}
                             onValueChange={(val) => setManualField("accountType", val)}
                           >
@@ -3824,13 +3851,12 @@ export default function Accounts() {
                               type="number"
                               step="0.01"
                               min="0"
-                              disabled={Boolean(manual.id && manual.hasTransactions)}
                               value={manual.openingBalance ?? manual.currentBalance ?? ""}
                               onChange={(e) =>
                                 setManualField("openingBalance", e.target.value.replace("-", ""))
                               }
                             />
-                            <Select disabled={Boolean(manual.id && manual.hasTransactions)} value={manual.openingBalanceSide || "Dr"} onValueChange={(value) => setManualField("openingBalanceSide", value)}>
+                            <Select value={manual.openingBalanceSide || "Dr"} onValueChange={(value) => setManualField("openingBalanceSide", value)}>
                               <SelectTrigger className="w-20" aria-label="Opening balance side"><SelectValue /></SelectTrigger>
                               <SelectContent>
                                 <SelectItem value="Dr">Dr</SelectItem>
@@ -3862,9 +3888,22 @@ export default function Accounts() {
                         </label>
                         {manual.id && manual.hasTransactions && (
                           <p className="sm:col-span-2 rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800">
-                            This account has transactions. Only the name, description and Bank / Cash flag can change. Transactions are linked by the account, not its name, so they will show the new name. Names that differ only in case, spaces or punctuation count as duplicates.
+                            This account has transactions. They are linked by the account, not its name or code, so they stay with it and show the new name and code. A new opening balance becomes the starting point: every running balance and the closing balance are recalculated from it.{manual.originalSystem ? ` This is a system account, so its ${SYSTEM_ACCOUNT_CODES.has(manual.originalCode) ? "code and type" : "type"} cannot change.` : ""} Names that differ only in case, spaces or punctuation count as duplicates.
                           </p>
                         )}
+                        {manual.confirmOpening && openingChangeOnUsedAccount(manual) && (() => {
+                          const newOpening = signedManualOpening(manual);
+                          const newClosing = numberValue(manual.originalBalance) + newOpening - numberValue(manual.originalOpening);
+                          const show = (value: number) => `${inr(Math.abs(value))} ${drCrLabel(value)}`.trim();
+                          return (
+                            <div className="sm:col-span-2 space-y-1 rounded-md border border-orange-300 bg-orange-50 p-3 text-xs text-orange-900">
+                              <p className="font-semibold">Confirm the opening balance change</p>
+                              <p>Opening: {show(numberValue(manual.originalOpening))} → <span className="font-semibold">{show(newOpening)}</span></p>
+                              <p>Closing: {show(numberValue(manual.originalBalance))} → <span className="font-semibold">{show(newClosing)}</span></p>
+                              <p>Every transaction's running balance shifts by the same amount. Click "Confirm & Save" to apply.</p>
+                            </div>
+                          );
+                        })()}
                       </>
                     )}
                     {manualType === "journal" && (
@@ -3978,7 +4017,7 @@ export default function Accounts() {
                     disabled={submitting}
                   >
                     {submitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                    {submitting ? "Saving..." : "Save Entry"}
+                    {submitting ? "Saving..." : manualType === "account" && manual.confirmOpening && openingChangeOnUsedAccount(manual) ? "Confirm & Save" : "Save Entry"}
                   </Button>
                 </DialogFooter>
               </DialogContent>

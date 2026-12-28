@@ -32,7 +32,7 @@ import { effectivePermissions, getAuthUser } from "../lib/access";
 import { normalizePermissionKey } from "../lib/permissionCatalog";
 import { firstExistingPath, resolveUploadPath } from "../lib/uploadStorage";
 import { entryCounterAccountId, GROUP_CLEARING_NAME, GROUP_CLEARING_ROLE, groupMovement, isTransactionGroup, prepareGroupInput, resolveTransactionGroup, STATEMENT_HEADS } from "../lib/accountGroups";
-import { accountNameClash, accountNameKey, lockedFieldChange, validateAccountRename } from "../lib/accountNames";
+import { accountNameClash, accountNameKey, validateAccountRename } from "../lib/accountNames";
 import { findNumberClash, invoiceNumberFor, nextInvoiceSequence, normalizeNumber } from "../lib/documentNumbers";
 import { buildBulkJournalLines, buildSetOff, bulkTexts, mirrorLines, nextSequence, payableStatuses, receivableStatus, resolveAllocations, type BulkKind } from "../lib/bulkPayments";
 import { ADVANCE_ADJUSTMENT_SOURCE, planAdvanceApplication, type AdvanceKind, type OpenAdvance } from "../lib/advanceApplications";
@@ -3006,17 +3006,49 @@ router.patch("/coa/:id", async (r: any, s): Promise<any> => {
     const current = existing.find((account: any) => Number(account.id) === id);
     if (!current) return s.status(404).json({ error: "Account not found" });
     if (await accountHasTransactions(r.acc.org, id)) {
-      // Transactions reference the account by id: the name can change (every
-      // journal line copy is refreshed), the code, type and opening cannot.
+      // Transactions reference the account by id, and every balance (closing,
+      // running balance per line, TB / BS / P&L, Tally) is derived from the
+      // opening plus the journal lines. So the name, code, type and opening can
+      // all change: journal line copies of the code and name are refreshed and
+      // nothing else needs rewriting. A system account keeps its code (postings
+      // find those accounts by code) and its type.
       const newOpening = r.body.openingBalance === undefined && r.body.openingBalanceSide === undefined
         ? m(current.openingBalance)
         : signedOpening(r.body, current.openingBalance ?? 0);
-      const locked = lockedFieldChange(current, r.body, newOpening, m(current.openingBalance));
-      if (locked) return s.status(409).json({ error: `This account already has transactions: only its name can be changed, not the ${locked}.` });
+      const accountCode = r.body.accountCode === undefined ? String(current.accountCode) : String(r.body.accountCode).trim();
+      if (!accountCode) return s.status(400).json({ error: "Account code is required" });
+      const recoded = norm(accountCode) !== norm(current.accountCode);
+      if (recoded && systemAccountCodes.has(String(current.accountCode).trim()))
+        return s.status(409).json({ error: `${current.accountCode} is a system account: its code cannot be changed.` });
+      if (recoded) {
+        const duplicateCode = existing.find((account: any) => Number(account.id) !== id && norm(account.accountCode) === norm(accountCode));
+        if (duplicateCode) return s.status(409).json({ error: `Account code already exists: ${duplicateCode.accountCode}` });
+      }
+      const accountType = r.body.accountType === undefined ? String(current.accountType) : String(r.body.accountType).trim();
+      if (!accountTypes.includes(accountType as any)) return s.status(400).json({ error: "Account type must be Asset, Liability, Equity, Revenue or Expense" });
+      const retyped = accountType !== String(current.accountType);
+      // coa() resets system accounts (canonical, GST, system ledgers) to their
+      // built-in type on every load, so a change would silently revert.
+      if (retyped && isSystemAccountRow(current))
+        return s.status(409).json({ error: `${current.accountName} is a system account: its type cannot be changed.` });
       const accountName = r.body.accountName === undefined ? current.accountName : validateAccountRename(current, r.body.accountName, existing);
       const renamed = accountName !== current.accountName;
       const oldTally = String(current.tallyLedgerName || "");
+      const oldTallyGroup = String(current.tallyGroupName || "");
       const updates: any = {
+        accountCode,
+        normalizedAccountCode: norm(accountCode),
+        accountType,
+        // The closing balance moves by exactly the change in opening.
+        openingBalance: newOpening,
+        currentBalance: m(m(current.currentBalance) + newOpening - m(current.openingBalance)),
+        ...(retyped
+          ? {
+              groupName: accountType,
+              // A Tally group set separately (e.g. "Indirect Expenses") is kept.
+              tallyGroupName: !oldTallyGroup || norm(oldTallyGroup) === norm(current.accountType) ? accountType : oldTallyGroup,
+            }
+          : {}),
         accountName,
         normalizedAccountName: norm(accountName),
         // The Tally ledger name follows the name unless it was set separately.
@@ -3027,7 +3059,7 @@ router.patch("/coa/:id", async (r: any, s): Promise<any> => {
       };
       const [x] = await db.update(chartOfAccountsTable).set(updates)
         .where(and(eq(chartOfAccountsTable.organizationId, r.acc.org), eq(chartOfAccountsTable.id, id))).returning();
-      if (renamed) await db.update(journalLinesTable).set({ accountName: x.accountName }).where(eq(journalLinesTable.accountId, id));
+      if (renamed || recoded) await db.update(journalLinesTable).set({ accountCode: x.accountCode, accountName: x.accountName }).where(eq(journalLinesTable.accountId, id));
       return s.json(x);
     }
     const input = accountInput({ ...current, ...r.body }, existing, id);
